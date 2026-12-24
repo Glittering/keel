@@ -1,0 +1,1 @@
+print("KEEL_FIXTURE_OK")
