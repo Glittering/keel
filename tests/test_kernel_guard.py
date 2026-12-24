@@ -50,7 +50,7 @@ class KernelTests(unittest.TestCase):
         self.assertIn("double keel_kernel", source)
         self.assertIn("const double* a0", source)
         self.assertIn("const double* a1", source)
-        self.assertIn("total += x * y", source)
+        self.assertIn("total += (x * y)", source)
 
         path = codegen.compile_kernel(pattern, self.tmp)
         self.assertTrue(path.is_file())

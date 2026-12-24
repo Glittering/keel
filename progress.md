@@ -78,3 +78,17 @@
   - `find_candidate_functions` 供基线观察注入使用。
 - 结果：4/4 通过。
 - 下一步：S2 写内核生成/守卫/回退与缓存集成测试并跑红。
+
+### S2 原生内核生成 + 守卫/回退（完成）
+
+- 测试先行提交 `9657430`：`tests/test_kernel_guard.py`（10 条）：
+  - C 内核生成与编译（hello `dot`、单参数含常量/一元运算、空数组、随机输入与 Python 逐位相等）；
+  - 缺编译器/编译失败报错；`CompileError` 带 stderr；
+  - 守卫接受 float64 1-D C 连续同形状数组；拒绝 float32、形状不符、非连续、列表、2-D、ndarray 子类；原因写明 dtype/shape/contiguous/type；
+  - wrapper 命中内核计数；守卫失败/关键字参数/内核加载失败自动回退 Python，结果正确并计数原因。
+  - 红测：`keel.codegen`/`runtime_opt` 不存在。
+- 实现：
+  - `codegen.py`：从已验证模式生成受限 C 函数 `double keel_kernel(const double* a0,..., int64_t n)`，`cc -O2 -ffp-contract=off` 编译为动态库（`KEEL_CC` 覆盖；无编译器/失败给出明确错误）；`load_kernel` 懒加载 ctypes，不导入 numpy/numba。
+  - `runtime_opt.py`：`guard_arrays` 严格检查精确 `numpy.ndarray` + float64 + 1-D + 缓存 shape + C 连续；`wrap_with_kernel` 逐 plan 守卫→内核调用，任何不匹配/异常回退原 Python 并统计原因。
+- 结果：S2 10/10 通过；全量 40/40 通过（5.9s）。
+- 下一步：S3 写端到端流程测试（基线观察 → 编译/验证/基准 → 缓存 → 下次热运行 / 守卫回退 / 缓存删除与硬件指纹重建 / 不支持原因 / 整体不慢于基线）并跑红。
