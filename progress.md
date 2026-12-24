@@ -16,3 +16,16 @@
 - 实现：`python/src/keel/policy.py`（默认策略、管理员配额覆盖、校验、序列化）；`python/src/keel/sandbox.py`（macOS SBPL profile、Linux bwrap、降级 none + 警告、SBPL 字符串转义）。
 - 结果：12/12 通过。
 - 下一步：S2 集成测试（hello_hotloop 热报告、异常/退出码、隔离、记录追加）。
+
+### S2 运行、观察与隔离（完成）
+
+- 测试先行提交 `9eb5bec`：`tests/test_run_basic.py`（5 条）+ `tests/test_isolation.py`（2 条）+ fixtures；跑红：6 条失败（`keel run` 仍是 M0 占位，返回 3）。
+- 实现：
+  - `record.py`：sha256、run_id、UTC 时间、默认目录（`KEEL_HOME` 或 `~/.keel`）、JSONL 追加。
+  - `report.py`：`report.md` 与终端摘要（沙箱强度、配额用量、热点、异常、证据路径）。
+  - `_bootstrap.py`：子进程内 `runpy` + cProfile 采集热点、捕获异常与 `SystemExit`，写 profile JSON；过滤 bootstrap 自身帧。
+  - `runner.py`：沙箱命令、临时可写目录（`TMPDIR`）、`os.wait4` 取 CPU/峰值 RSS、记录写入与报告落盘、artifact 路径。
+  - `cli.py`：`keel run <script> [--out DIR]` 接入 runner，保留退出码，文件不存在返回 2。
+- 结果：19/19 通过（含 S1 的 12 条）。
+- 手工验证 `hello_hotloop.py`：wall 46ms，`dot` 为第 1 热点（self 2.765ms，占 71.2%），报告含 `sandbox: partial`。
+- 下一步：写 S3 配额测试并跑红。

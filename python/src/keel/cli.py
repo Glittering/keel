@@ -1,8 +1,4 @@
-"""Keel CLI skeleton (M0).
-
-Only `status` and `plan` work. `run` is reserved for M1 and currently reports
-that the runtime is not implemented yet, so the skeleton never pretends to work.
-"""
+"""Keel CLI: `keel run <script.py>` (M1: sandbox + observe + record/report)."""
 
 from __future__ import annotations
 
@@ -11,6 +7,8 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .policy import Policy
+from .runner import run_script
 
 STAGE = "M0 (planning & skeleton)"
 
@@ -35,7 +33,7 @@ def cmd_status(_: argparse.Namespace) -> int:
         path = docs / name
         print(f"  [{'x' if path.exists() else ' '}] {name}")
     print()
-    print("runtime: not implemented yet (M1). `keel run` will only print a notice.")
+    print("run: `keel run <script.py> [--out DIR]`")
     return 0
 
 
@@ -49,18 +47,23 @@ def cmd_plan(_: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    target = Path(args.script)
-    if not target.exists():
-        print(f"keel run: file not found: {target}", file=sys.stderr)
+    policy = Policy()
+    try:
+        result = run_script(args.script, policy=policy, out_dir=args.out)
+    except FileNotFoundError:
+        print(f"keel run: file not found: {args.script}", file=sys.stderr)
         return 2
-    print("keel run is not implemented yet (M1: sandbox + quota + profile report).", file=sys.stderr)
-    print(f"requested: {target}", file=sys.stderr)
-    print("see docs/PLAN.md#m1 for what this command will do.", file=sys.stderr)
-    return 3
+    except OSError as exc:
+        print(f"keel run: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.flush()
+    print(result.summary)
+    sys.stdout.flush()
+    return result.exit_code
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="keel", description="Keel runtime CLI (M0 skeleton)")
+    parser = argparse.ArgumentParser(prog="keel", description="Keel runtime CLI")
     parser.add_argument("--version", action="version", version=f"keel {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -70,9 +73,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan = sub.add_parser("plan", help="print the current plan")
     p_plan.set_defaults(func=cmd_plan)
 
-    p_run = sub.add_parser("run", help="(M1) run a Python script in the sandbox with quota and profile report")
+    p_run = sub.add_parser(
+        "run",
+        help="run a Python script in the sandbox with default policy and write a report",
+    )
     p_run.add_argument("script", help="Python entry script")
-    p_run.add_argument("--out", help="directory for run record and report (M1)")
+    p_run.add_argument("--out", help="directory for runs.jsonl, report.md and profile.json")
     p_run.set_defaults(func=cmd_run)
 
     return parser
