@@ -1,11 +1,12 @@
 # runtime/
 
-Go 执行守护进程 `keeld` 的占位目录。**D011：M1 已完成全部验收，但实现落在 `python/src/keel/` 的纯标准库 runner；Go daemon 延后到 M2 根据并发/IPC/性能需求评估抽离。**
+Go 执行守护进程 `keeld` 的占位目录。**D011：M1 用 Python 标准库 runner 交付；D016：M2 评估后仍不抽离 Go daemon（无 Go 工具链、无并发/IPC/性能瓶颈证据）。**
 
-当前（M1）运行时实现在 `python/src/keel/`：
+当前运行时与 M2 优化全部在 `python/src/keel/`：
 - `sandbox.py`、`policy.py`、`runner.py`、`_bootstrap.py`、`record.py`、`report.py`、`cli.py`
+- `optimizer.py`、`codegen.py`、`runtime_opt.py`、`cache.py`、`_verify.py`、`optflow.py`
 
-若 M2 决定抽离 Go daemon，计划结构（接口保持 CLI / JSON / JSONL 语言无关）：
+以后若有并发运行、常驻服务或跨进程缓存共享的实测需求，再按同一 CLI / JSON / JSONL 契约抽离：
 
 ```text
 runtime/

@@ -1,6 +1,6 @@
 # Keel 规划
 
-> 状态（2026-12-24）：**M0 骨架完成（发布前事项待办）→ M1 安全运行与观察完成 → 下一步 M2**。
+> 状态（2026-12-24）：**M0 骨架完成（发布前事项待办）→ M1 安全运行与观察完成 → M2 自适应原生加速完成 → 下一步 M3**。
 > 执行记录与测试证据见 `progress.md` / `findings.md`；测试代号见 `tests/`。
 
 ## 里程碑总览
@@ -9,8 +9,8 @@
 |---|---|---|---|
 | M0 | 规划与骨架 | 文档、CLI 骨架、示例 | 完成（LICENSE/PyPI 名发布前再定） |
 | M1 | 安全运行与观察 | `keel run` 沙箱 + 配额 + 运行记录 + 热点报告 | **完成**（26 条测试通过） |
-| M2 | 自适应原生加速 | 热点特化 → 原生内核 → 守卫 → 回退 → 缓存 → 基准 | 下一步 |
-| M3 | 自动证据与验收 | 测试套件接入、差分、fuzz、证据包与 verdict | 未开始 |
+| M2 | 自适应原生加速 | 热点特化 → 原生内核 → 守卫 → 回退 → 缓存 → 基准 | **完成**（49 条测试通过） |
+| M3 | 自动证据与验收 | 测试套件接入、差分、fuzz、证据包与 verdict | 下一步 |
 | M4 | Agent 闭环 | 报告 → Agent 诊断/补丁/PR → 三档权限 → Skill | 未开始 |
 | 以后 | 可选扩展 | C/Rust/Triton 后端、形式合同/证明插件、类型子集 DSL、自有 IR | — |
 
@@ -66,29 +66,42 @@
 
 ---
 
-## M2：自适应原生加速（下一步）
+## M2：自适应原生加速（完成，2026-12-24）
 
 **目标**：对 M1 找到的热点自动编译原生内核、加守卫、失败回退、实测有效才启用。
 
-范围（做）：
-- 优化器骨架（Python）：读 RunRecord/profile，选热点（函数/循环），记录“为什么没快起来”；
-- Numba/LLVM 后端：数组/标量数值循环特化（首先验证 `hello_hotloop.py` 的 `dot`）；
-- 守卫：入口检查类型/形状/标志；失败直接走原 Python；
-- 基准：同机、同输入、比对输出；加速比低于阈值（如 1.2x）丢弃；
-- 缓存：`code_hash + 类型形状 + 平台` 键，落盘 `.keel/cache/`；
-- 版本对照：加速路径与解释路径输出逐项一致才算通过；
-- 评估 Go daemon 抽离（见 D011；有并发/IPC 需求或性能收益证据再做，否则 Python runner 继续演进）。
+实现范围（全部完成）：
+- [x] 优化器骨架（Python，`optimizer.py`）：读 RunRecord/profile，选热点（函数/循环），记录“为什么慢/是否可特化/不支持原因”；跳过 builtin/stdlib/site-packages/venv 噪声；导入模块热点明确 `not_supported`。
+- [x] 原生后端（`clang-llvm`，D014）：把受限数值归约循环生成 C，调用系统 `cc` `-O2 -ffp-contract=off` 编译动态库，运行时 `ctypes` 按 C ABI 调用（不导入 Numba）；无编译器/编译失败自动降级为“只报告 + 解释执行”。
+- [x] 守卫与回退（`runtime_opt.py`）：入口检查精确 `numpy.ndarray`、float64、1-D、缓存 shape、C 连续；不匹配/关键字参数/内核错误一律走原 Python 并统计原因；失败不崩溃。
+- [x] 基准与验证（`_verify.py`）：在独立沙箱子进程内加载入口函数（`runpy`，不触发 `__main__`），3 组确定性输入比对 Python 与内核输出（逐位相等）；同机交替 5 次取中位数，加速比 < 1.2x 丢弃（`discarded`）。
+- [x] 缓存（`cache.py`）：key 由 `code_hash + function/line/pattern + shapes + hardware + platform` 生成 32 位 hex；落盘 `.keel/cache/<key>/`（`meta.json`、`kernel.c`、动态库）；删除缓存或更换硬件指纹/代码/平台后自动重建；`pending`→`verified` 原子更新。
+- [x] 编排与报告（`optflow.py`、`runner.py`、`_bootstrap.py`、`report.py`）：冷运行观察签名→编译→验证→缓存（`prepared`）；热运行加载缓存内核（`applied`/`fallback`）；运行记录新增 `optimization` 字段，`report.md`/终端摘要增加 Optimization 段与状态/加速比/回退原因。
+- [x] 评估 Go daemon 抽离（D011/D016）：M2 无并发/IPC 或性能瓶颈证据且环境无 Go 工具链，继续 Python runner。
 
 不做：任意 Python 代码的自动加速承诺；C 扩展/副作用/并发语义的特殊优化；GPU；改测试/期望值。
 
-**验收**（保持原规划）：
-1. `hello_hotloop.py` 的循环在同机测得稳定加速（目标 ≥ 3x，且输出与基线一致；`hello_hotloop` 输入已改为低成本构造，D013）；
-2. 传入不同 dtype/形状/非连续输入时守卫失败 → 回退，结果正确；
-3. 删除缓存或更换硬件指纹后自动重建；
-4. 不支持的代码（如动态属性操作）自动保持解释执行，报告写明原因；
-5. 优化后整体运行时间不高于基线（编译开销计入缓存后摊薄）。
+**验收**（保持原规划，全部通过）：
+1. [x] `hello_hotloop.py` 的循环在同机测得稳定加速（目标 ≥ 3x，且输出与基线一致）：
+   - 证据：`tests/test_m2_integration.py::test_hello_hotloop_prepares_then_applies_cached_kernel` 断言 `speedup >= 3.0`、`prepared`→`applied`、`dot=150000.000000`；手工实测 **102.75x**（baseline 中位 ~13.2ms，kernel ~0.117ms，3 组输入输出一致）；见 F011。
+2. [x] 传入不同 dtype/形状/非连续输入时守卫失败 → 回退，结果正确：
+   - 证据：`tests/test_m2_integration.py::test_guard_falls_back_for_dtype_shape_noncontiguous_and_list`（dtype float32 / shape 不符 / 非连续 / list，均 `fallback`、`kernel_calls=0`、输出正确、报告含原因）；`tests/test_kernel_guard.py` 10 条。
+3. [x] 删除缓存或更换硬件指纹后自动重建：
+   - 证据：`tests/test_m2_integration.py::test_cache_deletion_and_hardware_fingerprint_change_rebuild`；`tests/test_cache.py` 2 条。
+4. [x] 不支持的代码（如动态属性操作）自动保持解释执行，报告写明原因：
+   - 证据：`tests/test_m2_integration.py::test_dynamic_attribute_stays_interpreted_with_reason`（`not_supported`，原因含 `attribute`/`interpreted`，无缓存条目）；`tests/test_optimizer_analysis.py` 4 条。
+5. [x] 优化后整体运行时间不高于基线（编译开销计入缓存后摊薄）：
+   - 证据：`tests/test_m2_integration.py::test_overall_warm_run_not_slower_than_baseline`（3 次冷基线 vs 3 次热缓存子进程 wall 中位数）；手工实测热运行 ~80.8–84.5ms ≤ 冷观察 ~101.1ms（F011）。
 
-**风险**：Numba 只覆盖数值子集；若 Numba 不可用，M2 退化为“只报告 + 建议”。需在 M2 开始前确认本机 Python 3.13 可用的 Numba 版本（或调整验证环境并记录决策）。
+测试命令：`.venv/bin/python -m unittest discover -s tests -v`（49 条通过，约 16s）。
+
+**风险/局限**：
+- 原生后端只覆盖 MVP 受限数值归约子集（1–2 个 float64 1-D 连续数组、`zip`/单数组循环、`+`/`-`/`*`、float 累加器）；其他代码保持解释执行。
+- 阈值 1.2x 是保守下限；验收 #1 目标 ≥3x 由 `hello_hotloop.py` 实测满足（~100x）。极小输入（如 n=1）会因调用开销 `discarded`。
+- 父进程在准备阶段会调用系统 C 编译器并做一次沙箱验证（子进程），编译/基准开销只在缓存未命中时发生。
+- macOS 新路径 dylib 首次 `dlopen` 有一次性校验开销（F008）；M2 将内核先落到最终缓存路径再验证，使首次热运行复用已验证路径（D017）。
+- 热运行仍带 cProfile 与守卫包装开销，但实测不高于基线观察运行。
+- 沙箱范围/局限同 M1（macOS `partial`、Linux bwrap 待实机验证、内存配额 20ms 轮询）。
 
 ---
 

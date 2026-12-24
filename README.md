@@ -4,7 +4,7 @@
 
 写的时候是普通 Python；跑的时候自动进沙箱、按配额执行、热点自动变原生内核、失败自动退回；人只在异常和需要授权时出现。
 
-**状态（2026-12-24）：M1 完成** —— `keel run` 已能在默认沙箱与配额下运行普通 Python，产出 `runs.jsonl` 运行记录、`report.md` 热点/异常报告；M2（自适应原生加速）下一步。M2–M4 仍是规划。详见 [docs/PLAN.md](docs/PLAN.md)。
+**状态（2026-12-24）：M1、M2 完成** —— `keel run` 在默认沙箱与配额下运行普通 Python，产出 `runs.jsonl` 运行记录与 `report.md` 热点报告；M2 自动识别数值归约热点（如 `hello_hotloop.py` 的 `dot`），生成并编译 C 原生内核、加严格守卫、实测输出一致且 ≥1.2x 加速后写入缓存，下次运行自动启用，守卫不匹配则回退 Python 并记录原因。M3（自动证据与验收）下一步，M4 仍是规划。详见 [docs/PLAN.md](docs/PLAN.md)。
 
 ---
 
@@ -65,56 +65,62 @@
    - 授权后：白名单内的低风险改动才自动合
 ```
 
-## 快速开始（M1）
+## 快速开始（M1–M2）
 
 ```sh
 python3.13 -m venv .venv
-.venv/bin/pip install -e python          # 需要 Python 3.10+
+.venv/bin/pip install -e "python[optimize]"  # 核心 runner 纯标准库；optimize 额外安装 numpy
 .venv/bin/keel status                   # 查看当前阶段
 .venv/bin/keel plan                     # 查看规划文档位置
 
 # 普通 Python 脚本在默认沙箱+配额下运行，写出记录和报告
+# 首次运行：观察热点 → 编译/验证 C 内核 → 写缓存（状态 prepared）
+.venv/bin/keel run examples/hello_hotloop.py --out .keel-out
+
+# 再次运行：命中缓存内核（状态 applied），守卫不匹配则回退（fallback）
 .venv/bin/keel run examples/hello_hotloop.py --out .keel-out
 
 # 无限循环：墙钟 1.2s 到点被杀，exit 137，timeout: true
 .venv/bin/keel run examples/infinite_loop.py --out .keel-out --wall-ms 1200
 
-# 测试（标准库 unittest，无第三方依赖）
+# 测试（标准库 unittest，无第三方依赖；优化示例需 numpy）
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
 默认输出目录为 `~/.keel`（可用 `KEEL_HOME` 覆盖）；`--out DIR` 指定本次输出目录：
-- `runs.jsonl`：每次运行追加一条 `RunRecord`（含 `sandbox.strength`、`exit`、`quota_used`、`profile`、`exception`、`artifacts`）；
-- `report.md`：最近一次运行的人类可读摘要；
+- `runs.jsonl`：每次运行追加一条 `RunRecord`（含 `sandbox.strength`、`exit`、`quota_used`、`profile`、`exception`、`optimization`、`artifacts`）；
+- `report.md`：最近一次运行的人类可读摘要（含 `## Optimization`：状态、后端、加速比、守卫/回退原因）；
 - `profile.json`：最近一次 cProfile 原始数据（若进程被杀得早则可能没有）。
+
+原生内核缓存默认在 `<workspace>/.keel/cache/<key>/`（`KEEL_CACHE_DIR` 可覆盖），key 由代码哈希、函数/行号/模式、输入形状、平台和硬件指纹生成；删除缓存、改代码或换硬件指纹会自动重建。`KEEL_HW_FINGERPRINT` 可用于模拟/覆盖硬件指纹。
 
 管理员/平台配额覆盖：`--wall-ms` / `--cpu-ms` / `--mem-mb`（默认 30000 ms / 10000 ms / 512 MB）。这是平台策略覆盖，不是开发者写在代码里的合同；非法值启动前拒绝（退出码 2）。
 
-M1 只观察、不改代码、不做自动加速。沙箱强度会显式记录并展示：macOS `partial`（`sandbox-exec`）；Linux `full`（`bwrap` 命令构造已实现，尚未在 Linux 实机验证）；无沙箱后端时 `none` + 警告。
+安全边界：沙箱强度显式记录并展示——macOS `partial`（`sandbox-exec`）；Linux `full`（`bwrap` 命令构造已实现，尚未在 Linux 实机验证）；无沙箱后端时 `none` + 警告。优化器父进程只做 AST 分析与编译，不执行用户代码、不改源文件；验证与基准在独立沙箱子进程内运行。
 
 ## 文档
 
 - [docs/VISION.md](docs/VISION.md) —— 第一性原理、定位与取舍
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 系统架构、组件、数据对象、运行时序
 - [docs/PLAN.md](docs/PLAN.md) —— 里程碑、范围、验收标准、风险
-- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D013）
-- `task_plan.md` / `findings.md` / `progress.md` —— M1 执行工作记忆、实测发现与执行日志
+- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D017）
+- `task_plan.md` / `findings.md` / `progress.md` —— 执行工作记忆、实测发现与执行日志
 
 ## 仓库结构
 
 ```text
 keel/
-├── python/src/keel/     # CLI、策略、沙箱、runner、bootstrap 观察、记录与报告（M1 已实现）
-├── tests/               # 标准库 unittest（单元 + 集成 + fixtures）
+├── python/src/keel/     # CLI、策略、沙箱、runner、观察、优化器/内核/守卫/缓存/验证、记录与报告
+├── tests/               # 标准库 unittest（49 条：单元 + 集成 + fixtures）
 ├── examples/            # hello_hotloop.py、infinite_loop.py
-├── runtime/             # Go daemon 占位（M1 实现为 Python runner，见 D011）
+├── runtime/             # Go daemon 占位（M2 评估后不抽离，见 D016）
 ├── skills/              # Agent Skill 占位（M4 起）
 └── docs/                # 规划与决策文档
 ```
 
 ## 下一步
 
-按 [docs/PLAN.md](docs/PLAN.md) 进入 **M2（自适应原生加速）**：先确认 Python 3.13 下 Numba 兼容性，再按测试先行实现热点选择 → 特化编译 → 守卫/回退 → 缓存 → 同机基准。
+M1（安全运行与观察）与 M2（自适应原生加速）已完成并验证。按 [docs/PLAN.md](docs/PLAN.md) 进入 **M3（自动证据与验收）**：接入已有测试套件、新旧版本差分、fuzz、证据包 `EvidenceBundle` 与 `verdict`。
 
 ## License
 

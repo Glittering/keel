@@ -86,3 +86,26 @@
 
 - 当前环境无 `go` 工具链（`command -v go` 无结果）；M2 无并发运行、常驻服务或跨进程缓存共享需求；优化编排（AST、编译、验证）与 Python 子进程绑定紧密。
 - 结论：M2 不抽 Go daemon，继续 Python runner（见 D016）；接口仍为 CLI/JSONL/JSON。
+
+### F011 M2 S3 端到端实测（2026-12-24）
+
+- 环境：macOS 27（arm64），Python 3.13.15，`/usr/bin/cc`（Apple clang），`numpy==2.5.5`。
+- 缓存冷运行 `examples/hello_hotloop.py`（`keel run`，临时 `KEEL_CACHE_DIR`）：
+  - 子进程 wall 101.08ms；`profile.top[0].func == "dot"`；`verification.cases == 3` 且 `outputs_equal: true`；
+  - 同机基准 `baseline_median_ms` 约 13.2ms，`kernel_median_ms` 约 0.117ms，`speedup` **102.75x**（不同次运行 102–113x，稳定 ≥ 3x 验收目标）；
+  - 状态 `prepared`，写入 `.keel/cache/<32-hex>/`（`meta.json`、`kernel.c`、`kernel.dylib`）。
+- 缓存热运行（同一脚本第二次/第三次）：
+  - 状态 `applied`，`cache.hit: true`，`runtime` 为 `calls=1, kernel_calls=1, fallback_calls=0, guard_passed=1, guard_failed=0`；
+  - 子进程 wall 84.54ms / 80.77ms，低于基线观察运行的 101.08ms（验收 #5）；`benchmark` 与 `verification` 直接复用缓存元数据，不重新编译/基准。
+- 守卫回退（先冷运行 `tests/fixtures/guarded_dot.py` 生成缓存，再切换输入）：
+  - dtype：`arg0: dtype float32 != float64`，输出仍为 `dot=150000.000000`；
+  - shape：`arg0: shape (100000,) != (200000,)`，输出 `dot=75000.000000`；
+  - 非连续：`arg0: not contiguous`，输出 `dot=150000.000000`；
+  - list：`arg0: type list != numpy.ndarray`，输出 `dot=150000.000000`；
+  - 均为 `status=fallback`、`cache.hit=true`、`kernel_calls=0`、`guard_failed=1`，原因写入记录/报告/终端摘要。
+- 缓存失效：删除缓存目录或更改 `KEEL_HW_FINGERPRINT`（`hw-A` → `hw-B`）后下一次运行自动 `prepared` 重建；新指纹生成不同 key，旧条目保留；再次运行 `applied`。
+- 收益不足：`tests/fixtures/tiny_dot.py`（n=1）测得 speedup 0.199x < 1.2x，状态 `discarded`，原因含 `threshold`，不写缓存。
+- 不支持代码：`tests/fixtures/dynamic_attr.py` 状态 `not_supported`，原因含 `attribute`/`interpreted`，不写缓存，输出正确。
+- 验证器伪造内核（返回常数 42.0）：在子进程对比 3 组确定性输入时检出 `output_mismatch`，不写缓存（测试覆盖）。
+- 测试：全量 **49/49 通过**（`.venv/bin/python -m unittest discover -s tests -v`，约 16.4s）；M1 26 条回归全部通过。
+- 实现要点：`cache.py`（确定性 32-hex key、原子落盘 `pending`→`verified`、失效校验）；`_verify.py`（父进程仅准备配置，子进程沙箱内 `runpy` 加载函数、比对输出并用中位数计时，阈值 1.2x、5 次交替重复、3 组输入）；`optflow.py`（冷/热运行编排）；`_bootstrap.py`（AST 内存注入观察/守卫包装，不改源文件，过滤 Keel 包自身帧）；`runtime_opt.py`（懒加载 numpy/ctypes，保持热路径轻量）；`report.py`（Optimization 段与摘要）。

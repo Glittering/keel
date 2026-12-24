@@ -113,3 +113,15 @@
 - **背景**：D011 约定在 M2 根据并发/IPC/性能需求评估是否抽 Go daemon。
 - **证据**（F010）：无 Go 工具链；M2 无并发运行或常驻服务需求；优化编译/验证与 Python 子进程、AST 绑定紧密；Python runner 监控开销未成为瓶颈（M1 验收与 M2 整体时间目标可在 Python 内达成）。
 - **决定**：M2 保持 `python/src/keel/` 的 Python runner + 优化器，不新增 Go 进程；接口保持 CLI / JSONL / JSON 语言无关。以后出现并发调度、常驻服务或监控开销实测瓶颈时再按 D011 评估抽离。
+
+## D017：M2 验证/缓存流程：独立沙箱子进程验证、先落最终缓存路径再验证
+
+- **背景**：D014/D005 要求原生内核必须“实测输出一致且加速达标才启用”，且 F008 记录了 macOS 对新路径 dylib 首次 `dlopen` 的一次性校验开销（60–274ms）；验收 #5 要求缓存热运行整体不慢于基线。
+- **决定**：
+  1. 父进程（`optflow.py`）只做 AST 分析、C 生成/编译与编排，不导入/执行用户代码；验证与基准在独立 `sandbox-exec`/`bwrap` 子进程（`_verify.py`）内完成，子进程以非 `__main__` 模块名 `runpy` 加载入口脚本，校验函数所在文件与起始行；
+  2. 用 3 组确定性随机 `float64` 1-D 连续输入逐位比对 Python 与内核输出；同机交替计时 5 次取中位数，阈值 `speedup >= 1.2x`，否则 `discarded` 且不留缓存条目；输出不一致 `discarded`（`output_mismatch`）；
+  3. 缓存条目先以 `status: "pending"` 原子写到最终路径 `.keel/cache/<key>/`（含 `kernel.c` 与动态库），再让验证子进程加载该最终路径的内核；通过后原子更新为 `status: "verified"` 并写入 `benchmark`/`verification`，失败则删除该条目；
+  4. 缓存 key = SHA-256(`schema/backend/code_hash/function/line/pattern/shapes/hardware/platform`) 前 32 位 hex；热运行仅在 `code_hash/hardware/platform` 全部匹配、状态 `verified` 且内核文件存在时启用，复用缓存中的 `benchmark`/`verification`，不重复基准；
+  5. 热路径守卫严格：精确 `numpy.ndarray`（非子类）、`dtype == float64`、`ndim == 1`、形状匹配缓存签名、C 连续；否则回退 Python 并记录原因。
+- **代价/边界**：准备阶段付出一次编译+验证子进程开销（缓存未命中时）；缓存命中路径不重新验证（依赖 key 中的代码/硬件/平台/形状指纹）；M2 只支持受限数值归约子集，其他保持解释执行并写明原因。
+- **证据**：F011；`tests/test_m2_integration.py`（7 条）、`tests/test_cache.py`（2 条）、`tests/test_kernel_guard.py`（10 条）。

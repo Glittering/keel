@@ -92,3 +92,18 @@
   - `runtime_opt.py`：`guard_arrays` 严格检查精确 `numpy.ndarray` + float64 + 1-D + 缓存 shape + C 连续；`wrap_with_kernel` 逐 plan 守卫→内核调用，任何不匹配/异常回退原 Python 并统计原因。
 - 结果：S2 10/10 通过；全量 40/40 通过（5.9s）。
 - 下一步：S3 写端到端流程测试（基线观察 → 编译/验证/基准 → 缓存 → 下次热运行 / 守卫回退 / 缓存删除与硬件指纹重建 / 不支持原因 / 整体不慢于基线）并跑红。
+
+### S3 实测基准、守卫回退与缓存（完成）
+
+- 测试先行提交 `8a1a07f`：`tests/test_m2_integration.py`（7 条端到端）+ `tests/test_cache.py`（2 条 key/落盘/失效）；夹具 `guarded_dot.py`、`tiny_dot.py`，`dynamic_attr.py` 补 `main()`；红测 `ModuleNotFoundError: keel.cache` / `keel._verify`。
+- 实现：
+  - `cache.py`：确定性 32 位 hex key（code_hash/function/line/pattern/shapes/hardware/platform）；`store_entry` 临时目录原子替换落盘 `meta.json`/`kernel.c`/内核动态库；`load_plans` 校验 schema/backend/status/key/字段/内核文件存在；`update_meta` 原子更新。
+  - `_verify.py`：父进程仅写配置并启动沙箱子进程；子进程 `runpy` 以非 `__main__` 模块名加载入口（跳过主函数），校验函数定义文件与起始行；3 组确定性随机输入比对 Python 与内核输出（逐位相等）；同机交替计时 5 次取中位数，阈值 1.2x；结果 JSON 返回父进程。
+  - `optflow.py`：冷运行读取观察签名 → 生成/编译 C 内核 → 先在最终缓存路径写入 `pending` 条目 → 对该路径执验证与基准 → 通过则 `verified`，否则删除/标记 `discarded`；热运行读取 `optimization_runtime` 判定 `applied`/`fallback` 并复用缓存中的 `benchmark`/`verification`；优化异常永不拖垮用户运行。
+  - `optimizer.py`：跳过 builtin/stdlib/site-packages/venv 噪声行；导入模块热点仍 `not_supported`；只有噪声时回退分析入口源码中的唯一数值归约候选（`tiny_dot.py` 走基准后被丢弃）。
+  - `runtime_opt.py`：模块导入保持轻量（仅标准库）；`observe` 记录首次调用签名；`instrument` 读取 `KEEL_OPT_CONFIG` 安装守卫 wrapper；ctypes/numpy 按需懒加载。
+  - `_bootstrap.py`：冷运行通过内存 AST 给入口数值归约函数注入 `observe`；热运行注入 `instrument`；过滤 Keel 包内帧；输出附带 `observation`/`optimization_runtime`。
+  - `runner.py`：计算 code_hash/平台/硬件指纹，运行前查缓存计划并在沙箱子进程设置 `KEEL_OPT_CONFIG`；运行后按 cold/warm 调 `optflow`；运行失败跳过优化；记录写入 `optimization` 字段。
+  - `report.py`：`report.md` 增加 `## Optimization` 段，终端摘要增加 optimization 行（状态、函数、speedup、kernel/fallback、原因）。
+- 结果：S3 新增 9 条通过；全量 **49/49 通过**（约 16.4s）；手工验收证据见 findings F011。M2 五条验收全部满足。
+- 下一步：更新文档/版本（M2 完成），提交后进入 M3。
