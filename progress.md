@@ -29,3 +29,14 @@
 - 结果：19/19 通过（含 S1 的 12 条）。
 - 手工验证 `hello_hotloop.py`：wall 46ms，`dot` 为第 1 热点（self 2.765ms，占 71.2%），报告含 `sandbox: partial`。
 - 下一步：写 S3 配额测试并跑红。
+
+### S3 配额强制（完成）
+
+- 测试先行提交 `4e79712`：`tests/test_quotas.py`（4 条：wall/cpu/memory/非法配额）+ `examples/infinite_loop.py` + 安全夹具（`long_loop.py` 带 4s 安全闹钟，避免红测孤儿；`memory_hog.py` 上限 160MB，红测安全退出）。红测：CLI 还不识别配额参数，4 条失败。
+- 实现：
+  - `runner.py`：子进程 `preexec_fn` 设置 `RLIMIT_CPU`（soft=ceil(cpu_ms/1000)，hard=soft+1）；父进程循环 `wait4(WNOHANG)`，按墙钟 `SIGKILL` 进程组；每 20ms 用 `ps -o rss= -p` 采样，超 `mem_mb` 立即 `SIGKILL`；`rusage`/采样峰值取最大。
+  - 退出归因：`timeout` / `cpu_limit`（SIGXCPU 或忽略后硬限 SIGKILL）/ `memory_limit`，写入 `exit.reason`、`status` 与布尔标记；`keel run` 返回 128+signal（如 137/152）。
+  - `cli.py`：`--wall-ms/--cpu-ms/--mem-mb` 作为管理员/平台配额覆盖（非代码合同）；非法值在启动前报错返回 2，不写记录。
+- 结果：配额 4/4 通过；全量 23/23 通过（3.3s）。
+- 手工验证 `examples/infinite_loop.py --wall-ms 1200`：1205ms 被杀，exit 137，`timeout: true`。
+- 下一步：S4 补齐验收覆盖、更新文档与决策，复核五条验收。

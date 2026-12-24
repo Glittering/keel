@@ -47,7 +47,15 @@ def cmd_plan(_: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    policy = Policy()
+    try:
+        policy = Policy().with_quota(
+            wall_ms=args.wall_ms,
+            cpu_ms=args.cpu_ms,
+            mem_mb=args.mem_mb,
+        )
+    except ValueError as exc:
+        print(f"keel run: invalid policy: {exc}", file=sys.stderr)
+        return 2
     try:
         result = run_script(args.script, policy=policy, out_dir=args.out)
     except FileNotFoundError:
@@ -79,6 +87,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("script", help="Python entry script")
     p_run.add_argument("--out", help="directory for runs.jsonl, report.md and profile.json")
+    p_run.add_argument(
+        "--wall-ms",
+        type=int,
+        default=None,
+        help="admin/platform wall-clock quota override in ms (default 30000)",
+    )
+    p_run.add_argument(
+        "--cpu-ms",
+        type=int,
+        default=None,
+        help="admin/platform CPU quota override in ms (default 10000)",
+    )
+    p_run.add_argument(
+        "--mem-mb",
+        type=int,
+        default=None,
+        help="admin/platform memory quota override in MB (default 512)",
+    )
     p_run.set_defaults(func=cmd_run)
 
     return parser

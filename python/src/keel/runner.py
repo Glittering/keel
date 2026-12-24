@@ -1,14 +1,23 @@
 """Run a plain Python script under the Keel sandbox and produce a RunRecord.
 
-M1 scope: observe only. No source modification, no native acceleration, no
-LLM/agent calls. Quota enforcement is added in the next slice.
+M1 scope: default-safe execution, quotas, observation, records and reports.
+No source modification, no native acceleration, no LLM/agent calls.
+
+Quota enforcement:
+- wall: parent polls elapsed time and SIGKILLs the process group.
+- CPU: child RLIMIT_CPU (soft=ceil(cpu_ms/1000), hard=soft+1) -> SIGXCPU.
+- memory: parent samples RSS (ps) and SIGKILLs above mem_mb (macOS 27 rejects
+  lowering RLIMIT_AS/DATA; see findings.md F002).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
+import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +31,8 @@ from .policy import Policy
 from .report import render_markdown, render_summary
 from .sandbox import build_sandbox
 
+_PS_BIN: str | None = None
+
 
 @dataclass
 class RunResult:
@@ -31,8 +42,70 @@ class RunResult:
     summary: str
 
 
-def _wait_with_rusage(proc: subprocess.Popen) -> tuple[int, Any]:
-    """Wait for proc without letting Popen reap it, so we get exact rusage."""
+def _ps_bin() -> str:
+    global _PS_BIN
+    if _PS_BIN is None:
+        _PS_BIN = shutil.which("ps") or "/bin/ps"
+    return _PS_BIN
+
+
+def _make_cpu_limit(soft_seconds: int):
+    def _apply() -> None:
+        resource.setrlimit(resource.RLIMIT_CPU, (soft_seconds, soft_seconds + 1))
+
+    return _apply
+
+
+def _sample_rss_kb(pid: int) -> int:
+    """Current resident set size in KB, or 0 when the process is already gone."""
+    try:
+        completed = subprocess.run(
+            [_ps_bin(), "-o", "rss=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if completed.returncode != 0:
+        return 0
+    text = completed.stdout.strip()
+    if not text:
+        return 0
+    try:
+        return int(text.splitlines()[0].strip())
+    except ValueError:
+        return 0
+
+
+def _kill_group(pid: int, sig: int = signal.SIGKILL) -> None:
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        pass
+
+
+def _reap(pid: int) -> tuple[int, Any]:
+    while True:
+        try:
+            _, status, rusage = os.wait4(pid, 0)
+            break
+        except InterruptedError:
+            continue
+    return os.waitstatus_to_exitcode(status), rusage
+
+
+def _wait_with_limits(
+    proc: subprocess.Popen, policy: Policy, started: float
+) -> tuple[int, Any, str | None, float]:
+    """Wait for proc while enforcing wall and memory quotas.
+
+    Returns (returncode, rusage, reason, peak_rss_mb_sampled).
+    """
+    reason: str | None = None
+    peak_rss_kb = 0
+    next_probe = 0.0
+
     while True:
         try:
             pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
@@ -40,27 +113,52 @@ def _wait_with_rusage(proc: subprocess.Popen) -> tuple[int, Any]:
             continue
         if pid != 0:
             proc.returncode = os.waitstatus_to_exitcode(status)
-            return proc.returncode, rusage
-        time.sleep(0.005)
+            return proc.returncode, rusage, reason, peak_rss_kb / 1024.0
+
+        now = time.monotonic()
+        elapsed_ms = (now - started) * 1000.0
+        if elapsed_ms >= policy.wall_ms:
+            reason = "timeout"
+            _kill_group(proc.pid)
+            break
+
+        if now >= next_probe:
+            rss_kb = _sample_rss_kb(proc.pid)
+            if rss_kb > peak_rss_kb:
+                peak_rss_kb = rss_kb
+            if rss_kb / 1024.0 > policy.mem_mb:
+                reason = "memory_limit"
+                _kill_group(proc.pid)
+                break
+            next_probe = now + 0.02
+
+        time.sleep(0.01)
+
+    returncode, rusage = _reap(proc.pid)
+    proc.returncode = returncode
+    if reason is not None and returncode >= 0:
+        # The process exited on its own between our check and the kill.
+        reason = None
+    return returncode, rusage, reason, peak_rss_kb / 1024.0
 
 
 def _exit_info(returncode: int) -> dict[str, Any]:
     if returncode < 0:
         sig = -returncode
         code = 128 + sig
-        signal: int | None = sig
+        exit_signal: int | None = sig
     else:
         code = returncode
-        signal = None
+        exit_signal = None
     if returncode == 0:
         status = "ok"
-    elif signal is not None:
+    elif exit_signal is not None:
         status = "signaled"
     else:
         status = "error"
     return {
         "code": code,
-        "signal": signal,
+        "signal": exit_signal,
         "timeout": False,
         "cpu_limit": False,
         "memory_limit": False,
@@ -69,7 +167,7 @@ def _exit_info(returncode: int) -> dict[str, Any]:
     }
 
 
-def _peak_mem_mb(rusage: Any) -> float:
+def _rusage_peak_mem_mb(rusage: Any) -> float:
     if sys.platform == "darwin":
         return rusage.ru_maxrss / (1024.0 * 1024.0)
     return rusage.ru_maxrss / 1024.0
@@ -113,14 +211,26 @@ def run_script(
         env["TEMP"] = str(tmp_dir)
         env["TMP"] = str(tmp_dir)
 
+        cpu_soft_seconds = max(1, math.ceil(policy.cpu_ms / 1000.0))
         started = time.monotonic()
         proc = subprocess.Popen(
             list(sandbox_plan.argv),
             cwd=str(workspace),
             env=env,
             start_new_session=True,
+            preexec_fn=_make_cpu_limit(cpu_soft_seconds),
         )
-        returncode, rusage = _wait_with_rusage(proc)
+        try:
+            returncode, rusage, reason, sampled_peak_mb = _wait_with_limits(
+                proc, policy, started
+            )
+        except BaseException:
+            _kill_group(proc.pid)
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            raise
         wall_ms = (time.monotonic() - started) * 1000.0
 
         raw_profile: bytes | None = None
@@ -131,6 +241,28 @@ def run_script(
                 raw_profile = None
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    cpu_ms = (rusage.ru_utime + rusage.ru_stime) * 1000.0
+
+    # CPU limit shows up as SIGXCPU. If a script ignores SIGXCPU, RLIMIT_CPU's
+    # hard limit kills it with SIGKILL one CPU-second later.
+    if reason is None and returncode == -int(signal.SIGXCPU):
+        reason = "cpu_limit"
+    elif (
+        reason is None
+        and returncode == -int(signal.SIGKILL)
+        and cpu_ms >= policy.cpu_ms
+    ):
+        reason = "cpu_limit"
+
+    exit_info = _exit_info(returncode)
+    status = exit_info.pop("_status")
+    if reason is not None:
+        exit_info["reason"] = reason
+        exit_info["timeout"] = reason == "timeout"
+        exit_info["cpu_limit"] = reason == "cpu_limit"
+        exit_info["memory_limit"] = reason == "memory_limit"
+        status = reason
 
     profile: dict[str, Any] = {"available": False, "total_ms": 0.0, "top": []}
     exception = None
@@ -153,9 +285,7 @@ def run_script(
             profile_dest.write_bytes(raw_profile)
             trace_digest = _record.sha256_bytes(raw_profile)
 
-    exit_info = _exit_info(returncode)
-    status = exit_info.pop("_status")
-    cpu_ms = (rusage.ru_utime + rusage.ru_stime) * 1000.0
+    peak_mem_mb = max(_rusage_peak_mem_mb(rusage), sampled_peak_mb)
     artifacts = [str(report_path)]
     if profile_dest.exists():
         artifacts.append(str(profile_dest))
@@ -182,7 +312,7 @@ def run_script(
         "quota_used": {
             "wall_ms": round(wall_ms, 2),
             "cpu_ms": round(cpu_ms, 2),
-            "peak_mem_mb": round(_peak_mem_mb(rusage), 2),
+            "peak_mem_mb": round(peak_mem_mb, 2),
         },
         "exit": exit_info,
         "status": status,
