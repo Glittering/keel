@@ -67,3 +67,14 @@
 - 决策：D014（clang/LLVM AOT + ctypes 后端，Numba 仅探测备选）、D015（`hello_hotloop.py` 输入改 numpy float64 数组，输出/函数/循环不变）、D016（M2 不抽 Go daemon）。
 - `examples/hello_hotloop.py` 已按 D015 调整；M1 全量 26/26 通过。
 - 下一步：S1 先写优化器热点分析/不支持原因测试并跑红。
+
+### S1 优化器热点分析与原因（完成）
+
+- 测试先行提交 `ecc18e6`：`tests/test_optimizer_analysis.py`（4 条：识别 `dot` 数值归约、动态属性拒绝并写明原因、导入模块热点暂不支持、无 profile 无热点）+ 夹具；红测 `ModuleNotFoundError: keel.optimizer`。
+- 实现 `python/src/keel/optimizer.py`（无第三方依赖、只做 AST 解析不执行用户代码）：
+  - `analyze_record`：取 profile 最高热点 → 校验在入口脚本内 → 解析 AST 顶层 `def`；
+  - 模式匹配：float 累加器初始化 + 单循环（`zip(a,b)` 1–2 参数或单参数）+ `acc += 数值表达式`（仅 `+/-/*` 与循环变量/数值常量）+ `return acc`；
+  - 不支持原因：带装饰器/默认参数/动态属性/函数调用/下标/其他语句等；
+  - `find_candidate_functions` 供基线观察注入使用。
+- 结果：4/4 通过。
+- 下一步：S2 写内核生成/守卫/回退与缓存集成测试并跑红。
