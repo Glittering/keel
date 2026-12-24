@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "keel-runtime"
+version = "0.0.1"
+description = "Keel: default-safe execution, adaptive native acceleration, and evidence-based acceptance for ordinary Python."
+readme = { text = "Keel: default-safe execution, adaptive native acceleration, and evidence-based acceptance for ordinary Python.", content-type = "text/markdown" }
+requires-python = ">=3.10"
+license = { text = "TBD" }
+dependencies = []
+
+[project.scripts]
+keel = "keel.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
