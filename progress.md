@@ -107,3 +107,12 @@
   - `report.py`：`report.md` 增加 `## Optimization` 段，终端摘要增加 optimization 行（状态、函数、speedup、kernel/fallback、原因）。
 - 结果：S3 新增 9 条通过；全量 **49/49 通过**（约 16.4s）；手工验收证据见 findings F011。M2 五条验收全部满足。
 - 下一步：更新文档/版本（M2 完成），提交后进入 M3。
+
+## M3 自动证据与验收
+
+### S1 EvidenceBundle、verdict 与 markdown（完成）
+
+- 测试先行提交 `3f1f0c2`：`tests/test_evidence_bundle.py`（6 条：完整 bundle/markdown、差分失败→fail、测试被改→fail、证据缺失→insufficient_evidence、基准阈值/手动误差→判定、bundle_id 确定性）；红测 `ModuleNotFoundError: keel.evidence`。
+- 实现 `python/src/keel/evidence.py` 核心：`make_bundle`、`compute_verdict`（硬失败→fail；缺失/错误→insufficient_evidence；全部通过→pass）、`render_markdown`（schema/verdict/candidate/baseline + Tests/Differential/Fuzz/Benchmark/Fallback/Reasons）。
+- 结果：6/6 通过。
+- 下一步：S2 测试发现/执行与测试保护（哈希清单、pytest/unittest 解析）。
