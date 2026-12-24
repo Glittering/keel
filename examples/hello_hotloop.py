@@ -6,10 +6,10 @@ Expected findings:
 - M1 report: the hotspot is `dot` (the pure-Python elementwise loop).
 - M2 report: `dot` is specialized into a native kernel with guards; fallback on
   non-float / ragged input still returns the correct Python result.
-"""
 
-import random
-import time
+Note: inputs are built with cheap list repetition on purpose, so random-number
+generation does not dominate the profile and hide the hot loop.
+"""
 
 
 def dot(a, b):
@@ -19,21 +19,13 @@ def dot(a, b):
     return total
 
 
-def make_vec(n, seed):
-    rng = random.Random(seed)
-    return [rng.random() for _ in range(n)]
-
-
 def main():
     n = 200_000
-    a = make_vec(n, 1)
-    b = make_vec(n, 2)
+    a = [1.5] * n
+    b = [0.5] * n
     print(f"n={n}")
-    t0 = time.perf_counter()
     s = dot(a, b)
-    t1 = time.perf_counter()
     print(f"dot={s:.6f}")
-    print(f"dot_seconds={t1 - t0:.6f}")
 
 
 if __name__ == "__main__":
