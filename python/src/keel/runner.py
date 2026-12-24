@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import optflow
 from . import record as _record
 from .policy import Policy
 from .report import render_markdown, render_summary
@@ -192,6 +193,11 @@ def run_script(
     if not entry_abs.is_file():
         raise FileNotFoundError(entry_arg)
 
+    code_hash = _record.sha256_file(entry_abs)
+    cache_dir = optflow.cache_dir_for(workspace)
+    hardware, platform_info = optflow.environment()
+    warm_plans = optflow.load_plans(cache_dir, code_hash, hardware, platform_info)
+
     out_path = Path(out_dir) if out_dir is not None else _record.default_out_dir()
     out_path.mkdir(parents=True, exist_ok=True)
     report_path = out_path / "report.md"
@@ -215,6 +221,10 @@ def run_script(
         env["TMPDIR"] = str(tmp_dir)
         env["TEMP"] = str(tmp_dir)
         env["TMP"] = str(tmp_dir)
+        if warm_plans:
+            opt_config_path = tmp_dir / "opt_config.json"
+            optflow.write_child_config(opt_config_path, warm_plans)
+            env["KEEL_OPT_CONFIG"] = str(opt_config_path)
 
         cpu_soft_seconds = max(1, math.ceil(policy.cpu_ms / 1000.0))
         started = time.monotonic()
@@ -272,21 +282,23 @@ def run_script(
     profile: dict[str, Any] = {"available": False, "total_ms": 0.0, "top": []}
     exception = None
     trace_digest = None
+    payload_data: dict[str, Any] | None = None
     if raw_profile is not None:
         try:
-            payload = json.loads(raw_profile.decode("utf-8"))
+            parsed = json.loads(raw_profile.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            payload = None
-        if isinstance(payload, dict):
-            payload_profile = payload.get("profile")
+            parsed = None
+        if isinstance(parsed, dict):
+            payload_data = parsed
+            payload_profile = parsed.get("profile")
             if isinstance(payload_profile, dict):
                 profile = {
                     "available": True,
                     "total_ms": payload_profile.get("total_ms", 0.0),
                     "top": payload_profile.get("top", []),
                 }
-            if isinstance(payload.get("exception"), dict):
-                exception = payload["exception"]
+            if isinstance(parsed.get("exception"), dict):
+                exception = parsed["exception"]
             profile_dest.write_bytes(raw_profile)
             trace_digest = _record.sha256_bytes(raw_profile)
 
@@ -299,7 +311,7 @@ def run_script(
         "run_id": _record.new_run_id(),
         "created_at": _record.utc_now_iso(),
         "entry": entry_arg,
-        "code_hash": _record.sha256_file(entry_abs),
+        "code_hash": code_hash,
         "policy_version": policy.version,
         "workspace": str(workspace),
         "backend": _record.backend_info(),
@@ -327,6 +339,41 @@ def run_script(
         "artifacts": artifacts,
         "warnings": [sandbox_plan.warn] if sandbox_plan.warn else [],
     }
+
+    if warm_plans and status == "ok":
+        runtime_payload = (
+            payload_data.get("optimization_runtime")
+            if isinstance(payload_data, dict)
+            else None
+        )
+        try:
+            optimization = optflow.warm_optimization(
+                warm_plans,
+                runtime_payload if isinstance(runtime_payload, dict) else None,
+                cache_dir,
+            )
+        except Exception as exc:  # optimization must never crash the run
+            optimization = optflow.error_optimization(exc)
+    elif status != "ok":
+        optimization = optflow.skipped(rec)
+    else:
+        observation = (
+            payload_data.get("observation")
+            if isinstance(payload_data, dict)
+            else None
+        )
+        try:
+            optimization = optflow.cold_optimization(
+                rec,
+                observation if isinstance(observation, dict) else None,
+                cache_dir,
+                hardware,
+                platform_info,
+                entry_abs,
+            )
+        except Exception as exc:  # optimization must never crash the run
+            optimization = optflow.error_optimization(exc)
+    rec["optimization"] = optimization
 
     markdown = render_markdown(rec)
     report_path.write_text(markdown, encoding="utf-8")

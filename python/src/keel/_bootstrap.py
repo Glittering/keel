@@ -1,8 +1,13 @@
 """Child-side bootstrap: run a plain Python script under cProfile and write results.
 
 This module runs inside the sandboxed child interpreter. It never calls an LLM
-and never modifies user code. It writes a JSON profile/exception file so the
-parent runtime can build a RunRecord even when the script exits nonzero.
+and never modifies user code on disk. It writes a JSON profile/exception file
+so the parent runtime can build a RunRecord even when the script exits nonzero.
+
+M2 adds two in-memory AST hooks (the user's source file is never rewritten):
+- cold/baseline run: wrap recognized numeric-reduction functions with a
+  first-call signature observer so the optimizer can see actual inputs;
+- warm cached run: wrap the cached-kernel target with the guarded dispatcher.
 """
 
 from __future__ import annotations
@@ -17,15 +22,19 @@ import traceback
 from pathlib import Path
 
 _BOOTSTRAP_FILE = os.path.abspath(__file__)
+_KEEL_PKG_DIR = os.path.dirname(_BOOTSTRAP_FILE)
 
 
 def _hotspots(profiler: cProfile.Profile, top_n: int) -> tuple[float, list[dict]]:
     stats = pstats.Stats(profiler)
     rows: list[dict] = []
     for (filename, lineno, func), (cc, nc, tt, ct, _callers) in stats.stats.items():
-        # Never report the profiler bootstrap's own frames as user hotspots.
-        if filename and not filename.startswith("<") and os.path.abspath(filename) == _BOOTSTRAP_FILE:
-            continue
+        # Never report the profiler bootstrap or Keel's own runtime wrappers as
+        # user hotspots.
+        if filename and not filename.startswith("<"):
+            absolute = os.path.abspath(filename)
+            if absolute == _BOOTSTRAP_FILE or absolute.startswith(_KEEL_PKG_DIR + os.sep):
+                continue
         if tt <= 0:
             continue
         rows.append(
@@ -61,6 +70,90 @@ def _write_profile(path: str | None, payload: dict) -> None:
         pass
 
 
+def _inject_observe(tree, source: str, script: str):
+    """Wrap entry-script numeric reduction candidates with `observe`."""
+    import ast
+
+    try:
+        from keel.optimizer import find_candidate_functions
+
+        candidates = {
+            node.name for node, _pattern in find_candidate_functions(source, filename=script)
+        }
+    except Exception:
+        return tree, False
+    if not candidates:
+        return tree, False
+
+    new_body = []
+    changed = False
+    for statement in tree.body:
+        new_body.append(statement)
+        if isinstance(statement, ast.FunctionDef) and statement.name in candidates:
+            call = (
+                f'{statement.name} = __import__("keel.runtime_opt", fromlist=["_"])'
+                f".observe({statement.name}, {statement.name!r})"
+            )
+            injected = ast.parse(call).body[0]
+            ast.increment_lineno(injected, statement.end_lineno - 1)
+            new_body.append(injected)
+            changed = True
+    tree.body = new_body
+    return tree, changed
+
+
+def _inject_instrument(tree, config: dict):
+    """Wrap cached-kernel targets with the guarded runtime dispatcher."""
+    import ast
+
+    targets: set[tuple[str, int]] = set()
+    raw_plans = config.get("plans") if isinstance(config, dict) else None
+    if isinstance(raw_plans, list):
+        for plan in raw_plans:
+            if (
+                isinstance(plan, dict)
+                and isinstance(plan.get("function"), str)
+                and isinstance(plan.get("line"), int)
+                and not isinstance(plan.get("line"), bool)
+            ):
+                targets.add((plan["function"], int(plan["line"])))
+    if not targets:
+        return tree, False
+
+    new_body = []
+    changed = False
+    for statement in tree.body:
+        new_body.append(statement)
+        if (
+            isinstance(statement, ast.FunctionDef)
+            and (statement.name, statement.lineno) in targets
+        ):
+            call = (
+                f'{statement.name} = __import__("keel.runtime_opt", fromlist=["_"])'
+                f".instrument({statement.name}, {statement.name!r}, {statement.lineno})"
+            )
+            injected = ast.parse(call).body[0]
+            ast.increment_lineno(injected, statement.end_lineno - 1)
+            new_body.append(injected)
+            changed = True
+    tree.body = new_body
+    return tree, changed
+
+
+def _exec_tree(script: str, tree) -> None:
+    code = compile(tree, script, "exec")
+    module_globals = {
+        "__name__": "__main__",
+        "__file__": script,
+        "__cached__": None,
+        "__loader__": None,
+        "__package__": None,
+        "__spec__": None,
+        "__builtins__": __builtins__,
+    }
+    exec(code, module_globals)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if not args:
@@ -78,13 +171,41 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, script_dir)
     sys.argv = [script, *args[1:]]
 
+    config_path = os.environ.get("KEEL_OPT_CONFIG")
+    warm_mode = bool(config_path)
+    tree = None
+    changed = False
+    try:
+        import ast
+
+        source = Path(script).read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=script)
+        if warm_mode:
+            config: dict = {}
+            try:
+                with open(config_path, "r", encoding="utf-8") as handle:
+                    loaded = json.load(handle)
+                if isinstance(loaded, dict):
+                    config = loaded
+            except (OSError, json.JSONDecodeError):
+                config = {}
+            tree, changed = _inject_instrument(tree, config)
+        else:
+            tree, changed = _inject_observe(tree, source, script)
+    except Exception:
+        tree = None
+        changed = False
+
     profiler = cProfile.Profile()
     exit_code = 0
     exception = None
 
     profiler.enable()
     try:
-        runpy.run_path(script, run_name="__main__")
+        if changed and tree is not None:
+            _exec_tree(script, tree)
+        else:
+            runpy.run_path(script, run_name="__main__")
     except SystemExit as exc:
         code = exc.code
         if code is None:
@@ -117,6 +238,17 @@ def main(argv: list[str] | None = None) -> int:
             "top": top,
         },
     }
+    runtime_module = sys.modules.get("keel.runtime_opt")
+    if runtime_module is not None:
+        try:
+            stats = runtime_module.get_runtime_stats()
+            if stats is not None:
+                payload["optimization_runtime"] = stats
+            observation = runtime_module.get_observation()
+            if observation:
+                payload["observation"] = observation
+        except Exception:
+            pass
     _write_profile(profile_out, payload)
     return exit_code
 

@@ -1,0 +1,215 @@
+"""On-disk cache for verified M2 native kernels.
+
+Cache layout::
+
+    <cache_dir>/<key>/
+        meta.json
+        kernel.c
+        kernel.<dylib|so>
+
+The key is derived from the entry script's code hash, the specialized
+function/line/pattern, the verified argument shapes, the hardware fingerprint
+and the platform. Entries are only reused when every field still matches and
+the compiled kernel artifact is present.
+
+Cache directory defaults to ``<workspace>/.keel/cache``; ``KEEL_CACHE_DIR``
+overrides it (tests use an isolated directory).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any
+
+SCHEMA = "keel.m2.cache.v1"
+BACKEND = "clang-llvm"
+
+
+def _canonical(payload: Any) -> bytes:
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+
+
+def make_key(
+    *,
+    code_hash: str,
+    function: str,
+    line: int,
+    pattern: dict[str, Any],
+    shapes: list[list[int]],
+    hardware: str,
+    platform: dict[str, Any],
+) -> str:
+    """Return a deterministic 32-hex cache key for a verified specialization."""
+    payload = {
+        "schema": SCHEMA,
+        "backend": BACKEND,
+        "code_hash": code_hash,
+        "function": function,
+        "line": int(line),
+        "pattern": pattern,
+        "shapes": shapes,
+        "hardware": hardware,
+        "platform": platform,
+    }
+    return hashlib.sha256(_canonical(payload)).hexdigest()[:32]
+
+
+def store_entry(
+    cache_dir: str | Path,
+    *,
+    key: str,
+    kernel_path: str | Path,
+    source_code: str,
+    meta: dict[str, Any],
+) -> Path:
+    """Atomically store a verified kernel and return its cache directory."""
+    root = Path(cache_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    kernel = Path(kernel_path)
+    if not kernel.is_file():
+        raise FileNotFoundError(f"kernel artifact not found: {kernel}")
+
+    entry = root / key
+    tmp = Path(tempfile.mkdtemp(prefix=f".tmp-{key}-", dir=str(root)))
+    try:
+        target_kernel = tmp / kernel.name
+        shutil.copy2(kernel, target_kernel)
+        (tmp / "kernel.c").write_text(source_code, encoding="utf-8")
+        stored_meta = dict(meta)
+        stored_meta["kernel_file"] = kernel.name
+        (tmp / "meta.json").write_text(
+            json.dumps(stored_meta, ensure_ascii=False, indent=2, sort_keys=True)
+            + "\n",
+            encoding="utf-8",
+        )
+        if entry.exists():
+            shutil.rmtree(entry)
+        os.replace(tmp, entry)
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+    return entry
+
+
+def update_meta(entry: str | Path, updates: dict[str, Any]) -> dict[str, Any]:
+    """Atomically update an entry's meta.json (e.g. pending -> verified)."""
+    directory = Path(entry)
+    meta_path = directory / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError(f"invalid cache metadata: {meta_path}")
+    meta.update(updates)
+    tmp = directory / "meta.json.tmp"
+    tmp.write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, meta_path)
+    return meta
+
+
+def _valid_shapes(value: Any) -> bool:
+    if not isinstance(value, list) or not value:
+        return False
+    for shape in value:
+        if not isinstance(shape, list):
+            return False
+        for dim in shape:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+                return False
+    return True
+
+
+def _plan_from_entry(entry: Path) -> dict[str, Any] | None:
+    meta_path = entry / "meta.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    if meta.get("schema") != SCHEMA or meta.get("backend") != BACKEND:
+        return None
+    if meta.get("status") != "verified":
+        return None
+    if meta.get("key") != entry.name:
+        return None
+    key = meta.get("key")
+    code_hash = meta.get("code_hash")
+    function = meta.get("function")
+    line = meta.get("line")
+    hardware = meta.get("hardware")
+    platform = meta.get("platform")
+    shapes = meta.get("shapes")
+    kernel_file = meta.get("kernel_file")
+    if not all(isinstance(item, str) and item for item in (key, code_hash, hardware, function)):
+        return None
+    if isinstance(line, bool) or not isinstance(line, int):
+        return None
+    if not isinstance(platform, dict) or not _valid_shapes(shapes):
+        return None
+    if not isinstance(kernel_file, str) or Path(kernel_file).name != kernel_file:
+        return None
+    kernel_path = entry / kernel_file
+    if not kernel_path.is_file():
+        return None
+    return {
+        "key": key,
+        "code_hash": code_hash,
+        "function": function,
+        "line": line,
+        "pattern": meta.get("pattern"),
+        "shapes": shapes,
+        "nargs": len(shapes),
+        "hardware": hardware,
+        "platform": platform,
+        "kernel_path": str(kernel_path),
+        "benchmark": meta.get("benchmark"),
+        "verification": meta.get("verification"),
+        "cache_dir": str(entry),
+    }
+
+
+def load_plans(
+    cache_dir: str | Path,
+    *,
+    code_hash: str,
+    hardware: str,
+    platform: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Return verified cached plans matching code hash, hardware and platform.
+
+    Shape matching happens later in the runtime guard; malformed or incomplete
+    entries are ignored (and can be rebuilt by a later run).
+    """
+    root = Path(cache_dir)
+    if not root.is_dir():
+        return []
+    plans: list[dict[str, Any]] = []
+    try:
+        entries = sorted(root.iterdir(), key=lambda path: path.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        plan = _plan_from_entry(entry)
+        if plan is None:
+            continue
+        if (
+            plan["code_hash"] != code_hash
+            or plan["hardware"] != hardware
+            or plan["platform"] != platform
+        ):
+            continue
+        plans.append(plan)
+    return plans

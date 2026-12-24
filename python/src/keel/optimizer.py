@@ -280,61 +280,206 @@ def _resolve(path_text: str | None, workspace: Path) -> Path | None:
         return path
 
 
+_VENDORED_SOURCE_PARTS = {".venv", "venv", "site-packages", "dist-packages"}
+
+
+def _is_user_source(path: Path, workspace: Path) -> bool:
+    """True for a real user file inside the workspace (not stdlib/venv/builtins)."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    if not resolved.is_file():
+        return False
+    try:
+        relative = resolved.relative_to(workspace)
+    except ValueError:
+        return False
+    return not any(part in _VENDORED_SOURCE_PARTS for part in relative.parts)
+
+
+def _base_result(
+    status: str,
+    *,
+    function: str | None,
+    line: int | None,
+    file: str | None,
+    pattern: dict[str, Any] | None,
+    reason: str | None,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "function": function,
+        "line": line,
+        "file": file,
+        "pattern": pattern,
+        "reason": reason,
+    }
+
+
 def analyze_record(record: dict[str, Any], *, workspace: str | Path | None = None) -> dict[str, Any]:
-    """Select the top hotspot and decide whether it is specializable.
+    """Select the hotspot and decide whether it is specializable.
 
     Returns a JSON-serializable dict with `status` in:
     `specializable`, `not_supported`, `no_hotspot`.
+
+    Selection rules:
+    - the first profile row that belongs to the entry script is analyzed;
+    - a real user source file outside the entry script (an imported module)
+      yields `not_supported` with an explicit reason;
+    - builtin/stdlib/site-packages/venv noise rows are skipped;
+    - if the profile has only noise rows (e.g. a tiny loop dominated by import
+      time), a single matching numeric reduction in the entry script is used
+      as a candidate so the benchmark can still accept or discard it.
     """
     ws = Path(workspace) if workspace is not None else Path(record.get("workspace") or ".")
+    try:
+        ws = ws.resolve()
+    except OSError:
+        pass
     profile = record.get("profile") or {}
     top = profile.get("top") or []
     if not profile.get("available") or not top:
-        return {
-            "status": "no_hotspot",
-            "function": None,
-            "line": None,
-            "file": None,
-            "pattern": None,
-            "reason": "no profile hotspots available",
-        }
+        return _base_result(
+            "no_hotspot",
+            function=None,
+            line=None,
+            file=None,
+            pattern=None,
+            reason="no profile hotspots available",
+        )
 
-    row = top[0]
-    function = row.get("func")
-    line = row.get("line")
-    hotspot_file = _resolve(row.get("file"), ws)
     entry_file = _resolve(record.get("entry"), ws)
+    if entry_file is None:
+        return _base_result(
+            "no_hotspot",
+            function=None,
+            line=None,
+            file=None,
+            pattern=None,
+            reason="no entry script recorded",
+        )
+    try:
+        entry_resolved = entry_file.resolve()
+    except OSError:
+        entry_resolved = entry_file
 
-    base: dict[str, Any] = {
-        "function": function,
-        "line": line,
-        "file": str(hotspot_file) if hotspot_file is not None else row.get("file"),
-        "pattern": None,
-        "reason": None,
-    }
+    selected_row: dict[str, Any] | None = None
+    selected_file: Path | None = None
+    for candidate in top:
+        if not isinstance(candidate, dict):
+            continue
+        hotspot_file = _resolve(candidate.get("file"), ws)
+        if hotspot_file is None:
+            continue
+        try:
+            resolved = hotspot_file.resolve()
+        except OSError:
+            resolved = hotspot_file
+        if resolved == entry_resolved:
+            selected_row = candidate
+            selected_file = hotspot_file
+            break
+        if _is_user_source(resolved, ws):
+            return _base_result(
+                "not_supported",
+                function=candidate.get("func"),
+                line=candidate.get("line"),
+                file=str(resolved),
+                pattern=None,
+                reason="hotspot is defined outside the entry script (imported modules are not supported yet)",
+            )
 
-    if entry_file is None or hotspot_file is None or hotspot_file != entry_file:
-        return {
-            **base,
-            "status": "not_supported",
-            "reason": "hotspot is defined outside the entry script (imported modules are not supported yet)",
-        }
-    if not hotspot_file.is_file():
-        return {
-            **base,
-            "status": "not_supported",
-            "reason": f"hotspot source file not found: {hotspot_file}",
-        }
+    if selected_row is None:
+        # The profile only contains builtin/stdlib/venv noise. Try the entry
+        # script's own numeric reduction candidates; a single one is unambiguous.
+        if not entry_file.is_file():
+            return _base_result(
+                "not_supported",
+                function=None,
+                line=None,
+                file=str(entry_file),
+                pattern=None,
+                reason=f"entry source file not found: {entry_file}",
+            )
+        try:
+            source = entry_file.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(entry_file))
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+            return _base_result(
+                "not_supported",
+                function=None,
+                line=None,
+                file=str(entry_file),
+                pattern=None,
+                reason=f"cannot parse entry source: {exc}",
+            )
+        candidates: list[tuple[ast.FunctionDef, ReductionPattern]] = []
+        seen: set[str] = set()
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            if node.name in seen:
+                candidates = [item for item in candidates if item[0].name != node.name]
+                continue
+            seen.add(node.name)
+            try:
+                candidates.append((node, extract_pattern(node)))
+            except UnsupportedPattern:
+                continue
+        if not candidates:
+            return _base_result(
+                "no_hotspot",
+                function=None,
+                line=None,
+                file=str(entry_file),
+                pattern=None,
+                reason="no user-code hotspot in profile and no supported numeric reduction in entry script",
+            )
+        if len(candidates) > 1:
+            names = ", ".join(f"`{node.name}`" for node, _ in candidates)
+            return _base_result(
+                "not_supported",
+                function=None,
+                line=None,
+                file=str(entry_file),
+                pattern=None,
+                reason=f"multiple numeric reduction candidates ({names}) without a profile hotspot; refusing to guess",
+            )
+        node, pattern = candidates[0]
+        return _base_result(
+            "specializable",
+            function=node.name,
+            line=node.lineno,
+            file=str(entry_file),
+            pattern=pattern.to_dict(),
+            reason=None,
+        )
+
+    function = selected_row.get("func")
+    line = selected_row.get("line")
+    hotspot_file = selected_file
+    base = _base_result(
+        "not_supported",
+        function=function if isinstance(function, str) else None,
+        line=line if isinstance(line, int) and not isinstance(line, bool) else None,
+        file=str(hotspot_file) if hotspot_file is not None else selected_row.get("file"),
+        pattern=None,
+        reason=None,
+    )
+    if hotspot_file is None or not hotspot_file.is_file():
+        base["reason"] = f"hotspot source file not found: {hotspot_file}"
+        return base
+    if not isinstance(function, str) or not function:
+        base["reason"] = "hotspot function name is missing"
+        return base
 
     try:
         source = hotspot_file.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(hotspot_file))
     except (OSError, SyntaxError, UnicodeDecodeError) as exc:
-        return {
-            **base,
-            "status": "not_supported",
-            "reason": f"cannot parse hotspot source: {exc}",
-        }
+        base["reason"] = f"cannot parse hotspot source: {exc}"
+        return base
 
     defs = [
         node
@@ -342,25 +487,20 @@ def analyze_record(record: dict[str, Any], *, workspace: str | Path | None = Non
         if isinstance(node, ast.FunctionDef) and node.name == function
     ]
     if not defs:
-        return {
-            **base,
-            "status": "not_supported",
-            "reason": f"function `{function}` is not a top-level def in the entry script",
-        }
+        base["reason"] = f"function `{function}` is not a top-level def in the entry script"
+        return base
     exact = [node for node in defs if node.lineno == line]
     if len(defs) > 1 and not exact:
-        return {
-            **base,
-            "status": "not_supported",
-            "reason": f"multiple definitions of `{function}`; refusing to guess",
-        }
+        base["reason"] = f"multiple definitions of `{function}`; refusing to guess"
+        return base
     target_node = exact[0] if exact else defs[0]
     base["line"] = target_node.lineno
 
     try:
         pattern = extract_pattern(target_node)
     except UnsupportedPattern as exc:
-        return {**base, "status": "not_supported", "reason": exc.reason}
+        base["reason"] = exc.reason
+        return base
 
     return {
         **base,
