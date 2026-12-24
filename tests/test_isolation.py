@@ -17,7 +17,7 @@ class IsolationTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = self.tmp / "home"
         self.out = self.tmp / "out"
-        self.env = {"KEEL_HOME": str(self.home)}
+        self.env = {"KEEL_HOME": str(self.home), "KEEL_CACHE_DIR": str(self.tmp / "cache")}
 
     def test_workspace_write_is_denied(self):
         target = FIXTURES / "keel_should_not_exist.txt"

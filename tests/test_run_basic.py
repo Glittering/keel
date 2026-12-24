@@ -24,7 +24,7 @@ class BasicRunTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = self.tmp / "home"
         self.out = self.tmp / "out"
-        self.env = {"KEEL_HOME": str(self.home)}
+        self.env = {"KEEL_HOME": str(self.home), "KEEL_CACHE_DIR": str(self.tmp / "cache")}
 
     def test_hello_hotloop_records_and_reports_dot_hotspot(self):
         result = run_keel(

@@ -17,7 +17,7 @@ class QuotaTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = self.tmp / "home"
         self.out = self.tmp / "out"
-        self.env = {"KEEL_HOME": str(self.home)}
+        self.env = {"KEEL_HOME": str(self.home), "KEEL_CACHE_DIR": str(self.tmp / "cache")}
 
     def test_wall_quota_kills_and_marks_timeout(self):
         result = run_keel(
