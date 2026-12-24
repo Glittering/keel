@@ -38,6 +38,27 @@ class IsolationTests(unittest.TestCase):
         self.assertIn(rec["sandbox"]["strength"], ("partial", "full"))
         self.assertEqual(rec["status"], "ok")
 
+    def test_write_outside_workspace_is_denied(self):
+        outside_dir = self.tmp / "outside"
+        outside_dir.mkdir()
+        target = outside_dir / "escape.txt"
+
+        result = run_keel(
+            ["run", "tests/fixtures/write_outside.py", "--out", str(self.out)],
+            env_extra={
+                **self.env,
+                "KEEL_TEST_OUTSIDE_PATH": str(target),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OUTSIDE_WRITE_DENIED:PermissionError", result.stdout)
+        self.assertNotIn("OUTSIDE_WRITE_ALLOWED", result.stdout)
+        self.assertFalse(target.exists())
+
+        rec = read_records(self.out)[0]
+        self.assertIn(rec["sandbox"]["strength"], ("partial", "full"))
+        self.assertEqual(rec["status"], "ok")
+
     def test_network_connect_is_denied(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.bind(("127.0.0.1", 0))

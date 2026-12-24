@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
-from tests.helpers import EXAMPLES, FIXTURES, read_records, run_keel, sha256_file
+from tests.helpers import (
+    EXAMPLES,
+    PYTHON_SRC,
+    REPO,
+    read_records,
+    run_keel,
+    sha256_file,
+)
 
 
 class BasicRunTests(unittest.TestCase):
@@ -80,6 +88,34 @@ class BasicRunTests(unittest.TestCase):
         self.assertIn("profile.json", artifacts)
         for artifact in rec["artifacts"]:
             self.assertTrue(Path(artifact).exists(), artifact)
+
+    def test_works_with_network_disabled_in_process(self):
+        # M1 acceptance #5: no part of Keel (parent CLI or bootstrap) needs network
+        # access. A sitecustomize shim poisons socket use in every Python process
+        # of this run; the plain example must still complete normally.
+        shim = self.tmp / "offline_shim"
+        shim.mkdir()
+        (shim / "sitecustomize.py").write_text(
+            "import socket\n"
+            "def _deny(*args, **kwargs):\n"
+            "    raise RuntimeError('network disabled in offline test')\n"
+            "socket.socket.connect = _deny\n"
+            "socket.socket.connect_ex = _deny\n"
+            "socket.create_connection = _deny\n"
+            "socket.getaddrinfo = _deny\n",
+            encoding="utf-8",
+        )
+        pythonpath = str(shim) + os.pathsep + str(PYTHON_SRC)
+        result = run_keel(
+            ["run", "examples/hello_hotloop.py", "--out", str(self.out)],
+            env_extra={**self.env, "PYTHONPATH": pythonpath},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("dot=150000.000000", result.stdout)
+        rec = read_records(self.out)[0]
+        self.assertEqual(rec["status"], "ok")
+        self.assertEqual(rec["profile"]["top"][0]["func"], "dot")
+        self.assertNotIn("network disabled", result.stderr)
 
     def test_exception_is_captured_in_record_and_report(self):
         result = run_keel(

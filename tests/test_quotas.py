@@ -54,6 +54,27 @@ class QuotaTests(unittest.TestCase):
         self.assertIn("timeout", report)
         self.assertIn("timeout", result.stdout.lower())
 
+    def test_infinite_loop_example_times_out(self):
+        # M1 acceptance #2, directly against the shipped example.
+        result = run_keel(
+            [
+                "run",
+                "examples/infinite_loop.py",
+                "--out",
+                str(self.out),
+                "--wall-ms",
+                "800",
+            ],
+            env_extra=self.env,
+            timeout=15,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        rec = read_records(self.out)[0]
+        self.assertTrue(rec["exit"]["timeout"])
+        self.assertEqual(rec["exit"]["reason"], "timeout")
+        self.assertEqual(rec["status"], "timeout")
+        self.assertLess(rec["quota_used"]["wall_ms"], 3500)
+
     def test_cpu_quota_kills_and_marks_cpu_limit(self):
         result = run_keel(
             [
