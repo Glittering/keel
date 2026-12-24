@@ -11,6 +11,12 @@ requires-python = ">=3.10"
 license = { text = "TBD" }
 dependencies = []
 
+[project.optional-dependencies]
+# Core runner stays stdlib-only. The M2 optimizer/verifier and the numeric
+# acceleration example use numpy when available; without it optimization
+# degrades to report-only and M1 examples remain usable.
+optimize = ["numpy>=1.26"]
+
 [project.scripts]
 keel = "keel.cli:main"
 

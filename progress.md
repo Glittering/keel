@@ -56,3 +56,14 @@
 - 验收复核：M1 五条全部有自动化测试与手工证据（见 docs/PLAN.md M1 验收）。
 - 风险遗留（不阻塞 M1）：Linux bwrap `full` 路径待 Linux 实机验证；macOS 为 `partial`；内存配额轮询粒度 ~20ms；M0 发布前 LICENSE/PyPI 名待定。
 - 下一步：M2（自适应原生加速）。第一步先探测 Python 3.13 下 Numba/LLVM 可用性并记录决策，再写测试。
+
+## M2 自适应原生加速
+
+### S0 可行性探测（完成）
+
+- 安装并探测 `numba==0.68.1` / `numpy==2.5.5` / `llvmlite==0.50.0`（Python 3.13.15）。
+- 证据 F007：Python 列表进 `@njit` 106ms（纯 Python 2.72ms），列表转 ndarray 6.1ms 已超过循环本身；ndarray float64 上纯 Python 循环 13.65ms、`@njit` 0.11–0.14ms。
+- 证据 F008：进程内 `import numba` ~111ms + 缓存首调 53–88ms，大于整个脚本运行；clang/LLVM AOT C 内核经 ctypes 热调 0.106ms，沙箱内可加载。
+- 决策：D014（clang/LLVM AOT + ctypes 后端，Numba 仅探测备选）、D015（`hello_hotloop.py` 输入改 numpy float64 数组，输出/函数/循环不变）、D016（M2 不抽 Go daemon）。
+- `examples/hello_hotloop.py` 已按 D015 调整；M1 全量 26/26 通过。
+- 下一步：S1 先写优化器热点分析/不支持原因测试并跑红。

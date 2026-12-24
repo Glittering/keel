@@ -90,3 +90,26 @@
 - **决定**：输入构造改为低成本确定性列表 `[1.5] * n`、`[0.5] * n`；保留 `dot` 函数（`zip` 累加循环）与 n=200,000 规模不变。
 - **证据**：修改后 cProfile 中 `dot` self ~2.8ms 为第 1 热点（占 ~71%），无其他显著热点；M1 测试断言 `top[0].func == "dot"` 通过。
 - **性质**：修正验收样例偏差，不改变 M1/M2 目标、范围或接口；记录在 findings F001。
+
+## D014：M2 原生后端用 clang/LLVM AOT 内核 + ctypes，不在运行时导入 Numba
+
+- **背景**：M2 规划写“Numba/LLVM 后端”。S0 探测确认 `numba==0.68.1` 可在 Python 3.13.15 安装，但热路径不可用（findings F007/F008）。
+- **证据**：
+  1. `@njit` 接收 Python 列表 106ms，比纯 Python 2.72ms 慢；列表转 ndarray 6.1ms 已超过基线循环；
+  2. 进程内 `import numba` ~111ms + 缓存首调 53–88ms，远大于整个 `hello_hotloop.py` 运行 43–90ms，违反验收 #5；
+  3. `cc`（Apple clang / LLVM）AOT 编译的 C 内核经 ctypes 热调用 0.106ms（对 ndarray 基线 13.65ms 约 129x），运行时不需要 Numba/numpy 额外导入，且沙箱内可用。
+- **决定**：后端插件 `clang-llvm`：优化器把识别出的受限数值归约循环生成 C，调用系统 `cc`（或 `KEEL_CC`/`clang`）`-O2 -ffp-contract=off` 编译成动态库，运行时用 `ctypes` 按 C ABI 调用。Numba 只保留为已探测的备选，不进入 M2 热路径。无编译器或编译失败时自动降级为“只报告 + 解释执行”（记录原因）。
+- **代价/边界**：只支持受限数值归约子集（MVP 为 1–2 个 float64 数组、`+`/`-`/`*` 表达式、`zip`/单数组循环）；动态库新路径首次加载有 macOS 一次性校验开销（F008），需要缓存热路径；其他代码一律保持解释执行并写明原因。实现不改变用户源文件，不执行父进程用户代码。
+
+## D015：`hello_hotloop.py` 输入改为 numpy float64 数组（保持“普通 Python、零声明”）
+
+- **背景**：M2 验收 #1/#2 要求稳定 ≥3x 与 dtype/形状/非连续守卫；原列表输入经 F007 证明无法同时满足验收 #5（整体不变慢）。
+- **决定**：把 `examples/hello_hotloop.py` 中 `a`/`b` 由 `[1.5] * n` / `[0.5] * n` 改为 `np.full(n, 1.5, dtype=np.float64)` / `np.full(n, 0.5, dtype=np.float64)`；保留函数名 `dot`、`zip` 累加循环、n=200_000 和 `dot=150000.000000` 输出。numpy 作为可选优化依赖（不改变 M1 纯标准库 runner 的核心路径；未安装 numpy 时脚本/优化器按常规错误或降级报告）。
+- **证据**：F007；numpy 数组上纯 Python 循环 13.65ms 是唯一热点，原生内核 0.106ms，且守卫可直接检查 dtype/形状/连续性，与验收 #2 对应。
+- **性质**：调整验收样例的数值输入表示（与 D013 同性质），不改 M2 目标、范围或验收阈值；记录在 findings F007。
+
+## D016：M2 评估后不抽 Go daemon，继续 Python runner
+
+- **背景**：D011 约定在 M2 根据并发/IPC/性能需求评估是否抽 Go daemon。
+- **证据**（F010）：无 Go 工具链；M2 无并发运行或常驻服务需求；优化编译/验证与 Python 子进程、AST 绑定紧密；Python runner 监控开销未成为瓶颈（M1 验收与 M2 整体时间目标可在 Python 内达成）。
+- **决定**：M2 保持 `python/src/keel/` 的 Python runner + 优化器，不新增 Go 进程；接口保持 CLI / JSONL / JSON 语言无关。以后出现并发调度、常驻服务或监控开销实测瓶颈时再按 D011 评估抽离。

@@ -54,3 +54,35 @@
 - `test_infinite_loop_example_times_out`：直接对 `examples/infinite_loop.py --wall-ms 800` 验收超时（验收 #2）。
 - `test_works_with_network_disabled_in_process`：离线验收（验收 #5）。
 - 全量测试：26 条通过（4.36s）。
+
+## 2026-12-24 M2 可行性探测（S0）
+
+### F007 Python 列表不适合作为 Numba 原生加速入口；数组才可实测加速
+
+- 环境：Python 3.13.15，`numba==0.68.1`、`numpy==2.5.5`、`llvmlite==0.50.0` 安装成功（系统 `/usr/bin/python3` 仍为 3.9）。
+- 20 万元素纯 Python `dot`（列表 `[1.5]*n` / `[0.5]*n`）：中位 ~2.72ms。
+- `@njit` 接收 Python `list[float]`：首次编译+运行 286ms；热调用中位 **106.4ms**（比纯 Python 慢约 39 倍，反射列表逐元素装箱/拆箱）。
+- Python 列表→`np.asarray` 转换：两个 20 万列表约 **6.1ms**（单数组 ~3.0ms），已大于纯 Python 循环 2.72ms；转换后 `np.dot` 极快也补不回来。
+- `np.ndarray(float64, 1-D, 200k)` 上纯 Python `zip` 循环：中位 **13.65ms**；`@njit` 同一循环 0.11–0.14ms（>90x）；`np.dot` 0.005ms。
+- `array.array('d')`：纯 Python 循环 3.79ms；`np.asarray(array)` 零拷贝，但 Numba AOT 包装不接受 `array.array` 直接调用（`SystemError`）；仍需 numpy。
+- 结论：要满足“同机 ≥3x 且不改语义”，热点入口必须是连续 `float64` 数组；Python 列表输入应走回退，而不是假装加速。
+
+### F008 Numba 运行时导入/缓存加载开销大于 `hello_hotloop` 整体运行时间
+
+- 全新进程 `import numpy` ~29ms；`import numba` ~111ms（再加首次 `njit` 编译 140–286ms）。
+- `@njit(cache=True)` 第二次进程：`import` 约 0.10–0.12s，首次调用（加载缓存）约 53–88ms。
+- M1 `keel run examples/hello_hotloop.py` 整体 wall 约 43–50ms（列表版）；numpy 数组脚本基线约 80–90ms（含 numpy 导入）。
+- 结论：在子进程里 `import numba` + 缓存加载（>160ms）会直接违反 M2 验收 #5（优化后整体不超过基线）。需要运行时零 Numba/低开销的原生内核加载方式。
+- 旁证：Numba `pycc` AOT 需额外 `setuptools`，生成的扩展模块仍需 `import numpy`（~29ms）才能调用，不能解决整体时间问题。
+- 方案证据：系统有 `/usr/bin/cc`（Apple clang，LLVM）；把识别出的数值循环生成 C，由 clang `-O2 -ffp-contract=off` 编译为动态库，`ctypes.CDLL` 直接按 C ABI 调用，热调用中位 **0.106ms**，与纯 Python ndarray 循环 13.65ms 比约 **129x**，且无 numpy/numba 额外导入（脚本自身本来就要 import numpy）。该内核在 macOS `sandbox-exec` 内可正常 `dlopen` 与调用。
+- 风险/限制：macOS 对**新路径**动态库首次 `dlopen` 有一次性校验开销（观察值 60–274ms，之后同路径进程 ~0.2–0.3ms）；因此缓存验证进程先加载，后续同路径运行走热路径；更换缓存路径后的首次运行可能承担一次性开销，报告需记录。
+
+### F009 安全边界：优化器不在父进程执行用户代码
+
+- 基线观察与验证基准都必须在沙箱子进程内执行用户脚本/函数；父进程只做 AST 解析、C 生成与 clang 编译，不 `import` 用户代码。
+- 验证基准用与真实调用相同的 `float64` 1-D 连续数组和确定性输入，在子进程内比较解释路径与原生内核输出并计时；通过后写缓存。
+
+### F010 Go daemon 抽离评估
+
+- 当前环境无 `go` 工具链（`command -v go` 无结果）；M2 无并发运行、常驻服务或跨进程缓存共享需求；优化编排（AST、编译、验证）与 Python 子进程绑定紧密。
+- 结论：M2 不抽 Go daemon，继续 Python runner（见 D016）；接口仍为 CLI/JSONL/JSON。
