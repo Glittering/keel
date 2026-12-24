@@ -4,7 +4,7 @@
 
 写的时候是普通 Python；跑的时候自动进沙箱、按配额执行、热点自动变原生内核、失败自动退回；人只在异常和需要授权时出现。
 
-**状态：M0 / 规划阶段** —— 当前仓库只有规划文档和 CLI 骨架，还没有可用的运行时实现。
+**状态（2026-12-24）：M1 完成** —— `keel run` 已能在默认沙箱与配额下运行普通 Python，产出 `runs.jsonl` 运行记录、`report.md` 热点/异常报告；M2（自适应原生加速）下一步。M2–M4 仍是规划。详见 [docs/PLAN.md](docs/PLAN.md)。
 
 ---
 
@@ -38,60 +38,83 @@
 | 可选的 Agent 诊断、补丁、PR 服务 + Skill | 让 LLM 直接改业务代码的黑盒 |
 | 高风险模块可选接入形式合同/证明的插件位 | 默认要人学一套规格语言 |
 
-## 架构（规划）
+## 架构
 
 ```text
 普通 Python 代码（人 / Agent 照常写，不强制声明任何东西）
         │
         ▼
-① 执行运行时（确定性；Go daemon，规划中）
-   - 默认沙箱：默认无网络、只读、独立进程
-   - 默认资源配额：CPU 时间、内存、IO 上限
-   - 自动记录：输入摘要、类型、形状、调用链、异常
-   - 支持快照 / 回滚 / 重放 / 审计
+① 执行运行时（确定性；M1 为 Python runner，Go daemon 延后评估，D011）
+   - 默认沙箱：默认无网络、工作区只读、仅运行临时目录可写
+   - 默认资源配额：墙钟 / CPU / 内存；超限终止并标记
+   - 观察：热点 profile、异常摘要、退出码、峰值内存
+   - 记录：runs.jsonl + report.md + profile.json
         │
         │ 运行数据：哪里热、哪里没快起来、为什么
         ▼
-② 自适应优化器
+② 自适应优化器（M2 起）
    - 热点 → 特化 / JIT / 生成原生内核（Numba/LLVM、C/Rust、以后 Triton/GPU）
    - 多版本 + 守卫；条件不满足立即退回 Python
    - 实测选最快，按「代码哈希 + 类型 + 形状 + 硬件」缓存
         │
         │ 报告：热点、回退原因、证据、建议
         ▼
-③ Agent / 人：只在「需要决策」时出现
+③ Agent / 人（M4 起，可选）：只在「需要决策」时出现
    - Agent 诊断、写补丁、跑测试、开 PR
    - 默认：只报告 / 开 PR 待人审
    - 授权后：白名单内的低风险改动才自动合
-   - 人只看：哪里慢、为什么、建议怎么改、证据够不够
 ```
+
+## 快速开始（M1）
+
+```sh
+python3.13 -m venv .venv
+.venv/bin/pip install -e python          # 需要 Python 3.10+
+.venv/bin/keel status                   # 查看当前阶段
+.venv/bin/keel plan                     # 查看规划文档位置
+
+# 普通 Python 脚本在默认沙箱+配额下运行，写出记录和报告
+.venv/bin/keel run examples/hello_hotloop.py --out .keel-out
+
+# 无限循环：墙钟 1.2s 到点被杀，exit 137，timeout: true
+.venv/bin/keel run examples/infinite_loop.py --out .keel-out --wall-ms 1200
+
+# 测试（标准库 unittest，无第三方依赖）
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+默认输出目录为 `~/.keel`（可用 `KEEL_HOME` 覆盖）；`--out DIR` 指定本次输出目录：
+- `runs.jsonl`：每次运行追加一条 `RunRecord`（含 `sandbox.strength`、`exit`、`quota_used`、`profile`、`exception`、`artifacts`）；
+- `report.md`：最近一次运行的人类可读摘要；
+- `profile.json`：最近一次 cProfile 原始数据（若进程被杀得早则可能没有）。
+
+管理员/平台配额覆盖：`--wall-ms` / `--cpu-ms` / `--mem-mb`（默认 30000 ms / 10000 ms / 512 MB）。这是平台策略覆盖，不是开发者写在代码里的合同；非法值启动前拒绝（退出码 2）。
+
+M1 只观察、不改代码、不做自动加速。沙箱强度会显式记录并展示：macOS `partial`（`sandbox-exec`）；Linux `full`（`bwrap` 命令构造已实现，尚未在 Linux 实机验证）；无沙箱后端时 `none` + 警告。
 
 ## 文档
 
 - [docs/VISION.md](docs/VISION.md) —— 第一性原理、定位与取舍
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 系统架构、组件、数据对象、运行时序
-- [docs/PLAN.md](docs/PLAN.md) —— 里程碑、MVP 范围、验收标准、风险
-- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（为什么这么选）
+- [docs/PLAN.md](docs/PLAN.md) —— 里程碑、范围、验收标准、风险
+- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D013）
+- `task_plan.md` / `findings.md` / `progress.md` —— M1 执行工作记忆、实测发现与执行日志
 
-## 当前骨架
+## 仓库结构
 
-```sh
-cd python
-python3.11 -m pip install -e .   # 需要 Python 3.10+
-keel status     # 查看当前阶段
-keel plan       # 查看规划文档位置
-keel run ...    # M1 才实现；当前只返回提示
+```text
+keel/
+├── python/src/keel/     # CLI、策略、沙箱、runner、bootstrap 观察、记录与报告（M1 已实现）
+├── tests/               # 标准库 unittest（单元 + 集成 + fixtures）
+├── examples/            # hello_hotloop.py、infinite_loop.py
+├── runtime/             # Go daemon 占位（M1 实现为 Python runner，见 D011）
+├── skills/              # Agent Skill 占位（M4 起）
+└── docs/                # 规划与决策文档
 ```
 
-- `python/` —— Python SDK / CLI 骨架（包名 `keel`，分发名 `keel-runtime`）
-- `runtime/` —— Go 运行时守护进程的占位目录（M1 开始填）
-- `examples/` —— 示例脚本，`hello_hotloop.py` 是 MVP 的验收样例
-- `skills/` —— 给编码 Agent 用的 Skill 占位（M4 开始填）
-- `docs/` —— 规划文档
+## 下一步
 
-## 当前阶段要做什么
-
-见 [docs/PLAN.md](docs/PLAN.md)。当前是 **M0（规划与骨架）**；下一步是 **M1（安全运行与观察）**：`keel run` 能在默认沙箱和配额下跑普通 Python，产出热点与回退分析报告，但不改任何代码、不做自动加速。
+按 [docs/PLAN.md](docs/PLAN.md) 进入 **M2（自适应原生加速）**：先确认 Python 3.13 下 Numba 兼容性，再按测试先行实现热点选择 → 特化编译 → 守卫/回退 → 缓存 → 同机基准。
 
 ## License
 

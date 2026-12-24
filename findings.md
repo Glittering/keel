@@ -36,3 +36,21 @@
 
 - 系统 `/usr/bin/python3` 是 3.9，不满足 `requires-python >= 3.10`；本项目开发 venv 用 Homebrew Python 3.13（`.venv`）。
 - 测试沿用 Python 标准库 `unittest`，不引入额外测试依赖；运行方式：`.venv/bin/python -m unittest discover -s tests -v`。
+
+## 2026-12-24 M1 收尾
+
+### F005 macOS 不允许嵌套 `sandbox-exec`；离线验证改用 socket 注入禁用
+
+- 尝试用外层 `sandbox-exec`（deny network）包住 `keel run` 来做整进程离线复核，内层 `sandbox-exec` 启动时报
+  `sandbox-exec: sandbox_apply: Operation not permitted`（macOS 不支持嵌套沙箱）。
+- 结论：不是 Keel 缺陷；无法用嵌套沙箱做离线复核。替代证据：`tests/test_run_basic.py::test_works_with_network_disabled_in_process`
+  通过 `sitecustomize.py` 把父/子 Python 进程的 `socket.connect/connect_ex/create_connection/getaddrinfo` 全部替换为抛错，
+  `keel run examples/hello_hotloop.py` 仍正常完成（exit 0、热点 dot）。
+- 补充证据：M1 全部实现仅依赖 Python 标准库；`python/src/keel/` 无网络模块调用；沙箱对子进程网络拒绝已由集成测试验证。
+
+### F006 验收覆盖补齐
+
+- `test_write_outside_workspace_is_denied`：写工作区外路径被 `PermissionError` 拒绝（对应 M1 验收 #3 的“工作区外”）。
+- `test_infinite_loop_example_times_out`：直接对 `examples/infinite_loop.py --wall-ms 800` 验收超时（验收 #2）。
+- `test_works_with_network_disabled_in_process`：离线验收（验收 #5）。
+- 全量测试：26 条通过（4.36s）。

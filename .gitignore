@@ -5,4 +5,5 @@ build/
 dist/
 .venv/
 .keel/
+.keel-out/
 .DS_Store

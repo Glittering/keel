@@ -40,3 +40,19 @@
 - 结果：配额 4/4 通过；全量 23/23 通过（3.3s）。
 - 手工验证 `examples/infinite_loop.py --wall-ms 1200`：1205ms 被杀，exit 137，`timeout: true`。
 - 下一步：S4 补齐验收覆盖、更新文档与决策，复核五条验收。
+
+### S4 验收与收尾（完成）
+
+- 补齐验收覆盖：
+  - `test_write_outside_workspace_is_denied`：写工作区外被拒绝；
+  - `test_infinite_loop_example_times_out`：直接跑 `examples/infinite_loop.py` 验收墙钟超时；
+  - `test_works_with_network_disabled_in_process`：禁 socket 的离线运行验收。
+- 全量结果：**26/26 通过**（`.venv/bin/python -m unittest discover -s tests -v`，约 4.4s）。
+- 文档/决策更新：
+  - `docs/PLAN.md`：M1 勾选完成、五条验收逐条证据、风险与局限、开放问题更新；
+  - `docs/ARCHITECTURE.md`：M1 实际实现、RunRecord/Policy 字段、M1 运行时序；
+  - `docs/DECISIONS.md`：D011（Python runner / Go daemon 延后）、D012（RSS 轮询内存配额）、D013（样例热点修正）；
+  - `README.md`、`runtime/README.md`、CLI `status` 阶段与版本（0.1.0）。
+- 验收复核：M1 五条全部有自动化测试与手工证据（见 docs/PLAN.md M1 验收）。
+- 风险遗留（不阻塞 M1）：Linux bwrap `full` 路径待 Linux 实机验证；macOS 为 `partial`；内存配额轮询粒度 ~20ms；M0 发布前 LICENSE/PyPI 名待定。
+- 下一步：M2（自适应原生加速）。第一步先探测 Python 3.13 下 Numba/LLVM 可用性并记录决策，再写测试。

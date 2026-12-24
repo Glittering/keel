@@ -65,3 +65,28 @@
 - **决定**：SDK/CLI/优化编排先用 Python；执行守护进程（沙箱、配额、追踪、IPC）用 Go；生成的原生内核用 C/C++/Rust/LLVM 等后端。
 - **理由**：团队熟悉 C/Go/Python；Go 静态二进制、并发与 OS 隔离调用方便、迭代快；Python 适合与模型/生态集成。运行时接口保持语言无关（JSON/Unix socket），以后可替换。
 - **后果**：跨语言 IPC 需定义清楚；MVP 可先做进程内原型再抽 daemon。
+
+## D011：M1 运行时保持 Python runner；Go daemon 抽离延后到 M2 评估
+
+- **背景**：D010 计划运行时守护进程用 Go；`docs/PLAN.md` M1 开放问题倾向“先纯 Python 原型验证，M1 末抽 Go daemon”。
+- **决定**：M1 以 `python/src/keel/` 的纯标准库 runner 交付全部验收；Go daemon 不在 M1 末强制抽离，改在 M2 根据并发/IPC/性能需求评估。
+- **证据**：
+  1. 当前开发环境没有 Go 工具链（`which go` 无结果），引入需额外安装/构建依赖；
+  2. M1 五条验收已全部由 Python runner 通过（26 条测试；sandbox-exec、配额、profile、记录/报告均实测）；
+  3. M1 无并发运行、跨进程共享状态或 socket 协议需求；`RunRecord` 已是语言无关 JSONL，CLI 契约稳定，未来抽 Go daemon 不需改用户界面。
+- **代价/边界**：Python runner 受 CPython 进程管理开销限制；内存监控为每 ~20ms 调 `ps`；这些在 M1 可接受；若 M2 出现并发调度、daemon 常驻或监控开销变显著，再抽 Go 实现同一 CLI/JSON 契约。
+- **状态**：修改开放问题倾向，已记录证据。
+
+## D012：macOS 内存配额用父进程 RSS 轮询，不用 RLIMIT_AS/DATA
+
+- **背景**：M1 需要内存配额并在记录中标记 `memory_limit`。
+- **证据**（findings F002）：macOS 27 / Python 3.13 下 `resource.setrlimit(RLIMIT_AS, ...)`、`RLIMIT_DATA` 对任何低于当前虚拟地址空间的限制都抛 `ValueError: current limit exceeds maximum limit`（进程 VSZ ~488GB）；`RLIMIT_CPU` 与 `os.wait4`/`ps` RSS 采样正常（wait4 与 ps 实测一致）。
+- **决定**：CPU 用子进程 `RLIMIT_CPU`；墙钟用父进程计时，超限 `SIGKILL` 进程组；内存用父进程每 ~20ms `ps -o rss= -p <pid>` 采样 RSS，超过 `mem_mb` 即 `SIGKILL` 并标记 `memory_limit`；峰值取 `wait4.ru_maxrss` 与采样最大值。
+- **代价**：内存命中存在最多一个采样周期的延迟，瞬时峰值可能略超配额后才被杀；M1 报告中记录实际峰值。未来可换平台原生采样（libproc/psi）但不改变语义。
+
+## D013：修正 `hello_hotloop.py` 输入构造，确保 `dot` 是热点
+
+- **背景**：M0 示例用随机数生成两个 20 万元素向量；实测 cProfile 热点是 `make_vec`/`Random.random`（self 0.028s + 0.019s），`dot` 仅 0.003s，与 M1 验收 #4 / M2 验收 #1（热点点积循环）冲突。
+- **决定**：输入构造改为低成本确定性列表 `[1.5] * n`、`[0.5] * n`；保留 `dot` 函数（`zip` 累加循环）与 n=200,000 规模不变。
+- **证据**：修改后 cProfile 中 `dot` self ~2.8ms 为第 1 热点（占 ~71%），无其他显著热点；M1 测试断言 `top[0].func == "dot"` 通过。
+- **性质**：修正验收样例偏差，不改变 M1/M2 目标、范围或接口；记录在 findings F001。

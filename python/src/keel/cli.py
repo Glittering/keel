@@ -10,7 +10,7 @@ from . import __version__
 from .policy import Policy
 from .runner import run_script
 
-STAGE = "M0 (planning & skeleton)"
+STAGE = "M1 (safe run & observe) — complete; next: M2"
 
 DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "DECISIONS.md"]
 

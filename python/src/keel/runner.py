@@ -57,7 +57,12 @@ def _make_cpu_limit(soft_seconds: int):
 
 
 def _sample_rss_kb(pid: int) -> int:
-    """Current resident set size in KB, or 0 when the process is already gone."""
+    """Current resident set size in KB, or 0 when the process is already gone.
+
+    macOS: sandbox-exec execs Python, so pid is the Python process.
+    TODO(Linux): under bwrap, Python is a child; aggregate RSS by process group
+    before claiming the Linux full path (currently unverified on real Linux).
+    """
     try:
         completed = subprocess.run(
             [_ps_bin(), "-o", "rss=", "-p", str(pid)],

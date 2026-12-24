@@ -5,39 +5,45 @@
 
 ## 当前目标
 
-**M1：安全运行与观察** —— 完成并验收后再进入 M2。
+**M1 已完成（2026-12-24）**；下一个里程碑：**M2（自适应原生加速）**。
 
-M1 验收标准（docs/PLAN.md）：
-1. `keel run examples/hello_hotloop.py` 在 30s 配额内完成，退出码正确；
-2. 无限循环示例在墙钟配额到点被杀，退出码非零，记录 `timeout: true`；
-3. 尝试写工作区外/联网的示例被默认策略拒绝（至少 partial）；
-4. 报告指出 `hello_hotloop.py` 的热点是向量点积循环 `dot`；
-5. 关掉网络也能完整工作。
+M1 验收结果（docs/PLAN.md，全部通过）：
+1. [x] `keel run examples/hello_hotloop.py` 在 30s 配额内完成，退出码 0；
+2. [x] `examples/infinite_loop.py` 墙钟配额到点被杀，退出码 137，记录 `timeout: true`；
+3. [x] 写工作区/工作区外/联网均被默认沙箱拒绝（macOS `partial`）；
+4. [x] 报告指出 `hello_hotloop.py` 的热点是 `dot`；
+5. [x] 离线（禁用 socket）也能完整运行。
+- 测试：26/26 通过（`.venv/bin/python -m unittest discover -s tests -v`）。
 
 ## 工作协议
 
 - 每个切片：**先写测试 → 跑出红 → 写实现 → 跑绿 → 更新 progress.md/findings.md → commit**。
-- 不扩大 M1 范围：不做自动改代码、不做原生编译、不接 Agent、不做网络升级 UI。
-- 发现必须偏离规划的问题：先把证据写进 `findings.md`，决定写进 `docs/DECISIONS.md`，再改。
+- 不扩大当前里程碑范围；发现必须偏离规划的问题：先把证据写进 `findings.md`，决定写进 `docs/DECISIONS.md`，再改。
+- 测试夹具里的失控循环/内存分配要带安全上限，避免红测或缺陷导致挂起/孤儿。
 
-## M1 切片
+## M1 切片（完成）
 
-- [x] **S0 准备**：修复验收样例热点偏差（random 生成比 dot 更热）；建立工作记忆文件。
-- [ ] **S1 策略与沙箱构造**（单元测试先行）
-  - Policy 默认值/覆盖/校验；macOS socket 沙箱 profile（默认拒绝、禁网、只写临时目录、工作区只读）；Linux bwrap 路径；无沙箱能力时降级 none + 警告。
-- [ ] **S2 运行、观察与隔离**（集成测试先行）
-  - `keel run` 在沙箱内启动普通 Python；cProfile 观察热点；异常摘要；退出码；RunRecord JSONL 追加；report.md + 终端摘要；工作区写入被拒；联网被拒；`--out` 与 `KEEL_HOME` 默认目录。
-- [ ] **S3 配额强制**（集成测试先行）
-  - 墙钟超限 kill 并记 `timeout: true`；CPU 配额（RLIMIT_CPU）；内存配额（轮询 RSS，超限 kill）；退出码与记录字段。
-- [ ] **S4 验收与收尾**
-  - 跑全量测试 + 人工复核 M1 五条验收；更新 docs/PLAN.md、README、ARCHITECTURE（如实现细节有偏差）、DECISIONS（如决策）；决定 Go daemon 抽取时点（开放问题）。
+- [x] **S0 准备**：修复验收样例热点偏差；建立工作记忆文件。
+- [x] **S1 策略与沙箱构造**：Policy/覆盖/校验；macOS SBPL；Linux bwrap；none+警告（12 测试）。
+- [x] **S2 运行、观察与隔离**：沙箱执行、cProfile 热点、异常/退出码、RunRecord/report、工作区/网络隔离（+7 测试）。
+- [x] **S3 配额强制**：wall/CPU/memory 配额与归因、非法配额拒绝（+4 测试）。
+- [x] **S4 验收与收尾**：补齐工作区外/无限循环示例/离线 3 条验收测试（+3 测试）；更新规划、架构、决策、README；版本 0.1.0。
+  - 偏差已记录：D011（Go daemon 延后，M1 用 Python runner）、D012（macOS 内存配额改 RSS 轮询）、D013（样例输入修正）。
+
+## M2 切片（下一步，未开始）
+
+- [ ] **S0 可行性探测**：确认 Python 3.13 下 Numba/LLVM 可用版本或替代（uv/venv 安装），记录决策后再写测试。
+- [ ] **S1 优化器选择与报告**：从 RunRecord/profile 选热点（`dot`）、给出“为什么慢/是否可特化/不支持原因”；测试先行。
+- [ ] **S2 特化内核 + 守卫 + 回退**：Numba/LLVM 编译 `dot` 类数值循环；入口守卫类型/形状；失败/不支持走原 Python；测试先行。
+- [ ] **S3 实测基准与缓存**：同机同输入新旧输出一致 + 加速比阈值；按 code_hash/类型形状/平台缓存与失效重建；整体时间不高于基线；验收 5 条。
 
 ## 阶段状态
 
-- M0：完成（骨架提交 `06e21a2`）
-- M1：进行中（S0）
-- M2–M4：未开始
+- M0：完成（发布前 LICENSE/PyPI 名待办）
+- M1：**完成**（26/26 测试；五条验收通过）
+- M2：下一步（未开始）
+- M3/M4：未开始
 
 ## Errors Encountered
 
-（见 progress.md 的日志）
+记录在 `progress.md` 日志；关键失败与修正：F001 样例热点偏差、F002 macOS RLIMIT_AS/DATA 不可用、F005 嵌套 sandbox-exec 不可用。
