@@ -415,6 +415,13 @@ def trace_call(
 
     def global_trace(frame, event, arg):
         if event == "call" and frame.f_code is code:
+            if sys.version_info < (3, 13):
+                # Python 3.12: set f_trace_opcodes BEFORE reinstalling the
+                # global tracer, otherwise the opcode flag is dropped and no
+                # opcode events arrive.  Per-frame f_trace_opcodes remains off
+                # for unrelated frames.
+                frame.f_trace_opcodes = True
+                sys.settrace(local_trace)
             frame.f_trace_opcodes = True
             frame.f_trace = local_trace
             return local_trace

@@ -158,4 +158,5 @@ class TraceCompatibilityTests(unittest.TestCase):
         self.assertIsNotNone(trace["loop"], trace)
         self.assertIn("rows", trace["container_layouts"], trace["container_layouts"])
         ir = build_ir(sum_rows, trace)
-        self.assertTrue(ir.get("loops"), ir)
+        self.assertEqual(ir.get("schema"), "keel.m6.ir.v1", ir)
+        self.assertTrue(any(i.get("op") == "field_get" for b in ir["blocks"] for i in b["instrs"]), ir)

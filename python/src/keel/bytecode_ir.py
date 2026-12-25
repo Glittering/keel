@@ -347,16 +347,27 @@ def _rewrite_inline_comprehensions(instructions: list[Any]) -> list[Any]:
             idx += 1
             continue
         j += 1
-        if j >= len(instructions) or instructions[j].opname != "STORE_FAST_LOAD_FAST":
+        if j < len(instructions) and instructions[j].opname == "STORE_FAST_LOAD_FAST":
+            stf_names = instructions[j].argval
+            if not isinstance(stf_names, tuple) or len(stf_names) != 2 or stf_names[0] != comp_var:
+                result.append(ins)
+                idx += 1
+                continue
+            j += 1
+        elif (
+            j + 1 < len(instructions)
+            and instructions[j].opname == "STORE_FAST"
+            and instructions[j].argval == comp_var
+            and instructions[j + 1].opname == "LOAD_FAST"
+            and instructions[j + 1].argval == comp_var
+        ):
+            # Python 3.12 emits STORE_FAST x; LOAD_FAST x instead of the fused
+            # STORE_FAST_LOAD_FAST; the first load is the loop variable use.
+            j += 2
+        else:
             result.append(ins)
             idx += 1
             continue
-        stf_names = instructions[j].argval
-        if not isinstance(stf_names, tuple) or len(stf_names) != 2 or stf_names[0] != comp_var:
-            result.append(ins)
-            idx += 1
-            continue
-        j += 1
 
         # Find LIST_APPEND ending the comprehension body before the comp loop
         # header target.
