@@ -553,4 +553,5 @@
   - git tag：`v0.18.0` → `80243fa5d8bea64b394197a185d5fb5bbba8b0a0` 已推送；
   - GitHub Release：`https://github.com/Glittering/keel/releases/tag/v0.18.0` 非 draft，附 wheel/sdist；
   - 全新 venv 安装 wheel：`keel --version`→`keel 0.18.0`；`keel doctor`→`keel.m7.doctor.v1`、`ok=true`；纯 Python 冒烟 `keel build` 输出“已加速”，`keel run` 与纯 Python 同为 `40000.000`。
+- **发布后文档 CI 波动**：D 文档/CI 提交 `12c00c1` 的 run `51848465700` 中 5/6 任务 success，macOS 3.12 唯一失败为 `test_m8_startup_aot.AotAutoDiscoveryTests.test_startup_profile_reports_auto_aot_hit_and_all_phases`：fixture 60k 列表的内核调用仅约 10µs，共享 runner 调度抖动连续 3 次把验证加速比压到 1.2x 门禁以下（一致性检查通过，`已导出 0 个已验证内核`）。修复仅改测试 fixture：为该测试类使用 20 倍负载（1.2M 元素，输出 `1800000.000000`），不降低 1.2x 门禁、不改产品代码；`AotAutoDiscoveryTests` 4/4 + `AotCacheTests` 3/3 通过。
 - **结论**：M8 S1–S8 全部完成，v0.18.0 已发布；发布记录见 `docs/RELEASE_v0.18.0.md`，总目标证据表见 `docs/PLAN_M8.md` §8。

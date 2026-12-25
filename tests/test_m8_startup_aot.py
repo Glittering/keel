@@ -36,9 +36,28 @@ from tests.test_m7_startup import (
 )
 
 
+class _StableAotRepo(StartupRepo):
+    """StartupRepo with a larger hot loop so the 1.2x verification gate is
+    timing-stable on heavily loaded shared CI runners (the default 60k list
+    gives a ~10us kernel call, which scheduler preemption can distort).
+    """
+
+    def __init__(self):
+        super().__init__()
+        script = self.repo / "examples" / "sum_list.py"
+        text = script.read_text(encoding="utf-8")
+        assert "* 6000" in text
+        script.write_text(text.replace("* 6000", "* 120000"), encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "scale workload for stable AOT verification")
+
+
+AOT_AUTO_EXPECTED_OUTPUT = "1800000.000000"
+
+
 class AotAutoDiscoveryTests(unittest.TestCase):
     def setUp(self):
-        self.repo = StartupRepo()
+        self.repo = _StableAotRepo()
         self.addCleanup(self.repo.cleanup)
         self.default_auto = self.repo.repo / ".keel-aot"
         self.alt_auto = self.repo.repo / "keel.aot"
@@ -103,7 +122,7 @@ class AotAutoDiscoveryTests(unittest.TestCase):
         completed, calls = self._run_auto(out, cache_dir=empty_cache)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertEqual(calls, 0, "auto AOT hit must not invoke a C compiler")
-        self.assertIn(EXPECTED_OUTPUT, completed.stdout)
+        self.assertIn(AOT_AUTO_EXPECTED_OUTPUT, completed.stdout)
         rec = self.repo.last_record(out)
         self.assertTrue(rec.get("aot", {}).get("hit"), rec.get("aot"))
         self.assertEqual(rec.get("optimization", {}).get("status"), "applied")
@@ -116,7 +135,7 @@ class AotAutoDiscoveryTests(unittest.TestCase):
         completed2, calls2 = self._run_auto(out2, cache_dir=self.repo.root / "empty-cache-alt")
         self.assertEqual(completed2.returncode, 0, completed2.stdout + completed2.stderr)
         self.assertEqual(calls2, 0)
-        self.assertIn(EXPECTED_OUTPUT, completed2.stdout)
+        self.assertIn(AOT_AUTO_EXPECTED_OUTPUT, completed2.stdout)
         rec2 = self.repo.last_record(out2)
         self.assertTrue(rec2.get("aot", {}).get("hit"), rec2.get("aot"))
         self.assertEqual(Path(rec2["aot"]["dir"]).resolve(), self.alt_auto.resolve())
@@ -145,7 +164,7 @@ class AotAutoDiscoveryTests(unittest.TestCase):
         )
         self.assertEqual(completed2.returncode, 0, completed2.stdout + completed2.stderr)
         self.assertEqual(calls2, 0)
-        self.assertIn(EXPECTED_OUTPUT, completed2.stdout)
+        self.assertIn(AOT_AUTO_EXPECTED_OUTPUT, completed2.stdout)
         rec2 = self.repo.last_record(out2)
         self.assertTrue(rec2.get("aot", {}).get("hit"), rec2.get("aot"))
 
@@ -226,7 +245,7 @@ class AotAutoDiscoveryTests(unittest.TestCase):
                     fake_compiler=False,
                 )
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-                self.assertIn(EXPECTED_OUTPUT, completed.stdout)
+                self.assertIn(AOT_AUTO_EXPECTED_OUTPUT, completed.stdout)
                 rec = self.repo.last_record(out)
                 self.assertFalse(rec.get("aot", {}).get("hit"), rec.get("aot"))
                 reason = str(rec.get("aot", {}).get("reason") or "").lower()

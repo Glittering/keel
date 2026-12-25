@@ -313,4 +313,5 @@
 - 基线：`bench/workloads/baseline.json` S8 真实刷新（8/8 编译 100%，热几何 2.96x，内核 25.83x，`门禁：通过`）；`bench/baseline.json` 保留/恢复 S5 跨平台真实基线（`门禁：通过`，未放宽阈值）。
 - 发布：wheel/sdist + twine + 全新 venv 冒烟通过；PyPI `keel-rt 0.18.0` 上传并验证；tag `v0.18.0`（`80243fa`）与 GitHub Release <https://github.com/Glittering/keel/releases/tag/v0.18.0> 已创建并附带构建产物。
 - 文档：`docs/RELEASE_v0.18.0.md`、`docs/PLAN_M8.md` 总目标证据表、`docs/DECISIONS.md` D055、`findings.md` F047、`progress.md`、`task_plan.md` 同步。
+- 发布后文档提交 `12c00c1` CI run `51848465700` macOS 3.12 单测 1 条因测试 fixture 过小（10µs 内核调用）被 1.2x 门禁抖动拒绝；仅放大该测试类 fixture 至 1.2M 元素（不改产品门禁/代码），重跑验证 `AotAutoDiscoveryTests` 4/4 + `AotCacheTests` 3/3。
 - **M8 S1–S8 全部完成（v0.18.0 已发布）**。
