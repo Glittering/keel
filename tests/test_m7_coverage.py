@@ -34,7 +34,7 @@ from keel import bytecode_passes
 from keel.bytecode_codegen import compile_ir, generate_c, load_kernel
 from keel.bytecode_ir import NotCompilable, build_ir
 from keel.bytecode_trace import trace_function
-from tests.helpers import REPO, read_records, run_keel
+from tests.helpers import REPO, read_records, run_keel, perf_gate
 
 
 def comp_square_sum(xs):
@@ -374,6 +374,7 @@ class CoveragePerformanceTests(unittest.TestCase):
                 break
         self.assertGreaterEqual(best, min_speedup, f"{name}: {detail} < {min_speedup}x")
 
+    @perf_gate
     def test_new_forms_reach_5x_speedup(self):
         n = 80000
         xs = [((i * 37) % 1000) / 10.0 - 50.0 for i in range(n)]

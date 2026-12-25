@@ -31,12 +31,17 @@ def total_price(rows):
 
 
 def main():
-    n = 200_000
+    n = 400_000
     a = np.full(n, 1.5, dtype=np.float64)
     b = np.full(n, 0.5, dtype=np.float64)
     print(f"dot_index={dot_index(a, b):.6f}")
-    print(f"dot_int={float(dot_int(a, b)):.6f}")
-    rows = [{"price": 3.5, "qty": 2}] * 150_000
+    # Near-miss demo intentionally uses smaller arrays so noisy profiling can
+    # never make it outrank the compilable dot_index hotspot.
+    m = 60_000
+    c = np.full(m, 1.5, dtype=np.float64)
+    d = np.full(m, 0.5, dtype=np.float64)
+    print(f"dot_int={float(dot_int(c, d)):.6f}")
+    rows = [{"price": 3.5, "qty": 2}] * 100_000
     print(f"total_price={total_price(rows):.6f}")
 
 

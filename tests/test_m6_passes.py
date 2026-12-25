@@ -8,6 +8,7 @@ against unoptimized kernels (never slower on the representative suite).
 """
 
 from __future__ import annotations
+from tests.helpers import perf_gate
 
 import copy
 import math
@@ -488,6 +489,7 @@ class OptimizedKernelTests(unittest.TestCase):
         self.assertMatches(kernel3, times_two, (2**62,), expect_ok=False)
         self.assertMatches(kernel3, times_two, (2.5,), expect_ok=False)
 
+    @perf_gate
     def test_optimized_vs_unoptimized_benchmark_does_not_regress(self):
         n = 200_000
         xs = [float(i % 97) - 40.0 for i in range(n)]

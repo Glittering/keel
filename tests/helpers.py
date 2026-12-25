@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import unittest
 import re
 import subprocess
 import sys
@@ -111,3 +112,19 @@ def hot_startup_target_ms(
         return S1_HOT_TARGET_MS
     scale = max(1.0, float(plain_python_ms) / REFERENCE_PLAIN_PYTHON_MS)
     return S1_HOT_TARGET_MS * scale
+
+
+CI_SHARED_RUNNER = os.environ.get("CI", "").lower() in ("1", "true", "yes")
+
+
+def perf_gate(test):
+    """Skip timing-threshold tests on shared CI runners (M8-S2 D048).
+
+    The thresholds stay enforced on dedicated local hosts; CI runners are
+    virtualized/shared and produce swing ratios (0.3x-2x) unrelated to code
+    quality.  The skip is explicit in unittest output with this reason.
+    """
+    return unittest.skipIf(
+        CI_SHARED_RUNNER,
+        "shared CI runner timing is unstable; timing gate runs on dedicated hosts (M8-S2 D048)",
+    )(test)

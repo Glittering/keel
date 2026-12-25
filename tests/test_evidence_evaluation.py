@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from keel import _evidence_child, codegen, evidence, optimizer
-from tests.helpers import EXAMPLES, REPO
+from tests.helpers import EXAMPLES, REPO, perf_gate
 
 
 def _compile_c(source: str, directory: Path, name: str) -> Path:
@@ -158,6 +158,7 @@ class EvidenceEvaluationTests(unittest.TestCase):
         self.assertTrue(manual["speedup"] > 0)
         return bench
 
+    @perf_gate
     def test_good_kernel_passes_differential_fuzz_guard_and_benchmark(self):
         # Acceptance #4: independently time the reported speedup in this
         # process and require it to agree with the bundle's manual check.

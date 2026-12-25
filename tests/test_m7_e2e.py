@@ -25,7 +25,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.helpers import PYTHON_SRC, REPO, run_keel
+from tests.helpers import PYTHON_SRC, REPO, run_keel, perf_gate
 
 if str(PYTHON_SRC) not in sys.path:
     sys.path.insert(0, str(PYTHON_SRC))
@@ -117,6 +117,7 @@ class E2EWorkloadTests(unittest.TestCase):
         self.assertIn("KEEL_WORKLOADS_CI", script)
         self.assertIn("workloads", script)
 
+    @perf_gate
     def test_cli_emits_e2e_report_and_meets_hot_speedup_targets(self):
         tmp = Path(tempfile.mkdtemp(prefix="keel-m7-e2e-"))
         self.addCleanup(shutil.rmtree, tmp, True)

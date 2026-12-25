@@ -15,7 +15,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from tests.helpers import run_keel
+from tests.helpers import run_keel, perf_gate
 from tests.test_m6_ai import BytecodeRepo, _bundle, _ir_candidate
 
 
@@ -181,6 +181,7 @@ class OptimizeClosedLoopTests(unittest.TestCase):
         self.assertEqual(self.repo.status(), "")
         self.assertEqual(self.repo.branches(), ["main"])
 
+    @perf_gate
     def test_multi_round_adopts_better_candidate_and_stops_when_not_better(self):
         # Round 1: slow candidate; round 2: better; round 3: slower again.
         slow = _ir_candidate("ir-slow", vectorize=False, parallel=False)

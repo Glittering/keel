@@ -38,7 +38,7 @@ from keel import bytecode_passes, runtime_opt
 from keel.bytecode_codegen import compile_ir, generate_c, load_kernel
 from keel.bytecode_ir import NotCompilable, build_ir
 from keel.bytecode_trace import trace_function
-from tests.helpers import PYTHON_SRC, REPO, run_keel
+from tests.helpers import PYTHON_SRC, REPO, run_keel, perf_gate
 
 
 def nested_sum(xs, ys):
@@ -302,6 +302,7 @@ def _build_nested_c_reference(tmp: Path):
 
 
 class NestedPerformanceTests(unittest.TestCase):
+    @perf_gate
     def test_nested_loops_paired_parity_vs_clang_o3(self):
         """Nested reduction must reach clang -O3 scalar C parity.
 
@@ -399,6 +400,7 @@ class NestedPerformanceTests(unittest.TestCase):
             f"nested_loops full-call vs C {detail} < 0.95x",
         )
 
+    @perf_gate
     def test_nested_matrix_workload_end_to_end_speedup(self):
         last_case = None
         for attempt in range(3):

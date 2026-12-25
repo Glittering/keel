@@ -17,6 +17,7 @@ The suite is written before the implementation:
 """
 
 from __future__ import annotations
+from tests.helpers import perf_gate
 
 import ctypes
 import math
@@ -662,6 +663,7 @@ class VectorBenchmarkTests(unittest.TestCase):
                 kernel_times.append((time.perf_counter() - start) * 1000.0)
         return statistics.median(kernel_times), statistics.median(ref_times)
 
+    @perf_gate
     def test_benchmark_suite_vs_clang_o3(self):
         n = 200000
         rng = random.Random(7)

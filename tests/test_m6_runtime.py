@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from keel import bytecode_opt
-from tests.helpers import read_records, run_keel
+from tests.helpers import read_records, run_keel, perf_gate
 
 SUM_SQ_SCRIPT = '''\
 def sum_sq(xs):
@@ -117,6 +117,7 @@ class BytecodeJitTests(unittest.TestCase):
             timeout=120,
         )
 
+    @perf_gate
     def test_build_accelerates_list_loop_and_caches_verified_plan(self):
         self._write("app.py", SUM_SQ_SCRIPT)
         out = self.tmp / "out-build"

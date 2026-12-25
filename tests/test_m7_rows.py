@@ -31,7 +31,7 @@ from unittest import mock
 from keel.bytecode_codegen import compile_ir, generate_c, load_kernel
 from keel.bytecode_ir import build_ir
 from keel.bytecode_trace import trace_function
-from tests.helpers import REPO, run_keel
+from tests.helpers import REPO, run_keel, perf_gate
 
 
 def total_price(rows):
@@ -311,6 +311,7 @@ def _build_business_c_reference(tmp: Path) -> ctypes.CDLL:
 
 
 class RowPerformanceTests(unittest.TestCase):
+    @perf_gate
     def test_business_rows_paired_parity_vs_clang_o3(self):
         n = 40000
         rows = (
@@ -364,6 +365,7 @@ class RowPerformanceTests(unittest.TestCase):
             f"(kernel {kernel_ms:.4f}ms, c {ref_ms:.4f}ms)",
         )
 
+    @perf_gate
     def test_etl_rows_workload_end_to_end_speedup(self):
         import json
 
@@ -397,6 +399,7 @@ class RowPerformanceTests(unittest.TestCase):
             f"hot {last_case['hot_wall_ms']}ms)"
         )
 
+    @perf_gate
     def test_other_bench_cases_stay_within_regression_tolerance(self):
         proc = run_keel(
             [

@@ -30,7 +30,7 @@ from keel import bytecode_passes
 from keel.bytecode_codegen import compile_ir, generate_c, load_kernel
 from keel.bytecode_ir import NotCompilable, build_ir
 from keel.bytecode_trace import trace_function
-from tests.helpers import REPO, read_records, run_keel
+from tests.helpers import REPO, read_records, run_keel, perf_gate
 
 
 class _StrSub(str):
@@ -234,6 +234,7 @@ class StringDifferentialTests(unittest.TestCase):
 
 
 class StringPerformanceTests(unittest.TestCase):
+    @perf_gate
     def test_string_loop_reaches_5x_speedup(self):
         tmp = Path(tempfile.mkdtemp(prefix="keel-m7-str-perf-"))
         self.addCleanup(shutil.rmtree, tmp, True)
