@@ -29,35 +29,21 @@ import time
 
 from tests.helpers import PYTHON_SRC, perf_gate, run_keel
 from tests.test_m7_startup import (
+    AOT_EXPECTED_OUTPUT,
     EXPECTED_OUTPUT,
     REQUIRED_PHASES,
+    StableAotRepo,
     StartupRepo,
     _plain_python_startup_ms,
 )
 
 
-class _StableAotRepo(StartupRepo):
-    """StartupRepo with a larger hot loop so the 1.2x verification gate is
-    timing-stable on heavily loaded shared CI runners (the default 60k list
-    gives a ~10us kernel call, which scheduler preemption can distort).
-    """
-
-    def __init__(self):
-        super().__init__()
-        script = self.repo / "examples" / "sum_list.py"
-        text = script.read_text(encoding="utf-8")
-        assert "* 6000" in text
-        script.write_text(text.replace("* 6000", "* 120000"), encoding="utf-8")
-        self._git("add", "-A")
-        self._git("commit", "-q", "-m", "scale workload for stable AOT verification")
-
-
-AOT_AUTO_EXPECTED_OUTPUT = "1800000.000000"
+AOT_AUTO_EXPECTED_OUTPUT = AOT_EXPECTED_OUTPUT
 
 
 class AotAutoDiscoveryTests(unittest.TestCase):
     def setUp(self):
-        self.repo = _StableAotRepo()
+        self.repo = StableAotRepo()
         self.addCleanup(self.repo.cleanup)
         self.default_auto = self.repo.repo / ".keel-aot"
         self.alt_auto = self.repo.repo / "keel.aot"

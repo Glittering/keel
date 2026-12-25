@@ -177,9 +177,28 @@ class StartupProfileTests(unittest.TestCase):
         self.assertIn("startup_profile", rec2)
 
 
+AOT_EXPECTED_OUTPUT = "1800000.000000"
+
+
+class StableAotRepo(StartupRepo):
+    """StartupRepo with a larger hot loop so the 1.2x verification gate is
+    timing-stable on heavily loaded shared CI runners (the default 60k list
+    gives a ~10us kernel call, which scheduler preemption can distort).
+    """
+
+    def __init__(self):
+        super().__init__()
+        script = self.repo / "examples" / "sum_list.py"
+        text = script.read_text(encoding="utf-8")
+        assert "* 6000" in text
+        script.write_text(text.replace("* 6000", "* 120000"), encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "scale workload for stable AOT verification")
+
+
 class AotCacheTests(unittest.TestCase):
     def setUp(self):
-        self.repo = StartupRepo()
+        self.repo = StableAotRepo()
         self.addCleanup(self.repo.cleanup)
         self.aot_dir = self.repo.root / "aot"
 
@@ -203,7 +222,7 @@ class AotCacheTests(unittest.TestCase):
         completed, calls = self.repo.run_aot(out, aot_dir=self.aot_dir)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertEqual(calls, 0, "AOT warm run must not invoke any compiler")
-        self.assertIn(EXPECTED_OUTPUT, completed.stdout)
+        self.assertIn(AOT_EXPECTED_OUTPUT, completed.stdout)
         rec = self.repo.last_record(out)
         self.assertTrue(rec["aot"]["hit"], rec.get("aot"))
         self.assertEqual(rec["optimization"]["status"], "applied")
@@ -219,7 +238,7 @@ class AotCacheTests(unittest.TestCase):
         )
         self.assertEqual(completed2.returncode, 0, completed2.stdout + completed2.stderr)
         self.assertEqual(calls2, 0)
-        self.assertIn(EXPECTED_OUTPUT, completed2.stdout)
+        self.assertIn(AOT_EXPECTED_OUTPUT, completed2.stdout)
         env_rec = self.repo.last_record(env_out)
         self.assertTrue(env_rec["aot"]["hit"], env_rec.get("aot"))
         self.assertEqual(env_rec["optimization"]["status"], "applied")
@@ -281,7 +300,7 @@ class AotCacheTests(unittest.TestCase):
                 timeout=120.0,
             )
             self.assertEqual(completed.returncode, 0, name + ": " + completed.stdout + completed.stderr)
-            self.assertIn(EXPECTED_OUTPUT, completed.stdout, name)
+            self.assertIn(AOT_EXPECTED_OUTPUT, completed.stdout, name)
             rec = self.repo.last_record(out)
             self.assertFalse(rec["aot"]["hit"], name + ": " + json.dumps(rec.get("aot")))
             reason = str(rec["aot"].get("reason") or "").lower()
@@ -298,7 +317,7 @@ class AotCacheTests(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertEqual(calls, 0)
-        self.assertIn(EXPECTED_OUTPUT, completed.stdout)
+        self.assertIn(AOT_EXPECTED_OUTPUT, completed.stdout)
 
         script = self.repo.repo / self.repo.script_rel
         script.write_text(script.read_text(encoding="utf-8") + "\n# changed source hash\n", encoding="utf-8")
@@ -310,7 +329,7 @@ class AotCacheTests(unittest.TestCase):
             cwd=self.repo.repo,
         )
         self.assertEqual(completed2.returncode, 0, completed2.stdout + completed2.stderr)
-        self.assertIn(EXPECTED_OUTPUT, completed2.stdout)
+        self.assertIn(AOT_EXPECTED_OUTPUT, completed2.stdout)
         rec = self.repo.last_record(out2)
         self.assertFalse(rec["aot"]["hit"], rec.get("aot"))
         reason = str(rec["aot"].get("reason") or "").lower()

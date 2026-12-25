@@ -533,3 +533,10 @@
   - `test_m7_strings` 的 strings 5x 与 text_clean 2x 测试阈值（保留 `compiled`/`status=ok`/`fallback_calls=0`；CI 下只跑 1 次避免无意义重复）。
 - **验证**：本机非 CI 环境 45 tests OK（3.0x/2.0x/1.2x 计时断言全部保留并通过）；`CI=1` 模拟共享 runner 45 tests OK (skipped=1：仅既有 `@perf_gate` 用例跳过)。
 - **边界**：CI 仍通过 `bench/run_ci.sh` 的微基准 + 工作负载门禁（`bench/baseline.json`、`bench/workloads/baseline.json`）验证真实性能，不依赖这些测试内计时断言；专用/本地主机仍保留全部测试内计时目标。
+
+
+## D057：M8-S8 —— 共享稳定 AOT 测试夹具覆盖全部 build --aot 用例
+
+- **背景/证据**：提交 `99d96ef` 的 CI run `51851919747` attempt 3 中 5/6 任务 success，macOS 3.12 唯一失败为 `test_m7_startup.AotCacheTests.test_build_aot_exports_self_contained_manifest_and_warm_run_needs_no_compiler`：`manifest["entries"] == []`（同一 D055 根因：默认 `StartupRepo` 的 60k 列表内核调用约 10µs，共享 runner 调度抖动连续两次把验证加速比压到 1.2x 门禁以下；一致性检查通过，未降低产品门禁）。该测试此前仍使用默认 `StartupRepo`，只有 `AotAutoDiscoveryTests` 用了放大负载的子类。
+- **决定**：把 D055 的 20 倍负载夹具提炼为 `tests/test_m7_startup.StableAotRepo`（1.2M 元素，输出 `1800000.000000`），让 `AotCacheTests`（全部 `build --aot` 用例）与 `AotAutoDiscoveryTests` 共用；不修改任何产品代码、1.2x 加速门禁、验证/差分/缓存/沙箱规则或基准门限。仅测试夹具时序稳定性调整。
+- **验证**：本地 `AotCacheTests` 3/3 + `AotAutoDiscoveryTests` 4/4 OK（含 @perf_gate 用例本地全跑）；`CI=1` 模拟下 `AotCacheTests` 仅 @perf_gate 2 条按 D048 跳过、1 条核心用例通过，`AotAutoDiscoveryTests` 4/4 通过。
