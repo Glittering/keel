@@ -84,7 +84,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"keel run: invalid policy: {exc}", file=sys.stderr)
         return 2
     try:
-        result = run_script(args.script, policy=policy, out_dir=args.out)
+        result = run_script(
+            args.script,
+            policy=policy,
+            out_dir=args.out,
+            aot_dir=getattr(args, "aot", None),
+            profile_startup=bool(getattr(args, "profile_startup", False)),
+        )
     except FileNotFoundError:
         print(f"keel run: file not found: {args.script}", file=sys.stderr)
         return 2
@@ -93,6 +99,22 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
     sys.stdout.flush()
     print(result.verbose_summary if args.verbose else result.summary)
+    rec = result.record
+    aot_info = rec.get("aot")
+    if isinstance(aot_info, dict) and not aot_info.get("hit"):
+        print(f"AOT 未使用：{aot_info.get('reason')}")
+    profile = rec.get("startup_profile")
+    if isinstance(profile, dict):
+        print(
+            "启动剖析："
+            f"python_boot={profile.get('python_boot')}ms "
+            f"import={profile.get('import')}ms "
+            f"sandbox={profile.get('sandbox')}ms "
+            f"profile_or_cache={profile.get('profile_or_cache')}ms "
+            f"compile={profile.get('compile')}ms "
+            f"script={profile.get('script')}ms "
+            f"total={profile.get('total')}ms"
+        )
     sys.stdout.flush()
     return result.exit_code
 
@@ -119,6 +141,22 @@ def cmd_build(args: argparse.Namespace) -> int:
         render_build_summary(result.record, report_path=report_path, record_path=records_path)
     )
     sys.stdout.flush()
+    if getattr(args, "aot", None):
+        try:
+            from . import aot as aot_layer
+
+            info = aot_layer.export_aot(
+                Path.cwd().resolve(), args.aot, result.record
+            )
+            print(
+                f"keel aot: 已导出 {info.get('entries')} 个已验证内核到 {info.get('manifest')}"
+            )
+            if not info.get("entries"):
+                print("keel aot: 没有可导出的已验证内核（先确认本次 build 已编译热点）")
+        except Exception as exc:  # AOT export failure must not hide build result
+            print(f"keel aot: 导出失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        sys.stdout.flush()
     if getattr(args, "fix", False) or getattr(args, "agent_cmd", None):
         from . import fixer
 
@@ -491,6 +529,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--verbose", action="store_true", help="print the full detail summary"
     )
+    p_run.add_argument(
+        "--aot",
+        help="directory containing an exported keel.m7.aot.v1 kernel cache (or KEEL_AOT_DIR)",
+    )
+    p_run.add_argument(
+        "--profile-startup",
+        action="store_true",
+        help="record startup phase timings (also via KEEL_PROFILE_STARTUP=1)",
+    )
     _add_quota_args(p_run)
     p_run.set_defaults(func=cmd_run)
 
@@ -515,6 +562,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_build.add_argument(
         "--tests", help="existing tests directory (default: workspace/tests or <script_dir>/tests)"
+    )
+    p_build.add_argument(
+        "--aot",
+        help="also export verified kernels + keel.m7.aot.v1 manifest into this directory",
     )
     _add_quota_args(p_build)
     p_build.set_defaults(func=cmd_build)

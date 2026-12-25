@@ -429,3 +429,13 @@
   4. **测试增强**：非法候选测试加入越界路径 `../escape.py`（由 M4 `validate_proposal` 拒绝，原因含 workspace/outside/../）；合法候选测试断言审计事件与 per-round `result.json`。
 - 全量回归：`PYTHONPATH=python/src .venv/bin/python -m unittest discover -s tests`（日志 `/tmp/keel_m7_s6_full.log`，load ~6.4，301.9s）→ **292 条，290 通过，2 失败**：已知 `test_quotas.QuotaTests.test_cpu_quota_kills_and_marks_cpu_limit`（timeout != cpu_limit）。另 1 条 `test_evidence_flow.EvidenceFlowTests.test_cli_insufficient_evidence_when_no_tests` 因高负载下基准/手动通道误差 31.3% > 15% 失败（非 S6 改动相关，证据见日志：speedup 133.9x、manual 102.0x）；单独复跑 2.0s **通过**。其余 290 条全绿（含 `test_m7_optimize` 7 条与全部 M5/M6）。
 
+
+## F035：M7-S7 —— 启动剖析、AOT 预编译缓存实测
+
+- 测试：`tests/test_m7_startup.py` 5 条（红测 `7c07c09`：StartupProfileTests、AotCacheTests 3 条、StartupPerformanceTests）；实现 `aot.py` + `runner.py`/`_bootstrap.py`/`cli.py`。
+- 实测（Python 3.13.15，macOS M4，2026-12-25；日志 `/tmp/keel_m7_s7_run2.log`）：
+  - `--profile-startup` / `KEEL_PROFILE_STARTUP=1` 输出 `keel.m7.startup.v1` 全字段 `python_boot/import/sandbox/profile_or_cache/compile/script/total`（另含 `warm_cache/aot_hit/profile_skipped`），写 `<out>/startup_profile.json`；`hello_hotloop.py` 三次热运行：`python_boot=35.7/33.3/34.5ms`、`import=5.3/4.5/6.7ms`、`sandbox=0.16/0.13/0.11ms`、`profile_or_cache=1.33/1.38/1.31ms`、`compile=0`、`script=42.3/45.9/47.4ms`、`total=100.3/101.4/114.1ms`（中位 101.4ms；S1 热启动基线 238ms，降 57.4%，验收目标 <166.6ms 通过；整进程 `time python -m keel run` 为 0.16/0.16/0.19s，含父 CLI）。
+  - AOT：`keel build examples/hello_hotloop.py --aot DIR` 导出 `keel.m7.aot.v1` manifest 与内核；`keel run --aot DIR`/`KEEL_AOT_DIR` 命中且 PATH 桩 `clang/cc/gcc` 调用次数 0（无 clang 也可运行）；篡改内核 sha256、缺内核文件、错 hardware/platform/schema 全部拒绝并安全回退正常输出 `90000.000000`（`aot.hit=false`，reason 含具体关键词）；脚本加注释改 `code_hash` 后拒绝旧 AOT 并回退（不复用旧内核）。
+- 测试自身修正（D042 第 4 条）：`profile["total_ms"]`→`profile["total"]`；篡改用例移除“回退时 calls==0”的错误断言（回退冷编译会尝试编译器）；性能测试改用与 S1 `bench` `hot_wall_ms` 一致的 child `quota_used.wall_ms` 口径（阈值 238×0.70=166.6ms 不变）。
+- 全量回归：`PYTHONPATH=python/src .venv/bin/python -m unittest discover -s tests`（日志 `/tmp/keel_m7_s7_full.log`，289.5s）→ **297 条，295 通过，2 失败**：已知 `test_cpu_quota_kills_and_marks_cpu_limit`（`timeout` != `cpu_limit`）；`test_cli_insufficient_evidence_when_no_tests` 在高负载下计时噪声失败，单独复跑 1.927s **通过**（`/tmp/keel_m7_s7_retry.log`）；全部 S7 5 条通过。
+- 边界：AOT 是内核包不是整脚本静态二进制；AOT 与 code_hash/hardware/platform 绑定，变更需重导出；被拒后回退可能触发冷编译；启动剖析 `total` 不含父 CLI 进程启动，与 S1 基线同口径；未改变 bench 基线（S7 仅加剖析/AOT 能力，不改内核速度）。

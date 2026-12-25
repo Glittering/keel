@@ -191,6 +191,8 @@ def run_script(
     out_dir: str | Path | None = None,
     force_profile: bool = False,
     quiet: bool = False,
+    aot_dir: str | Path | None = None,
+    profile_startup: bool = False,
 ) -> RunResult:
     policy = policy or Policy()
     entry_arg = str(entry)
@@ -200,10 +202,40 @@ def run_script(
     if not entry_abs.is_file():
         raise FileNotFoundError(entry_arg)
 
+    profile_startup_flag = bool(profile_startup) or (
+        os.environ.get("KEEL_PROFILE_STARTUP") == "1"
+    )
     code_hash = _record.sha256_file(entry_abs)
     cache_dir = optflow.cache_dir_for(workspace)
     hardware, platform_info = optflow.environment()
-    warm_plans = optflow.load_plans(cache_dir, code_hash, hardware, platform_info)
+    t_plans0 = time.monotonic()
+    aot_info: dict[str, Any] | None = None
+    aot_raw = aot_dir if aot_dir is not None else os.environ.get("KEEL_AOT_DIR")
+    aot_plans: list[dict[str, Any]] = []
+    if aot_raw:
+        try:
+            from . import aot as _aot
+
+            aot_plans, aot_info = _aot.load_plans(
+                aot_raw,
+                code_hash=code_hash,
+                hardware=hardware,
+                platform_info=platform_info,
+            )
+        except Exception as exc:  # AOT must never crash the run
+            aot_plans = []
+            aot_info = {
+                "dir": str(aot_raw),
+                "hit": False,
+                "entries": 0,
+                "reason": f"AOT load error: {type(exc).__name__}: {exc}",
+                "rejected": [f"AOT load error: {type(exc).__name__}: {exc}"],
+            }
+    if aot_plans and aot_info and aot_info.get("hit"):
+        warm_plans = aot_plans
+    else:
+        warm_plans = optflow.load_plans(cache_dir, code_hash, hardware, platform_info)
+    plans_lookup_ms = (time.monotonic() - t_plans0) * 1000.0
 
     out_path = Path(out_dir) if out_dir is not None else _record.default_out_dir()
     out_path.mkdir(parents=True, exist_ok=True)
@@ -220,9 +252,11 @@ def run_script(
     try:
         profile_path = tmp_dir / "profile.json"
         python_cmd = [sys.executable, "-B", "-m", "keel._bootstrap", entry_arg]
+        t_sandbox0 = time.monotonic()
         sandbox_plan = build_sandbox(
             python_cmd, workspace=workspace, writable_dir=tmp_dir
         )
+        sandbox_build_ms = (time.monotonic() - t_sandbox0) * 1000.0
 
         env = os.environ.copy()
         env["KEEL_PROFILE_OUT"] = str(profile_path)
@@ -247,6 +281,7 @@ def run_script(
 
         cpu_soft_seconds = max(1, math.ceil(policy.cpu_ms / 1000.0))
         started = time.monotonic()
+        spawn_started = started
         proc = subprocess.Popen(
             list(sandbox_plan.argv),
             cwd=str(workspace),
@@ -381,6 +416,7 @@ def run_script(
     }
 
     bytecode_traces_for_advice: list[dict[str, Any]] | None = None
+    compile_ms = 0.0
     if warm_plans and status == "ok":
         runtime_payload = (
             payload_data.get("optimization_runtime")
@@ -391,7 +427,7 @@ def run_script(
             optimization = optflow.warm_optimization(
                 warm_plans,
                 runtime_payload if isinstance(runtime_payload, dict) else None,
-                cache_dir,
+                Path(str((aot_info or {}).get("dir"))) if (aot_info or {}).get("hit") else cache_dir,
             )
         except Exception as exc:  # optimization must never crash the run
             optimization = optflow.error_optimization(exc)
@@ -409,15 +445,19 @@ def run_script(
                 if isinstance(payload_data, dict)
                 else None
             )
-            optimization = optflow.cold_optimization(
-                rec,
-                observation if isinstance(observation, dict) else None,
-                cache_dir,
-                hardware,
-                platform_info,
-                entry_abs,
-                bytecode_traces=bytecode_traces if isinstance(bytecode_traces, list) else None,
-            )
+            t_compile0 = time.monotonic()
+            try:
+                optimization = optflow.cold_optimization(
+                    rec,
+                    observation if isinstance(observation, dict) else None,
+                    cache_dir,
+                    hardware,
+                    platform_info,
+                    entry_abs,
+                    bytecode_traces=bytecode_traces if isinstance(bytecode_traces, list) else None,
+                )
+            finally:
+                compile_ms = (time.monotonic() - t_compile0) * 1000.0
             if isinstance(bytecode_traces, list):
                 bytecode_traces_for_advice = bytecode_traces
         except Exception as exc:  # optimization must never crash the run
@@ -437,6 +477,45 @@ def run_script(
             "not_accelerated": [],
             "error": f"{type(exc).__name__}: {exc}",
         }
+
+    if aot_info is not None:
+        rec["aot"] = aot_info
+
+    if profile_startup_flag:
+        child_timings = (
+            payload_data.get("timings")
+            if isinstance(payload_data, dict) and isinstance(payload_data.get("timings"), dict)
+            else {}
+        )
+        child_started = child_timings.get("started_at")
+        if isinstance(child_started, (int, float)):
+            python_boot_ms = max(0.0, (float(child_started) - spawn_started) * 1000.0)
+        else:
+            python_boot_ms = max(0.0, wall_ms - float(child_timings.get("script_ms") or 0.0))
+        startup_profile = {
+            "schema": "keel.m7.startup.v1",
+            "python_boot": round(python_boot_ms, 3),
+            "import": round(float(child_timings.get("module_import_ms") or 0.0), 3),
+            "sandbox": round(float(sandbox_build_ms), 3),
+            "profile_or_cache": round(
+                float(child_timings.get("prepare_ms") or 0.0) + float(plans_lookup_ms), 3
+            ),
+            "compile": round(float(compile_ms), 3),
+            "script": round(float(child_timings.get("script_ms") or 0.0), 3),
+            "total": round(float(wall_ms), 3),
+            "warm_cache": bool(warm_plans),
+            "aot_hit": bool((aot_info or {}).get("hit")),
+            "profile_skipped": bool(child_timings.get("profile_skipped")),
+        }
+        rec["startup_profile"] = startup_profile
+        try:
+            startup_path = out_path / "startup_profile.json"
+            startup_path.write_text(
+                json.dumps(startup_profile, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
 
     markdown = render_markdown(rec)
     report_path.write_text(markdown, encoding="utf-8")

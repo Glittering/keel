@@ -12,6 +12,10 @@ M2 adds two in-memory AST hooks (the user's source file is never rewritten):
 
 from __future__ import annotations
 
+import time
+
+_T_MODULE0 = time.monotonic()
+
 import json
 import os
 import sys
@@ -148,6 +152,7 @@ def _exec_tree(script: str, tree) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    t_main = time.monotonic()
     args = sys.argv[1:] if argv is None else argv
     if not args:
         print("keel bootstrap: missing script path", file=sys.stderr)
@@ -189,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         tree = None
         changed = False
 
+    t_prepare_end = time.monotonic()
     skip_profile = os.environ.get("KEEL_PROFILE_SKIP") == "1"
     if skip_profile:
         profiler = None
@@ -199,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     exit_code = 0
     exception = None
 
+    script_started = time.monotonic()
     if profiler is not None:
         profiler.enable()
     try:
@@ -229,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if profiler is not None:
             profiler.disable()
+    t_script_end = time.monotonic()
 
     if profiler is None:
         profile_payload = {
@@ -250,6 +258,13 @@ def main(argv: list[str] | None = None) -> int:
         "exit_code": exit_code,
         "exception": exception,
         "profile": profile_payload,
+        "timings": {
+            "started_at": _T_MODULE0,
+            "module_import_ms": round((t_main - _T_MODULE0) * 1000.0, 3),
+            "prepare_ms": round((t_prepare_end - t_main) * 1000.0, 3),
+            "script_ms": round((t_script_end - script_started) * 1000.0, 3),
+            "profile_skipped": skip_profile,
+        },
     }
     runtime_module = sys.modules.get("keel.runtime_opt")
     if runtime_module is not None:

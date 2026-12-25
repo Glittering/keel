@@ -50,6 +50,17 @@ Agent 契约：每轮读环境变量 `KEEL_OPTIMIZE_CONTEXT`（context JSON）�
 退出码：0 = 至少采纳或已是最优（无 Agent 的 prompt_ready 也返回 0）；1 = 候选全部失败/空包；
 2 = 用法/输入错误。`--json` 只输出机器可读报告；`--auto` 仅对源码候选走 M4 白名单合并。
 
+## 启动剖析与 AOT 预编译（M7-S7）
+
+```sh
+keel run path/to/script.py --out .keel-out --profile-startup   # 或 KEEL_PROFILE_STARTUP=1
+# 输出/写 <out>/startup_profile.json：python_boot/import/sandbox/profile_or_cache/compile/script/total
+keel build path/to/script.py --out .keel-out --aot .keel-aot   # 导出 keel.m7.aot.v1 清单 + 预编译内核
+keel run path/to/script.py --out .keel-out --aot .keel-aot     # 或 KEEL_AOT_DIR=.keel-aot；命中时不调用编译器
+```
+
+AOT 清单与内核被篡改/缺失、脚本 code hash 变化、hardware/platform 不匹配时拒绝使用并安全回退（有编译器则重建，否则明确报原因），绝不执行未校验产物。
+
 ## 标准流程
 
 1. **先跑基线并读报告**（不经过 Agent 改任何文件）：
