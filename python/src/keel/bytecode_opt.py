@@ -299,6 +299,17 @@ def _select_job(
             lines = {int(job.get("line", -1)), int(trace.get("firstlineno", -2))}
             if job["function"] == row.get("func") and row_line in lines:
                 return job
+    # Shared-runner wall-clock noise can push the only user function out of
+    # cProfile top-N. A single truncated trace from the entry script still
+    # carries an exact reason; surface it instead of masking it as no_hotspot.
+    truncated_entry_jobs = [
+        job
+        for job in jobs
+        if job["trace"].get("truncated")
+        and _resolve(job["trace"].get("file"), workspace) == entry_resolved
+    ]
+    if len(truncated_entry_jobs) == 1:
+        return truncated_entry_jobs[0]
     return None
 
 
