@@ -451,3 +451,10 @@
   - 相关回归：`tests.test_m5_cli_surface tests.test_m5_build tests.test_m6_codegen tests.test_m6_runtime tests.test_m6_regression` → 42/42 OK（20.6s，`/tmp/keel_m7_s8_related.log`）。
   - 全量回归：`/tmp/keel_m7_s8_full.log` → **305 条，303 通过，1 跳过（Linux 条件探测），1 失败为已知 `test_cpu_quota_kills_and_marks_cpu_limit`**（`timeout` != `cpu_limit`），耗时 213.7s。
 - 未实机验证项：GitHub Actions 工作流只做本地结构/YAML 校验，尚未触发远端 macOS/Ubuntu × 3.12/3.13/3.14 矩阵（本机无 GitHub Actions 触发）；Linux 实际 bwrap/编译行为待首次远端 CI 运行确认；PyPI 上传/GitHub Release 在本轮本地收尾后按凭证/网络情况执行，若未执行会在发布记录如实标注。
+
+## F037：M8-S1 —— GCC/OpenMP 生成 C 规范循环修复实测
+
+- 根因证据：CI run `51810003860` / job `160172557900`（ubuntu-latest / Python 3.12）日志 `/tmp/keel_ci_job.log`：`/tmp/keel-.../bytecode_kernel.c:1483:14: error: expected iteration declaration or initialization before ';' token`，代码为 `for (; _i + 3 < end; _i += 4)`，位于 `_OPENMP` 下的 `#pragma omp simd` 之后；本机 clang `_OPENMP` 未定义故不触发。
+- 实现：`bytecode_codegen.py` canonical 循环改造（2076/2179 附近 `for (_i = start; _i + 3 < end; _i += 4)`；1887 `for (_j = 0; _j + 3 < _len; _j += 4)`；prelude 709 `for (j = 0; j < n; j++)`）。红测提交 `tests/test_m8_platform_compile.py`；实现后本机 3 通过 + 1 GNU gcc skip（`/tmp/keel_m8_s1_run1.log`）。
+- 相关回归：`tests.test_m6_codegen tests.test_m6_vector tests.test_m7_rows tests.test_m7_nested tests.test_m7_strings tests.test_m8_platform_compile` 57 条 → 55 通过、1 skip、2 性能噪声失败（business_rows 0.943x C、vector benchmark manual 47% 误差；日志 `/tmp/keel_m8_s1_related.log`）。全量 `/tmp/keel_m8_s1_full.log` 309 条 → 307 通过、1 skip、2 失败（已知 `test_cpu_quota_kills_and_marks_cpu_limit` + `test_cli_insufficient_evidence_when_no_tests` 高负载 manual 47% 误差；后者单独复跑仍受同一负载影响，`/tmp/keel_m8_s1_retry.log`）。共享机负载高导致计时类失败；未放宽阈值。
+- 远端验证：待推送后 GitHub Actions 最新 run 的 Ubuntu 任务验证（本机无 GNU gcc，真实 GCC 编译由 CI 执行）。

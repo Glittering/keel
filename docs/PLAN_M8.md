@@ -42,6 +42,8 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 ### S1 Linux/GCC/OpenMP 编译兼容修复（`bytecode_codegen.py`/`codegen.py`/`platform_support.py`；`tests/test_m8_platform_compile.py`）
 
+- **状态：实现完成，待远端 CI 实机确认（2026-12-25）** —— 红测后实现 canonical 循环修复（sum/fused/vector/prelude），`tests/test_m8_platform_compile.py` 本机 3 通过 + 1 GNU gcc skip；全量 309 条 → 307 通过 + 1 skip + 2 已知/高负载计时失败；D045/F037。
+
 - **先写测试**（测试文件先于实现提交，确认失败）：
   1. 生成覆盖 sum/count/max、nested_matrix、etl_rows 行聚合、strings 文本循环的字节码 C 源码（复用现有测试夹具构造 IR/codegen，不执行编译也可断言文本）；断言每个紧邻 `#pragma omp simd` 的 `for` 循环都带非空初始化（禁止 `#pragma omp simd` 后出现 `for (;`）；`#pragma clang loop` 只在 `__clang__` 条件块内，`#pragma omp simd` 只在 `_OPENMP` 条件块内。
   2. 若宿主 `cc`/`gcc --version` 显示 GNU GCC，用 `-fopenmp` 真实编译生成的 C（必要时跳过动态加载仅为验证编译成功）；非 GNU 宿主（本机 macOS）该测试明确 `skipTest("GNU gcc not available on this host; covered by CI Ubuntu matrix")`，但结构断言必须在所有平台通过。
@@ -152,4 +154,4 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 ## 7. 执行记录
 
-（待 S1 起逐步填写：每步红测/实现/全量回归/基线/文档/提交）
+- 2026-12-25（S1）：红测 `tests/test_m8_platform_compile.py`；实现 canonical loop 修复（`bytecode_codegen.py`）；本机 3 通过 + 1 GNU gcc skip；全量 309 条 → 307 通过、1 skip、2 失败（已知 quota + 高负载 evidence 计时噪声）；D045/F037；待推送后 Ubuntu Actions 验证 GCC 真编译。

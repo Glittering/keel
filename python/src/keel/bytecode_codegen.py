@@ -706,7 +706,7 @@ static int keel_num_runs_match(const KeelNumRun* runs, int64_t nruns,
         #if defined(__clang__)
         #pragma clang loop vectorize(enable) interleave(enable)
         #endif
-        for (; j < n; j++) {
+        for (j = 0; j < n; j++) {
             bad |= ((uintptr_t)raw[a + j] != e0);
             e0 += step;
         }
@@ -1884,7 +1884,7 @@ def _emit_fused_shard_lines(
         vec_body.append("#if defined(__clang__)")
         vec_body.append("#pragma clang loop vectorize(enable)")
         vec_body.append("#endif")
-        vec_body.append("for (; _j + 3 < _len; _j += 4) {")
+        vec_body.append("for (_j = 0; _j + 3 < _len; _j += 4) {")
         emit_check4(vec_body, "(_i + _j)", "    ")
         for lane in range(4):
             idx = f"(_i + _j + {lane})" if lane else "(_i + _j)"
@@ -2073,7 +2073,7 @@ def _emit_fast_shard_def(
         lines.append("        _i = start;")
         lines.extend(_fast_pragmas())
         sum_exprs = spec.get("acc_exprs")
-        lines.append("        for (; _i + 3 < end; _i += 4) {")
+        lines.append("        for (_i = start; _i + 3 < end; _i += 4) {")
         for k, acc in enumerate(desc["accs"]):
             for lane in range(4):
                 idx_expr = "_i" if lane == 0 else f"(_i + {lane})"
@@ -2176,7 +2176,7 @@ def _emit_fast_shard_def(
         )
         lines.append("    _i = start;")
         lines.extend(_fast_pragmas())
-        lines.append("    for (; _i + 3 < end; _i += 4) {")
+        lines.append("    for (_i = start; _i + 3 < end; _i += 4) {")
         for lane in range(4):
             idx_expr = "_i" if lane == 0 else f"(_i + {lane})"
             expr = _fast_expr(elem_ast, ctx, idx_expr, None, vars_table)
