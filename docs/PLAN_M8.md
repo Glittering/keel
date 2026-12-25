@@ -155,3 +155,4 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 ## 7. 执行记录
 
 - 2026-12-25（S1）：红测 `tests/test_m8_platform_compile.py`；实现 canonical loop 修复（`bytecode_codegen.py`）；本机 3 通过 + 1 GNU gcc skip；全量 309 条 → 307 通过、1 skip、2 失败（已知 quota + 高负载 evidence 计时噪声）；D045/F037；待推送后 Ubuntu Actions 验证 GCC 真编译。
+- 2026-12-25（S1 续）：CI run `51813329034` Ubuntu 3.14 实测无 GCC `error:`，但 `test_generated_c_contains_vector_parallel_aligned_and_restrict` 因去掉 omp simd 失败；改为 canonical 谓词 `_i < end - 3` / `_j < _len - 3` 并保留 omp simd（`_fast_pragmas()` 恢复原样）；本地 5 条 S1 + 3 条 vector analysis 通过（1 GNU gcc skip）；待新 CI run 确认。

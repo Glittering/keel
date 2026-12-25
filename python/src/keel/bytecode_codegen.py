@@ -1711,24 +1711,18 @@ def _fast_spec(desc: Mapping[str, Any], vars_table: Mapping[str, str]) -> dict[s
     return spec
 
 
-def _fast_pragmas(*, include_omp: bool = True) -> list[str]:
-    lines = [
+def _fast_pragmas() -> list[str]:
+    # OpenMP `simd` requires a canonical loop: the induction variable alone on
+    # one side of the predicate.  4-lane loops therefore use `_i < end - 3`
+    # (rather than `_i + 3 < end`) so GCC accepts the pragma.
+    return [
         "        #if defined(__clang__)",
         "        #pragma clang loop vectorize(enable)",
         "        #endif",
+        "        #if defined(_OPENMP)",
+        "        #pragma omp simd",
+        "        #endif",
     ]
-    if include_omp:
-        # OpenMP `simd` requires a canonical loop: a simple predicate with the
-        # induction variable alone on one side.  Manually 4-lane loops use
-        # `_i + 3 < end` and must only carry the clang pragma.
-        lines.extend(
-            [
-                "        #if defined(_OPENMP)",
-                "        #pragma omp simd",
-                "        #endif",
-            ]
-        )
-    return lines
 
 
 def _emit_fused_shard_lines(
@@ -1893,7 +1887,7 @@ def _emit_fused_shard_lines(
         vec_body.append("#if defined(__clang__)")
         vec_body.append("#pragma clang loop vectorize(enable)")
         vec_body.append("#endif")
-        vec_body.append("for (_j = 0; _j + 3 < _len; _j += 4) {")
+        vec_body.append("for (_j = 0; _j < _len - 3; _j += 4) {")
         emit_check4(vec_body, "(_i + _j)", "    ")
         for lane in range(4):
             idx = f"(_i + _j + {lane})" if lane else "(_i + _j)"
@@ -2080,9 +2074,9 @@ def _emit_fast_shard_def(
                 f"_l{k}_2 = 0.0, _l{k}_3 = 0.0;"
             )
         lines.append("        _i = start;")
-        lines.extend(_fast_pragmas(include_omp=False))
+        lines.extend(_fast_pragmas())
         sum_exprs = spec.get("acc_exprs")
-        lines.append("        for (_i = start; _i + 3 < end; _i += 4) {")
+        lines.append("        for (_i = start; _i < end - 3; _i += 4) {")
         for k, acc in enumerate(desc["accs"]):
             for lane in range(4):
                 idx_expr = "_i" if lane == 0 else f"(_i + {lane})"
@@ -2184,8 +2178,8 @@ def _emit_fast_shard_def(
             f"_l2 = {lane_init}, _l3 = {lane_init};"
         )
         lines.append("    _i = start;")
-        lines.extend(_fast_pragmas(include_omp=False))
-        lines.append("    for (_i = start; _i + 3 < end; _i += 4) {")
+        lines.extend(_fast_pragmas())
+        lines.append("    for (_i = start; _i < end - 3; _i += 4) {")
         for lane in range(4):
             idx_expr = "_i" if lane == 0 else f"(_i + {lane})"
             expr = _fast_expr(elem_ast, ctx, idx_expr, None, vars_table)
