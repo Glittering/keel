@@ -38,6 +38,7 @@ jobs:
           python - <<'PY'
           import json
           data = json.load(open('/tmp/keel-doctor.json', encoding='utf-8'))
+          assert data.get("schema") == "keel.m7.doctor.v1", data
           assert data.get("ok") is True, data
           print("doctor ok:", data.get("status"), len(data.get("checks", [])), "checks")
           PY

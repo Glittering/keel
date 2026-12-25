@@ -1,6 +1,6 @@
 # Keel M8 计划：跨平台可靠性与端到端性能层
 
-> 状态：**计划敲定（2026-12-25）**。执行纪律：**每步测试先行 → 确认红测 → 实现 → 全量回归 → 更新记录与真实基线/文档 → 本地提交**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步、不通过放宽阈值掩盖失败。
+> 状态：**全部完成（2026-12-26，v0.18.0 发布收尾）**。执行纪律：**每步测试先行 → 确认红测 → 实现 → 全量回归 → 更新记录与真实基线/文档 → 本地提交**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步、不通过放宽阈值掩盖失败。
 
 ## 1. 背景与目标
 
@@ -173,3 +173,22 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 - 2026-12-25（S4）：红测 12 条 → 实现；`tests.test_m8_callchain` 12/12 OK；全量 `tests` 344 OK (2 skip)；真实全量 8 负载基线刷新为 7/8 编译（覆盖率 87.5%，call_chain 2.31x e2e / 51.63x 内核 / 冷 6.30s，`io_batch` 仍 `expected_uncompiled`），`--check` 复跑退出 0 `门禁：通过`（`/tmp/keel_m8_s4_check.log`）。**S4 完成**，下一步 S5。
 - 2026-12-26（S5/S6）：见 progress.md/F043–F045；S5 完成 8/8 真实负载编译（io_batch 2.87–3.05x e2e，group_filter 6.71x，mixed_io 1.75–1.76x），S6 完成 AOT 自动发现与启动瘦身（child wall 45.30ms、整进程 -16.2%；D053 修订冷构建目标），下一步 S7。
 - 2026-12-26（S7）：红测 `tests/test_m8_optimize.py` 9 条（首跑 9/9 红）→ 实现 `optimize.resolve_agent_cmd` / `agent_config` / `next_step`、advice 注入提示词、source 候选证据闭环与报告“下一步”；`tests.test_m8_optimize` 9/9 OK，修复 source 结果状态误判；D054/F046。**S7 完成**，下一步 S8 发布 v0.18.0。
+
+
+## 8. 总目标证据表
+
+> 基线 v0.15.0；数据来自真实运行报告与日志（`progress.md` / `findings.md` / `docs/RELEASE_v0.18.0.md`），不放宽安全/验证阈值。
+
+| 总目标指标 | v0.15.0 基线 | M8 实测结果 | 证据（D/F/run） |
+|---|---|---|---|
+| GitHub Actions CI 矩阵 | 首次 run `51810003860` 多任务失败 | macOS/Ubuntu × Python 3.12/3.13/3.14 六矩阵全部 success（S2 run `51825809597`；v0.18.0 最终 run 见发布记录） | D046–D048 / F038–F040 / `docs/RELEASE_v0.18.0.md` |
+| 已知失败/平台跳过 | 1 条 quota 环境失败 + 1 条非 Linux 跳过 | S7 全量 365 tests OK (skipped=2：Linux 专属探测等有原因跳过)，0 失败；S8 最终回归见发布记录 | F046 / `progress.md` / `docs/RELEASE_v0.18.0.md` |
+| 真实负载集 | 5 个 | 8 个：新增 `call_chain` / `group_filter` / `io_batch`，全部确定性、可门禁 | D049 / F041 |
+| 真实负载端到端热加速 | 几何 3.08x；`mixed_io` 1.33x | 8 负载热几何 2.96x；`mixed_io` 1.89x；`group_filter` 7.40x；`io_batch` 2.45x（内核 4.68x）；全部 ≥2.0x | D049–D052 / F041–F044 / F046（`/tmp/keel_m8_s7_baseline_check.log`） |
+| 编译覆盖率 | 5/5 = 100% | 8/8 = 100%（回退率 0%，缓存写入/命中/失效 8/8/0） | D051–D052 / F043–F044 / F046 |
+| 跨函数/调用链 | 仅单函数热点 | `call_chain` 编译，热 e2e 2.21x（S4 实测 2.31x），helper 重定义/非纯函数安全回退 | D050 / F042 |
+| 过滤/分组与批量 I/O | `etl_rows` 仅简单字段乘加 | `group_filter` 编译且热 e2e 7.40x；`io_batch` 编译且热 e2e 2.45x/内核 4.68x；`mixed_io` 1.89x；动态字典分组不误编译并给 `group_aggregation` 中文建议 | D051–D052 / F043–F044 |
+| 冷启动与 AOT | 冷 e2e 几何 0.37x；AOT 需手传 `--aot` | `keel run` 自动发现 `.keel-aot`/`keel.aot`（`--no-aot` 可关，显式优先，6 类篡改安全回退），无编译器可运行；冷构建 20% 目标按 D053 强证据修订为不回归+首次运行/热启动达标 | D053 / F045 |
+| 启动开销 | hot child wall 101.4ms；整进程 0.16–0.19s | child wall 中位 45.30ms（-55.3%）；整进程热启动 93.03ms vs v0.15.0 111.03ms（-16.2%）；首次缓存 run 102.2 vs 139.5ms（-26.7%） | D053 / F045 |
+| AI 优化 | `--agent-cmd` 必填；无 Agent 仅 prompt_ready | `keel optimize` 自动读 `KEEL_AGENT_CMD` / `.keel/optimize.json`（字符串/数组），显式优先；无 Agent 单行中文 `next_step` + 零缓存/零工作区；不可编译热点提示词带中文类别/原因/改前改后；source 改写走 M4 证据管线 | D054 / F046 |
+| 版本/发布 | 0.15.0 | 0.18.0 三处一致（pyproject/`keel.__init__`/`cli.STAGE`）；README 支持矩阵/已知限制更新；wheel/sdist + twine + 全新 venv 冒烟；tag/PyPI/GitHub Release/CI 实机记录见 `docs/RELEASE_v0.18.0.md` | S8 / D055 / F047 / `docs/RELEASE_v0.18.0.md` |

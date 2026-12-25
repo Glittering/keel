@@ -4,7 +4,7 @@
 
 写的时候是普通 Python；`keel build` 摸底并预编译，`keel run` 直接跑（自动命中内核）；不符合条件的自动退回纯 Python，结果永远一致。
 
-**状态（2026-12-25）：M7 端到端可用性与性能补齐完成（v0.15.0）** —— 主命令为三条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）、`keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）与 `keel optimize`（多轮 AI 优化闭环：打包上下文给外部 Agent，逐轮验收候选，仅采用实测最快的内核并保留回滚命令）。除 M5 的 numpy 数值模式外，**普通 Python 的 list 循环（如 `for x in xs: total += x * x`）现在也会在 `keel build`/首次 `keel run` 时被字节码追踪、特化成原生 C 内核并缓存**，热启动直接命中缓存；M6-P1 已补齐 while/break/continue/if-else/min-max/索引循环/`range(len)`/`enumerate`/多返回/元组返回/嵌套循环等控制流（兼容 Python 3.13 与 3.14 字节码），并在生成 C 前执行 IR 优化 pass（常量折叠、复写传播、强度削减、LICM、可证明边界检查外提、DCE），优化内核实测无回退；**S7 容器特化**把 `list[dict]` 字段求和 / `list[tuple]` 解包自动编译成列式影子 SoA（实测业务函数 9.5x–34.1x，容器变更安全重打包）；**S8 向量化与并行**对大输入归约生成对齐/`restrict`/4-lane 向量化 C 并支持多核分片（相对 `clang -O3 -ffp-contract=off` 单线程 C 基准几何平均单线程 ~1.09x、多核 ~2.8x，`KEEL_PARALLEL=0` 可关并行，可用 `KEEL_PARALLEL_SHARDS` 调分片）；类型/元素/溢出不符时守卫自动回退纯 Python 并把原因写进报告。**S9 AI 字节码优化闭环**已完成：`keel build <script> --fix` 在字节码热点上把 trace + IR + `arg_spec` + 基准数据打包成提示词；无 `--agent-cmd` 时只写 `agent/prompt.md`（工作区零改动），加 `--agent-cmd "<命令>"` 则回收 `keel.m6.ai.v1` 候选包（IR pass 配置 / 新 C 内核 / 源码改写），经静态白名单 + 测试保护 + 沙箱差分/fuzz/基准证据门禁后采纳，多候选按实测加速比自动选最快，其余写 `not_selected` 原因；非白名单/不安全候选写 `candidate_rejected` 原因；内核候选只写缓存不改工作区（`ai_candidate`/`ai_context` + 审计事件），源码候选仍走 M4 证据与 PR/白名单合并。**S10 性能回归门禁与度量**（`keel bench`）已落地：5 类样例（纯数值 / `list[dict]` 业务 / 字符串 / 嵌套循环 / I/O 混合）+ 单线程 `clang -O3` C 参考，输出可复现 JSON 报告（几何平均加速比、编译覆盖率、回退率、冷/热启动、缓存命中），`--check bench/baseline.json` 与 `bench/run_ci.sh` 在加速回退、覆盖率下降、回退率升高、验证不一致或缓存失效时返回失败。完整计划与实现记录见 [docs/PLAN_M6.md](docs/PLAN_M6.md)；下一阶段规划见 [docs/PLAN_M7.md](docs/PLAN_M7.md)（M7 端到端可用性与性能补齐；S1–S8 已全部完成）。对 M5 数值热点（numpy），`--fix` 仍生成原 M5 提示词并让 Agent 提案走「校验 → 隔离分支 → 证据 → PR/白名单合并」闭环（`--auto` 仅对白名单低风险改动自动合并并记录回滚；Keel 自身不联网、不内置模型）。可自动编译的写法覆盖索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
+**状态（2026-12-26）：M8 跨平台可靠性与端到端性能层完成（v0.18.0）** —— Linux/GCC/OpenMP 编译兼容与 macOS/Ubuntu × Python 3.12/3.13/3.14 CI 矩阵已修通；真实负载扩到 8 个（新增 `call_chain` 跨函数调用链、`group_filter` 过滤/分组聚合、`io_batch` 批量文本 I/O），8/8 编译（100%），热几何约 3.0x、`mixed_io` 1.89x、`group_filter` 7.4x、`io_batch` 2.45x；`keel run` 自动发现 `.keel-aot`/`keel.aot` 预编译内核（`--no-aot` 可关）；`keel optimize` 自动读 `KEEL_AGENT_CMD`/`.keel/optimize.json`（显式 `--agent-cmd` 优先），无 Agent 给单行“下一步”中文指引，不可编译热点（如生成器表达式）的提示词带中文原因/类别/改前改后并支持源码改写走证据管线。主命令仍是三条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）、`keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）与 `keel optimize`（多轮 AI 优化闭环：打包上下文给外部 Agent，逐轮验收候选，仅采用实测最快的内核并保留回滚命令）。除 M5 的 numpy 数值模式外，**普通 Python 的 list 循环（如 `for x in xs: total += x * x`）现在也会在 `keel build`/首次 `keel run` 时被字节码追踪、特化成原生 C 内核并缓存**，热启动直接命中缓存；M6-P1 已补齐 while/break/continue/if-else/min-max/索引循环/`range(len)`/`enumerate`/多返回/元组返回/嵌套循环等控制流（兼容 Python 3.13 与 3.14 字节码），并在生成 C 前执行 IR 优化 pass（常量折叠、复写传播、强度削减、LICM、可证明边界检查外提、DCE），优化内核实测无回退；**S7 容器特化**把 `list[dict]` 字段求和 / `list[tuple]` 解包自动编译成列式影子 SoA（实测业务函数 9.5x–34.1x，容器变更安全重打包）；**S8 向量化与并行**对大输入归约生成对齐/`restrict`/4-lane 向量化 C 并支持多核分片（相对 `clang -O3 -ffp-contract=off` 单线程 C 基准几何平均单线程 ~1.09x、多核 ~2.8x，`KEEL_PARALLEL=0` 可关并行，可用 `KEEL_PARALLEL_SHARDS` 调分片）；类型/元素/溢出不符时守卫自动回退纯 Python 并把原因写进报告。**S9 AI 字节码优化闭环**已完成：`keel build <script> --fix` 在字节码热点上把 trace + IR + `arg_spec` + 基准数据打包成提示词；无 `--agent-cmd` 时只写 `agent/prompt.md`（工作区零改动），加 `--agent-cmd "<命令>"` 则回收 `keel.m6.ai.v1` 候选包（IR pass 配置 / 新 C 内核 / 源码改写），经静态白名单 + 测试保护 + 沙箱差分/fuzz/基准证据门禁后采纳，多候选按实测加速比自动选最快，其余写 `not_selected` 原因；非白名单/不安全候选写 `candidate_rejected` 原因；内核候选只写缓存不改工作区（`ai_candidate`/`ai_context` + 审计事件），源码候选仍走 M4 证据与 PR/白名单合并。**S10 性能回归门禁与度量**（`keel bench`）已落地：5 类样例（纯数值 / `list[dict]` 业务 / 字符串 / 嵌套循环 / I/O 混合）+ 单线程 `clang -O3` C 参考，输出可复现 JSON 报告（几何平均加速比、编译覆盖率、回退率、冷/热启动、缓存命中），`--check bench/baseline.json` 与 `bench/run_ci.sh` 在加速回退、覆盖率下降、回退率升高、验证不一致或缓存失效时返回失败。完整计划与实现记录见 [docs/PLAN_M6.md](docs/PLAN_M6.md)；下一阶段规划见 [docs/PLAN_M7.md](docs/PLAN_M7.md)（M7 端到端可用性与性能补齐；S1–S8 已全部完成）。对 M5 数值热点（numpy），`--fix` 仍生成原 M5 提示词并让 Agent 提案走「校验 → 隔离分支 → 证据 → PR/白名单合并」闭环（`--auto` 仅对白名单低风险改动自动合并并记录回滚；Keel 自身不联网、不内置模型）。可自动编译的写法覆盖索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
 
 ---
 
@@ -65,7 +65,7 @@
    - 授权后：白名单内的低风险改动才自动合
 ```
 
-## 快速开始（v0.15.0）
+## 快速开始（v0.18.0）
 
 ```sh
 python3.13 -m venv .venv
@@ -177,24 +177,26 @@ def isum(a, b):             # 整数累加器（输入必须是 int64 数组）
 
 `keel internal agent`（旧写法 `keel agent` 兼容）的工作方式：外部编码 Agent 读 `diagnosis.md` / `evidence.md` 后写提案 `{"schema":"keel.m4.proposal.v1","summary":...,"transform":...,"changes":[{"path","content":完整文件}],"diagnosis":...,"evaluation":{"function","line","shapes"}}`；`keel agent` 校验提案（拒绝修改已有测试/测试清单/策略/越界/空改动）、在 `git worktree` + 新分支 `keel/agent-*` 中隔离应用并调用证据层评估（补丁候选：基线 vs 候选差分/fuzz + 测试保护），证据 `pass` 才提交并写出 `pr.json`/`pr.md`（附证据包与回滚信息）。`auto` 还需单个入口脚本改动且实际内容通过白名单校验（`local-annotation` / `loop-invariant-hoist` / `pure-specialization-marker`），才在干净工作区执行 `--no-ff` 合并并记录 `git revert -m 1 <merge>`；否则 `fallback_pr`。产物：`agent.json`、`diagnosis.md`、`evidence.json`/`evidence.md`、`pr.json`/`pr.md`、`test-manifest.json`、`audit.jsonl`。无网络/LLM 调用；编码 Agent 用法见 [skills/keel/SKILL.md](skills/keel/SKILL.md)。
 
-## 支持矩阵与已知限制（v0.15.0）
+## 支持矩阵与已知限制（v0.18.0）
+
+**v0.18.0 更新重点**：跨函数纯 leaf helper 内联与运行时指纹守卫（`call_chain`）；`list[dict]`/`list[tuple]`/`zip` 条件过滤与聚合、`io_batch` ASCII 文本行批处理（`group_filter`/`io_batch`）；自动 AOT 发现（`.keel-aot`/`keel.aot`，无需手传 `--aot`，无编译器也可复用已验证内核）；`keel optimize` 一键配置（`KEEL_AGENT_CMD` 或 `.keel/optimize.json` 的 `agent_cmd` 字符串/数组）与不可编译热点中文改写建议；`keel doctor` 冒烟纳入 CI。
 
 **支持矩阵**
 
 | 平台 | Python 版本 | 沙箱 | 验证状态 |
 |---|---|---|---|
-| macOS（arm64 / x86_64） | 3.12 / 3.13 / 3.14 | `sandbox-exec`（partial） | 开发机完整验证 |
-| Linux（x86_64） | 3.12 / 3.13 / 3.14 | `bwrap`（full）或 `none` 降级并警告 | GitHub Actions CI 矩阵验证（见 `.github/workflows/ci.yml`） |
+| macOS（arm64 / x86_64） | 3.12 / 3.13 / 3.14 | `sandbox-exec`（partial） | 开发机完整验证 + GitHub Actions CI 六矩阵 |
+| Linux（Ubuntu x86_64） | 3.12 / 3.13 / 3.14 | `bwrap`（full）或 `none` 降级并警告 | GitHub Actions CI 六矩阵（见 `.github/workflows/ci.yml` 与 `docs/RELEASE_v0.18.0.md`） |
 | Windows | — | — | 暂不支持（Linux/Windows 路径未承诺） |
 
 **已知限制**
 
-- 只加速被追踪到的热点函数（生成受限 C 内核），不做整脚本静态二进制打包；不能编译的写法在报告中给出中文原因、改前/改后代码和建议。
-- `keel optimize` 与 `build --fix` 不内置模型、不联网，需要你接入外部编码 Agent；采集/验收/择优/回滚由 Keel 完成。
-- AOT 目录与脚本 `code_hash`、硬件指纹、平台绑定；脚本或机器变化后需重新运行 `keel build <script> --aot DIR`。AOT 仅预编译已验证内核，不包含整脚本。`keel run` 会自动发现脚本目录或工作区根下的 `.keel-aot/manifest.json` / `keel.aot/manifest.json`；`--no-aot` 关闭自动发现，显式 `--aot` / `KEEL_AOT_DIR` 仍优先。
+- 只加速被追踪到的热点函数（生成受限 C 内核），不做整脚本静态二进制打包；不能编译的写法在报告中给出中文原因、改前/改后代码和建议；动态字典分组（`dict[key] += ...`）保持 Python 执行并给中文改写建议，不错误编译。
+- `keel optimize` 与 `build --fix` 不内置模型、不联网，需要你接入外部编码 Agent；采集/验收/择优/回滚由 Keel 完成。Agent 命令优先级：显式 `--agent-cmd` > `KEEL_AGENT_CMD` > `.keel/optimize.json` 的 `agent_cmd`；未配置时只出提示词与单行“下一步”指引，零缓存/零工作区改动。
+- AOT 目录与脚本 `code_hash`、硬件指纹、平台绑定；脚本或机器变化后需重新运行 `keel build <script> --aot DIR`。AOT 仅预编译已验证内核，不包含整脚本。`keel run` 会自动发现脚本目录或工作区根下的 `.keel-aot/manifest.json` / `keel.aot/manifest.json`；`--no-aot` 关闭自动发现，显式 `--aot` / `KEEL_AOT_DIR` 仍优先；篡改/缺失/不匹配会拒绝并安全回退。
 - 启动剖析的 `total` 是 runner 子进程墙钟（与 `keel bench` 的 `hot_wall_ms` 同口径），不含父 CLI 进程启动时间。
-- 共享机高负载下计时类测试可能有噪声（如向量/嵌套基准）；验收采用多轮配对中位数与复跑取证，不通过放宽阈值掩盖。
-- Linux `bwrap` 沙箱与 CI 矩阵的实际运行结果以 GitHub Actions 为准；本机（macOS）无法替代远端实机验证，发布说明会如实标注。
+- 共享机高负载下计时类测试可能有噪声（如向量/嵌套/optimize 基准）；验收采用多轮配对中位数与复跑取证，不通过放宽阈值掩盖。
+- Linux `bwrap` 沙箱与 CI 矩阵实际结果以 GitHub Actions 为准，记录在 `docs/RELEASE_v0.18.0.md`。
 
 ## 文档
 
@@ -202,7 +204,9 @@ def isum(a, b):             # 整数累加器（输入必须是 int64 数组）
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 系统架构、组件、数据对象、运行时序
 - [docs/PLAN.md](docs/PLAN.md) —— 里程碑、范围、验收标准、风险
 - [docs/PLAN_M5.md](docs/PLAN_M5.md) —— M5 三阶段计划（体验收口 / 真加速 / AI 闭环产品化）
-- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D030）
+- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D054）
+- [docs/PLAN_M8.md](docs/PLAN_M8.md) —— M8 计划与总目标证据表
+- [docs/RELEASE_v0.18.0.md](docs/RELEASE_v0.18.0.md) —— v0.18.0 发布与实机验证记录
 - `task_plan.md` / `findings.md` / `progress.md` —— 执行工作记忆、实测发现与执行日志
 
 ## 仓库结构
@@ -219,7 +223,7 @@ keel/
 
 ## 下一步
 
-M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6-P0 字节码特化最小闭环完成（v0.9.0）；M6-P1 完成（v0.10.0：S5 控制流扩展 + Python 3.14 操作码兼容、S6 IR 优化 pass）；M6-P2 完成（v0.11.0：S7 容器特化与数据布局、S8 向量化与并行）；M6-P3 完成（v0.12.0：S9 AI 字节码优化闭环（`keel build --fix` 候选包、白名单+差分+fuzz+测试+基准门禁、多候选自动选优、缓存采纳与审计）+ S10 性能回归门禁（`keel bench`、5 类样例、C 参考、`bench/baseline.json`、`bench/run_ci.sh`）；详见 [docs/PLAN_M6.md](docs/PLAN_M6.md) D033/D034、F027/F028）。M6 计划内步骤全部完成；**M7 全部完成（v0.15.0，S1–S8）**：端到端度量基线、业务行投影列与 watcher hub、嵌套循环位精确特化与小输入旁路、常见写法覆盖、字符串/文本循环与 ASCII 计数快路径、`keel optimize` 多轮 AI 闭环、启动剖析与 AOT 预编译（`--profile-startup`/`--aot`）、`keel doctor` 平台自诊断与 macOS/Ubuntu × Python 3.12/3.13/3.14 CI 矩阵（D036–D043/F029–F036）。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
+M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6 全部完成（v0.9.0–v0.12.0：字节码特化/控制流/IR pass/容器布局/向量并行/AI 闭环与 bench 门禁）；M7 全部完成（v0.15.0，S1–S8）：端到端度量、业务行投影列、嵌套循环、字符串/文本循环、`keel optimize` 多轮闭环、启动剖析/AOT、`keel doctor` 与 CI 矩阵；**M8 全部完成（v0.18.0，S1–S8）**：Linux/GCC 编译兼容与可移植 CI 矩阵、8 个真实负载（跨函数内联/过滤聚合/批量 I/O）、自动 AOT 发现与启动瘦身、`keel optimize` 一键配置与不可编译热点改写闭环、文档/基线与发布收尾（D045–D054/F037–F046，详见 [docs/PLAN_M8.md](docs/PLAN_M8.md)）。后续想法记入 backlog，不改变“AI 继续写 Python、keel 负责把它编译加速到接近/超越 C 并给出证据与改写建议”的主线。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
 
 ## License
 

@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import __version__
 
-STAGE = "M7-P2 (platform doctor, AOT, CI matrix) — complete (v0.15.0)"
+STAGE = "M8-P2 (cross-platform CI, real workloads, auto AOT, optimize one-click) — complete (v0.18.0)"
 INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
 # Mirrors evidence.SPEEDUP_THRESHOLD (kept local so `keel run/build` do not
 # import the heavy internal evidence/agent stack at startup).
