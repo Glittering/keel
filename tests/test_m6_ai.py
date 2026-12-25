@@ -44,7 +44,7 @@ def sum_list(xs):
 
 
 def main():
-    xs = [float(i % 10 - 3) for i in range(60000)]
+    xs = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0] * 6000
     for _ in range(8):
         print(f"{sum_list(xs):.6f}")
 

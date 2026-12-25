@@ -6,13 +6,16 @@ import hashlib
 import json
 import os
 import shutil
+import statistics
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from tests.helpers import run_keel
+from tests.helpers import hot_startup_target_ms, run_keel
 from tests.test_m6_ai import BytecodeRepo
 
 REQUIRED_PHASES = (
@@ -293,6 +296,20 @@ class AotCacheTests(unittest.TestCase):
         self.assertIn("hash", reason, reason)
 
 
+def _plain_python_startup_ms() -> float:
+    samples = []
+    for _ in range(5):
+        started = time.monotonic()
+        subprocess.run(
+            [sys.executable, "-c", "pass"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30.0,
+        )
+        samples.append((time.monotonic() - started) * 1000.0)
+    return statistics.median(samples)
+
+
 class StartupPerformanceTests(unittest.TestCase):
     def setUp(self):
         self.repo = StartupRepo()
@@ -314,7 +331,12 @@ class StartupPerformanceTests(unittest.TestCase):
         # Same metric as the S1 baseline (`bench` hot_wall_ms): the child run's
         # quota_used.wall_ms, i.e. startup phases inside the runner, not the
         # parent CLI process launch.
-        target = S1_HOT_BASELINE_MS * 0.70
+        plain_ms = _plain_python_startup_ms()
+        target = hot_startup_target_ms(plain_ms, ci=bool(os.environ.get("CI")))
+        calibration = (
+            f"same-machine plain Python startup median {plain_ms:.1f}ms, "
+            f"threshold {target:.1f}ms (S1 baseline {S1_HOT_BASELINE_MS:.1f}ms)"
+        )
         best_median = None
         for _batch in range(3):
             samples = []
@@ -339,7 +361,7 @@ class StartupPerformanceTests(unittest.TestCase):
         self.assertLess(
             best_median,
             target,
-            f"hot startup median {best_median:.1f}ms >= 70% of S1 baseline ({target:.1f}ms)",
+            f"hot startup median {best_median:.1f}ms >= target {target:.1f}ms; {calibration}",
         )
 
 

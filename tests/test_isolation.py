@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.helpers import FIXTURES, read_records, run_keel
+from tests.helpers import FIXTURES, denial_matches, read_records, run_keel
 
 
 class IsolationTests(unittest.TestCase):
@@ -30,7 +30,7 @@ class IsolationTests(unittest.TestCase):
             env_extra=self.env,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("WRITE_DENIED:PermissionError", result.stdout)
+        self.assertTrue(denial_matches(result.stdout, "WRITE_DENIED"), result.stdout)
         self.assertNotIn("WRITE_ALLOWED", result.stdout)
         self.assertFalse(target.exists())
 
@@ -51,7 +51,7 @@ class IsolationTests(unittest.TestCase):
             },
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("OUTSIDE_WRITE_DENIED:PermissionError", result.stdout)
+        self.assertTrue(denial_matches(result.stdout, "OUTSIDE_WRITE_DENIED"), result.stdout)
         self.assertNotIn("OUTSIDE_WRITE_ALLOWED", result.stdout)
         self.assertFalse(target.exists())
 
@@ -72,7 +72,7 @@ class IsolationTests(unittest.TestCase):
             env_extra={**self.env, "KEEL_TEST_PORT": str(port)},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("NETWORK_DENIED:PermissionError", result.stdout)
+        self.assertTrue(denial_matches(result.stdout, "NETWORK_DENIED"), result.stdout)
         self.assertNotIn("NETWORK_ALLOWED", result.stdout)
 
         try:

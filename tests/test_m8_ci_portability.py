@@ -1,0 +1,125 @@
+"""M8-S2: CI matrix test portability, quotas and same-machine startup baseline."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+from tests.helpers import (
+    REPO,
+    S1_HOT_TARGET_MS,
+    denial_matches,
+    hot_startup_target_ms,
+)
+
+
+class DenialOutputTests(unittest.TestCase):
+    def test_accepts_macos_permission_denied_forms(self):
+        self.assertTrue(denial_matches("WRITE_DENIED:PermissionError\n", "WRITE_DENIED"))
+        self.assertTrue(
+            denial_matches("OUTSIDE_WRITE_DENIED:PermissionError", "OUTSIDE_WRITE_DENIED")
+        )
+        self.assertTrue(denial_matches("NETWORK_DENIED:PermissionError\n", "NETWORK_DENIED"))
+
+    def test_accepts_linux_bwrap_denied_forms(self):
+        self.assertTrue(denial_matches("WRITE_DENIED:OSError:30", "WRITE_DENIED"))
+        self.assertTrue(
+            denial_matches("OUTSIDE_WRITE_DENIED:OSError:30", "OUTSIDE_WRITE_DENIED")
+        )
+        self.assertTrue(
+            denial_matches("NETWORK_DENIED:ConnectionRefusedError", "NETWORK_DENIED")
+        )
+
+    def test_rejects_allowed_or_unrelated_denials(self):
+        self.assertFalse(denial_matches("WRITE_ALLOWED", "WRITE_DENIED"))
+        self.assertFalse(denial_matches("WRITE_DENIED:PermissionError\nWRITE_ALLOWED", "WRITE_DENIED"))
+        self.assertFalse(denial_matches("WRITE_DENIED:OSError:2", "WRITE_DENIED"))
+        self.assertFalse(denial_matches("NETWORK_DENIED:OSError:30", "NETWORK_DENIED"))
+        self.assertFalse(denial_matches("", "NETWORK_DENIED"))
+        self.assertFalse(denial_matches("NETWORK_DENIED:PermissionError", "WRITE_DENIED"))
+
+
+class QuotaPortabilityTests(unittest.TestCase):
+    def test_wrapped_signal_exit_status_maps_to_signal_number(self):
+        from keel import runner
+
+        self.assertEqual(runner._terminated_by_signal(-24), 24)
+        self.assertEqual(runner._terminated_by_signal(128 + 24), 24)
+        self.assertEqual(runner._terminated_by_signal(-9), 9)
+        self.assertEqual(runner._terminated_by_signal(128 + 9), 9)
+        self.assertIsNone(runner._terminated_by_signal(0))
+        self.assertIsNone(runner._terminated_by_signal(1))
+        self.assertIsNone(runner._terminated_by_signal(2))
+
+    def test_group_rss_includes_child_in_new_session(self):
+        from keel import runner
+
+        child = (
+            "import time\n"
+            "buf = bytearray(48 * 1024 * 1024)\n"
+            "for i in range(0, len(buf), 4096): buf[i] = 1\n"
+            "print('READY', flush=True)\n"
+            "time.sleep(10)\n"
+        )
+        script = (
+            "import subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', {child!r}], stdout=sys.stdout)\n"
+            "time.sleep(10)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            start_new_session=True,
+            text=True,
+        )
+        try:
+            line = proc.stdout.readline().strip()
+            self.assertEqual(line, "READY")
+            deadline = time.monotonic() + 3.0
+            rss_kb = 0
+            while time.monotonic() < deadline:
+                rss_kb = runner._sample_rss_kb(proc.pid)
+                if rss_kb >= 30 * 1024:
+                    break
+                time.sleep(0.05)
+            self.assertGreaterEqual(
+                rss_kb, 30 * 1024, "sampled RSS must include group children, not only leader"
+            )
+        finally:
+            try:
+                import os, signal
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+
+
+class StartupCalibrationTests(unittest.TestCase):
+    def test_local_threshold_stays_absolute_without_calibration(self):
+        self.assertEqual(hot_startup_target_ms(None, ci=False), S1_HOT_TARGET_MS)
+        self.assertEqual(hot_startup_target_ms(25.0, ci=False), S1_HOT_TARGET_MS)
+
+    def test_ci_threshold_scales_with_same_machine_startup(self):
+        fast = hot_startup_target_ms(25.0, ci=True)
+        slow = hot_startup_target_ms(50.0, ci=True)
+        self.assertEqual(fast, S1_HOT_TARGET_MS)
+        self.assertAlmostEqual(slow, S1_HOT_TARGET_MS * 2.0)
+        # Never below the original baseline threshold.
+        self.assertGreaterEqual(hot_startup_target_ms(1.0, ci=True), S1_HOT_TARGET_MS)
+
+
+class CiWorkflowDoctorTests(unittest.TestCase):
+    def test_ci_workflow_runs_doctor_json_smoke(self):
+        text = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("Doctor smoke", text)
+        self.assertIn("doctor", text)
+        self.assertIn('"ok"', text)
+
+
+if __name__ == "__main__":
+    unittest.main()
