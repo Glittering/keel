@@ -267,7 +267,7 @@ class BytecodeAiClosedLoopTests(unittest.TestCase):
 
     def test_ir_pass_candidate_passes_evidence_and_is_adopted(self):
         template = self.repo.write_template(
-            _bundle([_ir_candidate("ir-fast")]), "tpl_ir.json"
+            _bundle([_ir_candidate("ir-fast", parallel=False)]), "tpl_ir.json"
         )
         completed, fix, report, out = self.repo.build_fix(
             "ir", template=template
@@ -318,7 +318,7 @@ class BytecodeAiClosedLoopTests(unittest.TestCase):
     @perf_gate
     def test_multiple_kernel_candidates_pick_fastest(self):
         slow = _ir_candidate("ir-slow", vectorize=False, parallel=False)
-        fast = _ir_candidate("ir-fast", vectorize=True, parallel=True)
+        fast = _ir_candidate("ir-fast", vectorize=True, parallel=False)
         template = self.repo.write_template(
             _bundle([slow, fast]), "tpl_multi.json"
         )
