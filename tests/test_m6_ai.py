@@ -16,6 +16,7 @@ Written before the implementation:
 """
 
 from __future__ import annotations
+from tests.helpers import perf_gate
 
 import json
 import shutil
@@ -314,6 +315,7 @@ class BytecodeAiClosedLoopTests(unittest.TestCase):
         self.assertIn("## AI 建议（已通过证据）", report)
         self.assertIn("ir-fast", report)
 
+    @perf_gate
     def test_multiple_kernel_candidates_pick_fastest(self):
         slow = _ir_candidate("ir-slow", vectorize=False, parallel=False)
         fast = _ir_candidate("ir-fast", vectorize=True, parallel=True)
@@ -346,6 +348,7 @@ class BytecodeAiClosedLoopTests(unittest.TestCase):
         self.assertIn("candidate_not_selected", events)
         self.assertIn("candidate_adopted", events)
 
+    @perf_gate
     def test_c_kernel_candidate_compiles_verifies_and_is_adopted(self):
         # First build cold to obtain a known-good generated C kernel source.
         prompt_completed, _fix, _report, _out = self.repo.build_fix("prep")

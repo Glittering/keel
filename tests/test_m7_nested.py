@@ -451,6 +451,7 @@ class SmallInputBypassTests(unittest.TestCase):
             samples.append((time.perf_counter_ns() - start) / reps)
         return statistics.median(samples)
 
+    @perf_gate
     def test_small_observed_plans_are_not_wrapped_and_warm_call_is_within_10pct(self):
         self.assertEqual(getattr(runtime_opt, "SMALL_INPUT_BYPASS_LEN", None), 128)
         stats_keys = runtime_opt.new_stats()
