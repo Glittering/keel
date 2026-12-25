@@ -269,6 +269,7 @@ class AotCacheTests(unittest.TestCase):
             self.assertTrue(reason, name)
             self.assertIn(expected_reason, reason, name + ": " + reason)
 
+    @perf_gate
     def test_aot_code_hash_mismatch_rejects_and_falls_back_without_reusing_stale_kernel(self):
         built = self.repo.build_aot(self.aot_dir)
         self.assertEqual(built.returncode, 0, built.stdout + built.stderr)

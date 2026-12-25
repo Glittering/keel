@@ -123,6 +123,7 @@ class EvidenceFlowTests(unittest.TestCase):
         )
         return library
 
+    @perf_gate
     def test_cli_manifest_and_passing_kernel_evidence(self):
         self._prepare_cache()
         tests = self._make_tests()
