@@ -56,6 +56,7 @@ SUPPORTED_OPS = frozenset(
         "END_FOR",
         "POP_TOP",
         "RETURN_VALUE",
+        "RETURN_CONST",
     }
 )
 

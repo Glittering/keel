@@ -1,6 +1,6 @@
 # M6：字节码特化引擎（Bytecode Specialization JIT）
 
-> 状态：**计划已敲定（2026-12-25）；S1、S2 完成，S3 待实施**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 勾选记录**；除记录在案的强证据调整外，严格按本计划推进，不扩范围、不跳步。
+> 状态：**计划已敲定（2026-12-25）；S1、S2、S3 完成，S4 待实施**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 勾选记录**；除记录在案的强证据调整外，严格按本计划推进，不扩范围、不跳步。
 
 ## 0. 一句话目标
 
@@ -55,12 +55,13 @@
 - **验收标准**：上述测试全绿；任何不在白名单的字节码都不会产生半成品 IR；类型冲突（同一变量观测到多类型）明确拒绝并给原因。
 
 ### S3 字节码 IR → C 内核（`bytecode_codegen.py`；`tests/test_m6_codegen.py`）
-- **状态：待实施（下一步）**
+- **状态：完成（2026-12-25）** —— 11 条测试全绿
 - **先写测试**：`sum_sq`/`count_pos`/`max_while` 生成的 C 能编译并通过随机差分（含空列表、负数、NaN、int/float 混合触发回退）；int64 溢出触发回退；类型守卫失败（换 tuple/str/元素混入 int）返回 fallback 标记；结果与 Python 完全一致。
 - **实现**：C 函数 `int keel_bc_call(PyObject* const* args, int64_t nargs, KeelOut* out)`，用 CPython C-API 读 list/tuple 元素（逐元素 `PyFloat_CheckExact`/`PyLong_CheckExact` 守卫，失败置回退码），局部变量为 C 标量，int64 用 `__builtin_*_overflow` 溢出即回退；编译复用现有 cc 探测（macOS `-undefined dynamic_lookup`，Linux 链接 libpython/动态符号）；ABI 自描述（`keel_bc_abi`）。
 - **验收标准**：三个样例的 C 内核差分通过；回退路径覆盖到每类守卫；生成 C 在 `-O3` 下无警告编译。
 
 ### S4 运行时接入与缓存（`bytecode_opt.py` + `runtime_opt/runner/optflow/cache/advice/report`；`tests/test_m6_runtime.py`）
+- **状态：待实施（下一步）**
 - **先写测试**：端到端 `keel build` 一个无 numpy 的 list 脚本 → 报告出现「已加速」；`keel run` 热启动命中缓存内核且结果一致；换不同输入类型触发回退并计入 `fallback_calls`；缓存 key 包含 `code_sha + trace 类型签名 + hardware`；`keel build` 仍出人话报告；旧 131 条测试不回归。
 - **实现**：冷运行时在沙箱子进程里对非数值热点做一次有界追踪（`KEEL_BC_TRACE=1`），父进程 `build_ir` → `codegen` → 沙箱差分/基准验证 → 写缓存计划（`backend: "bytecode-c"`）；热运行 `runtime_opt.instrument` 支持新计划类型，守卫 + 回退计数；`advice`/`report` 识别新 backend（新增不加速类别：类型不稳定/含不支持字节码/追踪被截断）。
 - **验收标准**：端到端测试全绿；冷 build 加速比 ≥3x（样例脚本实测写入 `findings.md`）；热启动不重新追踪/不重新编译；守卫失败回退率/原因在报告中可见。
@@ -111,7 +112,8 @@
 
 - **S1（2026-12-25）**：`bytecode_trace.py` → `keel.m6.trace.v1`。`trace_function(fn, args, kwargs, max_events=20000)` 用 `sys.settrace` + `f_trace_opcodes` 只跟踪目标 code 对象；`events`（offset/op/arg/argrepr）、`loop`（最内层回边：header/backedge/body_offsets/ops/iterations）、`type_feedback`（LOAD_FAST / LOAD_FAST_LOAD_FAST 按操作数位置 / LOAD_CONST 的观测类型）、`locals_types`、`unsupported_ops`（白名单外操作码）、`truncated`；预算到顶后自动停止记录但函数正常跑完；异常原样传播并恢复原 tracer。实现中发现并修正：`'call'` 事件里除 `f_trace_opcodes=True` 外必须同时设 `frame.f_trace=local_trace`（3.13 实测）；`iterations` 定义为"最忙的非 header 循环体偏移执行次数"，兼容 for（header=FOR_ITER）与 3.13 旋转后的 while（header=循环体入口）。测试 `tests/test_m6_trace.py` 8 条全绿。
 - **S2（2026-12-25）**：`bytecode_ir.py` → `keel.m6.ir.v1`。`build_ir(fn, trace)` 用 `dis.get_instructions` 逐条符号执行（值栈 + 稳定命名局部变量 + SSA 临时量 `tN`/`itN`），按跳转目标切基本块（label=`b<offset>`），终止符 `jump/branch/iter_next/return`；类型来自 S1 `locals_types`（多类型报 `unstable type`）；`GET_ITER` 前瞻 `FOR_ITER + STORE_FAST` 推断元素类型并生成 `iter_init`；`FOR_ITER` 生成 `iter_next` 条件终止符（耗尽边弹出迭代器，循环边压回迭代器+元素）；`END_FOR`/空栈 `POP_TOP` 作为 3.13 循环退出簿记忽略。白名单外操作码、非数值运算、非 list/tuple 容器、缺失反馈一律抛 `NotCompilable`（含操作码名与偏移）。测试 `tests/test_m6_ir.py` 9 条全绿。
-- 全量回归（S1+S2 后）：**148 条 → 147 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+- **S3（2026-12-25）**：`bytecode_codegen.py` → `keel-bc-v1` 原生内核。C 函数 `keel_bc_call(int64_t nargs, PyObject* a0..a3, int64_t* out_tag, double* out_f, int64_t* out_i)` 返回 0 成功（out_tag：0 float / 1 int / 2 bool）或非 0 请求回退；局部变量全部为无装箱 C 标量（double/int64_t）；`list`/`tuple` 经 CPython C-API（`PyList_GET_ITEM`/`PyTuple_GET_ITEM`，`ctypes.PyDLL` 保持 GIL）原地读取并逐元素 `PyFloat_CheckExact`/`PyLong_CheckExact`/`PyBool_Check` 守卫；int64 加/减/乘用 `__builtin_*_overflow`、整除/取模按 Python 语义（负数向负无穷取整）、`INT64_MIN/-1` 溢出回退、整数 `**` 回退、float `//`/`%` 用 CPython `fmod` 符号修正算法、除零/负底数非整数次幂回退；编译 `-O3 -ffp-contract=off -I<Python.h>`（macOS `-dynamiclib -undefined dynamic_lookup` / Linux `-shared`，`-lm`）；`BytecodeKernel.call(*args)` 返回 `(ok, value)`。实现中由测试驱动补齐：3.13 新操作码 `RETURN_CONST`（提前 `return True/False`）加入 S1 白名单与 S2 IR；`for` 容器参数守卫同时接受 exact list 与 exact tuple（与 Python 语义一致，iter_init 运行时判定 is_tuple）；IR `iter_next` 增加 `continue` 目标；`return` 时允许遗留 `iter<...>` 句柄（提前返回）。实测 `sum_sq` 20 万元素 list：Python 3.7ms/2.8ms vs 内核 0.8ms/0.3ms（4.6x–10.2x 量级，仅作 S3 冒烟，正式数据由 S4 基准给出）。测试 `tests/test_m6_codegen.py` 11 条全绿（含空列表、NaN、tuple、错误类型回退、int64 溢出回退、负数整除/取模、除零回退、bool 提前返回、ABI 自描述）；`tests/test_m6_ir.py` 补 1 条 `RETURN_CONST` 用例（10 条）。
+- 全量回归（S1+S2 后）：**148 条 → 147 通过**；S3 后：**160 条 → 159 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
 
 ## 7. 风险与应对
 

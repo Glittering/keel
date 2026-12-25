@@ -208,3 +208,9 @@
 - 桩 Agent 命令（复制固定提案到 `KEEL_FIX_OUT`，或把提案打到 stdout）跑 `build --fix`：`status=pr_ready`，`<out>/agent/` 下生成 `agent.json`/`evidence.json`/`pr.json`/`pr.md`/`audit.jsonl`/`test-manifest.json`，`report.md` 出现 `## AI 建议（已通过证据）` 且含分支、`pr.md` 路径与回滚方法；`--auto` + `local-annotation` 合并成功（`status=merged`，记录 `git revert -m 1 <merge_commit>` 回滚命令）。
 - 拒绝路径：提案同时改 `tests/test_sample.py` → `status=rejected`（原因含 test protection），不建分支、工作区干净；外部命令 exit 3 → `agent_failed`；命令无输出提案 → `rejected`（未产出提案）；报告均写 `## AI 建议（被拒绝：原因）`。
 - 测试：`tests/test_m5_fix.py` 7 条全通过；全量 131 条 → 130 通过（唯一失败仍为本机 `RLIMIT_CPU` 不生效的 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+
+## F020：M6-S3 —— 字节码内核首跑
+
+- `sum_sq`（float list 循环，200000 元素）原生内核 vs CPython：Python 3.7ms / 2.8ms，内核 0.8ms / 0.3ms（约 4.6x–10.2x，仅冒烟两次，正式对比由 S4 基准给出；未做类型提升/向量化，内核当前仍是标量 C 循环 + 每元素类型守卫）。
+- 正确性：`tests/test_m6_codegen.py` 11 条全通过——空列表、负数、NaN、tuple 容器、错误参数类型回退、错误元素类型回退、int64 加法溢出回退（Python 回退得到精确大整数）、整数负数 `//` `%`、浮点 `//` `%`（CPython fmod 符号修正算法）、除零回退、提前 `return True/False`（3.13 `RETURN_CONST`）。
+- 边界：单次调用最多 4 个位置参数；参数只支持 exact list/tuple/float/int/bool；容器迭代逐元素类型检查（元素不是精确类型即整次回退，不返回部分结果）；整数 `**` 运行时回退；complex 结果（负底数非整数次幂）回退；无 numpy 依赖。

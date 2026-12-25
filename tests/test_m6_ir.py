@@ -47,6 +47,13 @@ def with_dict(xs):
     return len(d)
 
 
+def has_negative(xs):
+    for x in xs:
+        if x < 0:
+            return True
+    return False
+
+
 def wobble(xs):
     s = 0
     for x in xs:
@@ -97,6 +104,7 @@ class IRTests(unittest.TestCase):
         self.assertEqual(header["term"]["op"], "iter_next")
         self.assertEqual(header["term"]["iter"], iter_init["dst"])
         self.assertEqual(header["term"]["if_done"], "b34")
+        self.assertEqual(header["term"]["continue"], "b14")
 
         # loop body: float mul then float add, moves back into total
         body = blocks["b14"]
@@ -172,6 +180,14 @@ class IRTests(unittest.TestCase):
             build_ir(with_dict, trace=trace)
         text = str(ctx.exception)
         self.assertTrue("BUILD_MAP" in text or "STORE_SUBSCR" in text, text)
+
+    def test_early_return_const_terminator(self):
+        ir = _ir(has_negative, [1.0, -2.0])
+        returns = [b["term"] for b in ir["blocks"] if b["term"]["op"] == "return"]
+        self.assertEqual(len(returns), 2)
+        by_type = {(r["type"], r["value"]["const"] if isinstance(r["value"], dict) else None) for r in returns}
+        self.assertIn(("bool", True), by_type)
+        self.assertIn(("bool", False), by_type)
 
     def test_unstable_local_type_is_rejected(self):
         trace = trace_function(wobble, ([1, 2.5],))

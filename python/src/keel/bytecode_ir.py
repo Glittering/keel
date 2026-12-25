@@ -143,7 +143,7 @@ def build_ir(fn: Callable, trace: Mapping[str, Any] | None = None) -> dict[str, 
             target, int
         ) and target in instruction_offsets:
             leaders.add(target)
-        if op in JUMPS or op in BRANCHES or op in ("FOR_ITER", "RETURN_VALUE"):
+        if op in JUMPS or op in BRANCHES or op in ("FOR_ITER", "RETURN_VALUE", "RETURN_CONST"):
             if idx + 1 < len(instructions):
                 leaders.add(instructions[idx + 1].offset)
 
@@ -384,6 +384,7 @@ def build_ir(fn: Callable, trace: Mapping[str, Any] | None = None) -> dict[str, 
                     "dst": dst,
                     "iter": iterator["name"],
                     "if_done": label(target),
+                    "continue": label(next_offset),
                     "elem": elem,
                 }
                 elem_value = {"name": dst, "type": elem}
@@ -413,10 +414,25 @@ def build_ir(fn: Callable, trace: Mapping[str, Any] | None = None) -> dict[str, 
                     raise NotCompilable(f"invalid jump target at offset {offset}")
                 finish_jump(target)
                 break
+            elif op == "RETURN_CONST":
+                ctype = _type_of_const(ins.argval, offset)
+                term = {"op": "return", "value": {"const": ins.argval}, "type": ctype}
+                if any(
+                    not str(item.get("type", "")).startswith("iter<") for item in stack
+                ):
+                    raise NotCompilable(
+                        f"unexpected values left on stack at return offset {offset}"
+                    )
+                break
             elif op == "RETURN_VALUE":
                 value = pop(offset)
                 term = {"op": "return", "value": _operand(value), "type": value["type"]}
-                if stack:
+                # `return` inside a for-loop leaves the loop iterator on
+                # CPython's stack; in IR the iterator is a local handle and is
+                # simply dropped. Anything else left over is still an error.
+                if any(
+                    not str(item.get("type", "")).startswith("iter<") for item in stack
+                ):
                     raise NotCompilable(
                         f"unexpected values left on stack at return offset {offset}"
                     )
