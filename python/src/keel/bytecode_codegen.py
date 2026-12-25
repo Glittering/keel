@@ -48,6 +48,9 @@ _PRELUDE = r"""#include <stdint.h>
 #include <omp.h>
 #endif
 #include <Python.h>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 #define KEEL_SHADOW_MAX_COLS 8
 #define KEEL_SHADOW_MAX_COUNT 8
@@ -102,6 +105,10 @@ typedef struct {
     PyObject** rows;               /* owned row references, len entries */
     PyObject** vptrs[KEEL_SHADOW_MAX_COLS]; /* owned field refs (dict rows) */
     PyObject* keys[KEEL_SHADOW_MAX_COLS];   /* owned interned field keys */
+    int nproj;                              /* materialized float*float columns */
+    int64_t proj_a[KEEL_SHADOW_MAX_COLS];
+    int64_t proj_b[KEEL_SHADOW_MAX_COLS];
+    double* proj_vals[KEEL_SHADOW_MAX_COLS]; /* owned, 64-byte aligned */
 } KeelShadow;
 
 typedef struct {
@@ -142,6 +149,65 @@ static KeelCtx _keel_global_ctx;
 #if PY_VERSION_HEX >= 0x030C0000
 static int _keel_watch_id = -2;    /* -2 uninitialized, -1 unavailable */
 static uint64_t _keel_watch_epoch = 0;
+/* Process-wide watch hub: kernel libraries are loaded RTLD_GLOBAL and export
+   keel_hub_*_global. Every library resolves the same (first loaded) hub via
+   the default global symbol table, so one PyDict watcher id covers all kernels; CPython
+   only allows a handful of watcher ids per interpreter. NULL => standalone
+   per-library watcher fallback. */
+typedef struct KeelHubNode {
+    uint64_t* epoch;
+    struct KeelHubNode* next;
+} KeelHubNode;
+static KeelHubNode* _keel_hub_head = NULL;
+static int _keel_hub_wid = -2;
+static uint64_t* (*_keel_hub_register)(uint64_t*) = NULL;
+static int (*_keel_hub_watch)(PyObject*) = NULL;
+static int _keel_hub_registered = 0;
+static int _keel_hub_resolved = 0;
+
+static int keel_hub_cb(PyDict_WatchEvent event, PyObject* dict,
+                       PyObject* key, PyObject* new_value) {
+    (void)event; (void)dict; (void)key; (void)new_value;
+    for (KeelHubNode* n = _keel_hub_head; n; n = n->next) {
+        if (n->epoch) (*n->epoch)++;
+    }
+    return 0;
+}
+
+void* keel_hub_register_global(void* epoch) {
+    KeelHubNode* node = (KeelHubNode*)malloc(sizeof(KeelHubNode));
+    if (!node) return NULL;
+    node->epoch = (uint64_t*)epoch;
+    node->next = _keel_hub_head;
+    _keel_hub_head = node;
+    return epoch;
+}
+
+int keel_hub_watch_global(PyObject* dict) {
+    if (_keel_hub_wid == -2) {
+        _keel_hub_wid = PyDict_AddWatcher(keel_hub_cb);
+        if (_keel_hub_wid < 0) { PyErr_Clear(); _keel_hub_wid = -1; }
+    }
+    if (_keel_hub_wid < 0) return -1;
+    if (PyDict_Watch(_keel_hub_wid, dict) != 0) {
+        PyErr_Clear();
+        return -1;
+    }
+    return 0;
+}
+
+static void keel_hub_resolve(void) {
+    if (_keel_hub_resolved) return;
+    _keel_hub_resolved = 1;
+#ifndef _WIN32
+    void* reg = dlsym(RTLD_DEFAULT, "keel_hub_register_global");
+    void* watch = dlsym(RTLD_DEFAULT, "keel_hub_watch_global");
+    if (reg && watch) {
+        _keel_hub_register = (uint64_t* (*)(uint64_t*))reg;
+        _keel_hub_watch = (int (*)(PyObject*))watch;
+    }
+#endif
+}
 
 static int keel_dict_watch_cb(PyDict_WatchEvent event, PyObject* dict,
                               PyObject* key, PyObject* new_value) {
@@ -149,6 +215,11 @@ static int keel_dict_watch_cb(PyDict_WatchEvent event, PyObject* dict,
     _keel_watch_epoch++;
     return 0;
 }
+#else
+static uint64_t* (*_keel_hub_register)(uint64_t*) = NULL;
+static int (*_keel_hub_watch)(PyObject*) = NULL;
+static int _keel_hub_registered = 0;
+static void keel_hub_resolve(void) {}
 #endif
 
 typedef struct {
@@ -179,6 +250,7 @@ static void keel_shadow_free(KeelShadow* s) {
             free(s->vptrs[j]);
         }
         Py_XDECREF(s->keys[j]);
+        if (s->proj_vals[j]) keel_aligned_free(s->proj_vals[j]);
     }
     if (s->rows) {
         for (int64_t i = 0; i < s->len; i++) Py_XDECREF(s->rows[i]);
@@ -317,25 +389,42 @@ static int keel_shadow_build_dict(KeelShadow** out, PyObject* seq,
     s->seq = seq;
     Py_INCREF(seq);
 #if PY_VERSION_HEX >= 0x030C0000
-    if (_keel_watch_id == -2) {
-        _keel_watch_id = PyDict_AddWatcher(keel_dict_watch_cb);
-        if (_keel_watch_id < 0) { PyErr_Clear(); _keel_watch_id = -1; }
-    }
-    if (_keel_watch_id >= 0) {
-        Py_ssize_t watched = 0;
-        int all = 1;
-        for (Py_ssize_t row = 0; row < n; row++) {
-            if (PyDict_Watch(_keel_watch_id, s->rows[row]) != 0) {
-                PyErr_Clear();
-                all = 0;
-                break;
+    const char* _no_watch = getenv("KEEL_NO_DICT_WATCH");
+    keel_hub_resolve();
+    if (!(_no_watch && _no_watch[0] == '1')) {
+        int _wid = -1;
+        if (_keel_hub_watch) {
+            if (!_keel_hub_registered && _keel_hub_register &&
+                _keel_hub_register(&_keel_watch_epoch)) {
+                _keel_hub_registered = 1;
             }
-            watched++;
+            _wid = _keel_hub_registered ? 0 : -1;
+        } else {
+            if (_keel_watch_id == -2) {
+                _keel_watch_id = PyDict_AddWatcher(keel_dict_watch_cb);
+                if (_keel_watch_id < 0) { PyErr_Clear(); _keel_watch_id = -1; }
+            }
+            _wid = _keel_watch_id;
         }
-        (void)watched;
-        if (all) {
-            s->watched = 1;
-            s->watch_epoch = _keel_watch_epoch;
+        if (_wid >= 0) {
+            Py_ssize_t watched = 0;
+            int all = 1;
+            for (Py_ssize_t row = 0; row < n; row++) {
+                int rc = _keel_hub_watch
+                    ? _keel_hub_watch(s->rows[row])
+                    : PyDict_Watch(_wid, s->rows[row]);
+                if (rc != 0) {
+                    PyErr_Clear();
+                    all = 0;
+                    break;
+                }
+                watched++;
+            }
+            (void)watched;
+            if (all) {
+                s->watched = 1;
+                s->watch_epoch = _keel_watch_epoch;
+            }
         }
     }
 #endif
@@ -480,6 +569,32 @@ static KeelShadow* keel_shadow_get(KeelCtx* ctx, PyObject* seq, int is_dict,
     if (!ok || !s) return NULL;
     ctx->shadows[ctx->count++] = s;
     return s;
+}
+
+/* Materialized float*float projection for record sum fast loops.
+   `row["a"] * row["b"]` in IEEE double is a deterministic rounded product;
+   caching it turns two 320 KB column streams into one while returning the
+   exact same per-row double (and the shadow is rebuilt whenever live rows
+   change). Returns a 64-byte aligned array of length s->len. */
+static double* keel_shadow_proj_get(KeelShadow* s, int64_t a, int64_t b) {
+    if (!s || a < 0 || b < 0 || a >= s->ncols || b >= s->ncols) return NULL;
+    if (s->tags[a] != 0 || s->tags[b] != 0) return NULL;
+    if (!s->fcols[a] || !s->fcols[b]) return NULL;
+    for (int j = 0; j < s->nproj; j++) {
+        if (s->proj_a[j] == a && s->proj_b[j] == b) return s->proj_vals[j];
+    }
+    if (s->nproj >= KEEL_SHADOW_MAX_COLS) return NULL;
+    int64_t len = s->len;
+    double* vals = (double*)keel_aligned_alloc((size_t)(len > 0 ? len : 1) * sizeof(double));
+    if (!vals) return NULL;
+    const double* ca = s->fcols[a];
+    const double* cb = s->fcols[b];
+    for (int64_t i = 0; i < len; i++) vals[i] = ca[i] * cb[i];
+    int slot = s->nproj++;
+    s->proj_a[slot] = a;
+    s->proj_b[slot] = b;
+    s->proj_vals[slot] = vals;
+    return vals;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1305,6 +1420,8 @@ def _fast_atom_key(node: Mapping[str, Any]) -> tuple[str, Any] | None:
         return ("field", node.get("slot"))
     if op == "subscr":
         return ("subscr", node.get("container"))
+    if op == "proj":
+        return ("proj", tuple(node.get("slots") or ()))
     return None
 
 
@@ -1356,7 +1473,7 @@ def _fast_expr(
         return f"((double)({_cname(name)}))"
     if op == "acc":
         return acc_expr if acc_expr is not None else "0.0"
-    if op in ("elem", "field", "subscr"):
+    if op in ("elem", "field", "subscr", "proj"):
         key = _fast_atom_key(node)
         if key is None:
             raise BCCompileError(f"invalid fast-loop atom {node!r}")
@@ -1389,12 +1506,43 @@ def _fast_cond(
     return f"(({left}) {cond['cmp']} ({right}))"
 
 
+def _record_proj_expr(node: Any) -> Any:
+    """Rewrite `float_field * float_field` to a materialized projection atom."""
+    if not isinstance(node, Mapping):
+        return node
+    if (
+        node.get("op") == "binop"
+        and node.get("kind") == "mul"
+        and node.get("type") == "float"
+    ):
+        left = node.get("left")
+        right = node.get("right")
+        if (
+            isinstance(left, Mapping)
+            and isinstance(right, Mapping)
+            and left.get("op") == "field"
+            and right.get("op") == "field"
+            and left.get("type") == "float"
+            and right.get("type") == "float"
+        ):
+            return {
+                "op": "proj",
+                "slots": (left.get("slot"), right.get("slot")),
+                "type": "float",
+            }
+    return node
+
+
 def _fast_spec(desc: Mapping[str, Any], vars_table: Mapping[str, str]) -> dict[str, Any]:
     mode = desc["mode"]
     kind = desc["kind"]
     exprs: list[Mapping[str, Any]] = []
+    acc_exprs: list[Mapping[str, Any]] = []
     if mode == "sum":
         exprs = [acc["expr"] for acc in desc["accs"]]
+        if kind == "record":
+            acc_exprs = [_record_proj_expr(expr) for expr in exprs]
+            exprs = acc_exprs
     elif mode == "count":
         exprs = [desc["cond"]["left"], desc["cond"]["right"]]
     else:
@@ -1406,7 +1554,8 @@ def _fast_spec(desc: Mapping[str, Any], vars_table: Mapping[str, str]) -> dict[s
         col_keys = [("elem", None)]
     elif kind == "record":
         col_keys = sorted(
-            [key for key in atoms if key[0] == "field"], key=lambda key: key[1]
+            [key for key in atoms if key[0] in ("field", "proj")],
+            key=lambda key: (key[0], key[1]),
         )
     else:
         col_keys = [("subscr", name) for name in desc["indexed"]]
@@ -1431,12 +1580,15 @@ def _fast_spec(desc: Mapping[str, Any], vars_table: Mapping[str, str]) -> dict[s
         nval = 1
     elif kind == "range":
         nval = len(desc["indexed"])
-    return {
+    spec = {
         "col_keys": col_keys,
         "col_map": col_map,
         "ivars": ivars,
         "nval": nval,
     }
+    if acc_exprs:
+        spec["acc_exprs"] = acc_exprs
+    return spec
 
 
 def _fast_pragmas() -> list[str]:
@@ -1782,9 +1934,12 @@ def _emit_fast_shard_def(
         lines.append("    if (a->sequential) {")
         for k in range(K):
             lines.append(f"        double _sum{k} = a->init_d[{k}];")
+        sum_exprs = spec.get("acc_exprs")
         lines.append("        for (_i = start; _i < end; _i++) {")
         for k, acc in enumerate(desc["accs"]):
-            expr = _fast_expr(acc["expr"], ctx, "_i", None, vars_table)
+            expr = _fast_expr(
+                sum_exprs[k] if sum_exprs else acc["expr"], ctx, "_i", None, vars_table
+            )
             lines.append(f"            _sum{k} += {expr};")
         lines.append("        }")
         for k in range(K):
@@ -1797,11 +1952,18 @@ def _emit_fast_shard_def(
             )
         lines.append("        _i = start;")
         lines.extend(_fast_pragmas())
+        sum_exprs = spec.get("acc_exprs")
         lines.append("        for (; _i + 3 < end; _i += 4) {")
         for k, acc in enumerate(desc["accs"]):
             for lane in range(4):
                 idx_expr = "_i" if lane == 0 else f"(_i + {lane})"
-                expr = _fast_expr(acc["expr"], ctx, idx_expr, None, vars_table)
+                expr = _fast_expr(
+                    sum_exprs[k] if sum_exprs else acc["expr"],
+                    ctx,
+                    idx_expr,
+                    None,
+                    vars_table,
+                )
                 lines.append(f"            _l{k}_{lane} += {expr};")
         lines.append("        }")
         for k in range(K):
@@ -1811,7 +1973,9 @@ def _emit_fast_shard_def(
             )
         lines.append("        for (; _i < end; _i++) {")
         for k, acc in enumerate(desc["accs"]):
-            expr = _fast_expr(acc["expr"], ctx, "_i", None, vars_table)
+            expr = _fast_expr(
+                sum_exprs[k] if sum_exprs else acc["expr"], ctx, "_i", None, vars_table
+            )
             lines.append(f"            _sum{k} += {expr};")
         lines.append("        }")
         for k in range(K):
@@ -2051,11 +2215,24 @@ def _emit_fast_main(
         iter_var = _cname(desc["iter_var"])
         lines.append(f"        KeelShadow* _sh = {iter_var}.shadow;")
         lines.append("        if (!_sh) KEEL_RET(1);")
-        for k, (_, slot) in enumerate(spec["col_keys"]):
-            lines.append(
-                f"        if (_sh->ncols <= {slot} || _sh->tags[{slot}] != 0) KEEL_RET(1);"
-            )
-            lines.append(f"        const double* _c{k} = _sh->fcols[{slot}];")
+        for k, (atom_kind, atom_val) in enumerate(spec["col_keys"]):
+            if atom_kind == "proj":
+                pa, pb = atom_val
+                lines.append(
+                    f"        if (_sh->ncols <= {pa} || _sh->tags[{pa}] != 0 || "
+                    f"_sh->ncols <= {pb} || _sh->tags[{pb}] != 0) KEEL_RET(1);"
+                )
+                lines.append(
+                    f"        const double* _c{k} = keel_shadow_proj_get(_sh, "
+                    f"(int64_t){pa}, (int64_t){pb});"
+                )
+                lines.append(f"        if (!_c{k}) KEEL_RET(1);")
+            else:
+                slot = atom_val
+                lines.append(
+                    f"        if (_sh->ncols <= {slot} || _sh->tags[{slot}] != 0) KEEL_RET(1);"
+                )
+                lines.append(f"        const double* _c{k} = _sh->fcols[{slot}];")
         lines.append("        int64_t _n = _sh->len;")
         if not parallel:
             lines.append("        _args.n = _n;")
@@ -2916,7 +3093,8 @@ def compile_c_source(
         flags.extend(["-dynamiclib", "-undefined", "dynamic_lookup"])
     else:
         flags.extend(["-shared"])
-    cmd = [compiler, *flags, "-o", str(library_path), str(source_path), "-lm"]
+    link = ["-lm"] + (["-ldl"] if sys.platform.startswith("linux") else [])
+    cmd = [compiler, *flags, "-o", str(library_path), str(source_path), *link]
     try:
         completed = subprocess.run(
             cmd,
@@ -2946,8 +3124,11 @@ class BytecodeKernel:
 
         self.path = str(path)
         # PyDLL keeps the GIL held while C reads PyObject containers.
+        # RTLD_GLOBAL exposes the shared dict-watch hub symbols so multiple
+        # loaded kernel libraries use a single PyDict watcher id.
+        mode = getattr(ctypes, "RTLD_GLOBAL", 0)
         try:
-            self.lib = ctypes.PyDLL(self.path)
+            self.lib = ctypes.PyDLL(self.path, mode=mode)
         except OSError as exc:
             raise BCCompileError(f"failed to load bytecode kernel: {exc}") from exc
         try:

@@ -55,6 +55,7 @@ _ALLOWED_C_HEADERS = {
     "unistd.h",
     "pthread/qos.h",
     "omp.h",
+    "dlfcn.h",
     "Python.h",
 }
 
@@ -574,6 +575,12 @@ def c_source_issue(source: Any) -> str | None:
     # The shared generated prelude uses one benign inline-assembly op for
     # CPU spin relaxation; allow exactly that pattern, reject any other asm.
     scanned = source.replace('__asm__ __volatile__("yield" ::: "memory")', "")
+    # The generated BOL prelude's shared dict-watch hub resolves exactly these
+    # two names via dlsym(RTLD_DEFAULT, ...); allow only that literal pattern
+    # so candidate kernels cannot perform arbitrary symbol lookups.
+    scanned = scanned.replace(
+        'dlsym(RTLD_DEFAULT, "keel_hub_register_global")', ""
+    ).replace('dlsym(RTLD_DEFAULT, "keel_hub_watch_global")', "")
     forbidden = _FORBIDDEN_C_CALLS.search(scanned)
     if forbidden:
         return (

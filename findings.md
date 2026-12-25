@@ -355,3 +355,20 @@
   3. 真实负载中热点占比 72–87%，但 CLI 启动固定成本约 200ms 会显著稀释中短任务收益；后续 S2/S3/S5 提升内核与 e2e，S7 降低启动固定成本。
 - 门禁：`evaluate_e2e_gate` 对 e2e 回归（总体几何平均与逐负载）、已编译变未编译、缓存缺失/失效、验证不一致、status 失败、missing workload 都能拦截；CLI `--check` 退出 1 并打印 `门禁：失败` 与 `e2e regression` 原因；`bench/workloads/baseline.json` 由真实全量报告生成，含 `DEFAULT_GATE`（40% 回归容差、覆盖率 ≥0.6、回退率 0、缓存/验证/status 必需）。
 - 边界：`text_clean`/`mixed_io` 的基线低于 1x，这是真实缺口而非失败；`heat` 指标为 cold profile 中目标函数 share；工作负载以批量循环模拟业务中最常见的“同一热点函数反复处理一批数据”，不是单次微秒级调用；共享机器噪声下重复运行仅断言结构与编译判定稳定，时间数字允许波动。
+
+## F030：M7-S2 —— 业务行投影列、共享 watcher hub 与配对基准实测
+
+- 测试：`tests/test_m7_rows.py` 8 条（先红后绿）；完整回归见 `progress.md`。
+- 实测（Python 3.13.15，macOS M4 共享机，当时系统 load 9–13，计时数值波动明显）：
+  - `business_rows` 配对基准（3 预热 + 61 次交替配对中位数，`KEEL_PARALLEL=0`，C 参考为 `clang -O3 -ffp-contract=off` 标量循环经 ctypes 调用）：内核 **0.0405ms**、C **0.0465ms** → **1.15x**（S2 起点 0.84–0.91x）；微基准分解：4-lane 双列读 loop ~23us + 行指针 memcmp 校验 ~14us + 调用开销 ~3.5us，投影列把双列读降到单列。
+  - `etl_rows` 端到端热：安静窗口 3.35x（python 2228ms / hot 665ms）~4.09x（python 2090ms / hot 511ms），内核 python_speedup 46.7–57.2x；共享机 load 13–22 时 2.21–2.89x（Python 与启动固定成本同受抢占，比值被压缩）。S1 基线 3.33x。
+  - `keel bench --suite` 完整运行（5 样例）：编译覆盖率 80%、回退率 0%、缓存写入/命中 4/4/0、vs Python 几何平均 19.77–21.59x；但 verifier 只 5 次采样，在 load 10+ 共享机上 `business_rows` vs C 单次显示 0.66–0.79x，与 61 次配对 1.15x 不一致（`numeric_sum` 也在 0.88–1.06x 间摆动）。
+- 关键发现：
+  1. **CPython dict watcher id 上限**：每进程 `PyDict_AddWatcher` 可用 id 实测约 6 个（加载 10 个内核库：前 6 个 ~7us/调用，第 7 个起 28–42us；更早全量测试第 8 个内核达 0.94ms/调用，即每调用退化到逐 dict 全量校验）。改为内核库 `RTLD_GLOBAL` + 导出 hub 符号 + `dlsym(RTLD_DEFAULT)` 共享首个库的单一 watcher id 后，连续 10 个内核均保持 6–7.5us/2000 行；无需额外编译 hub，`keel run` 热路径无新增启动成本（期间曾试过在 TMPDIR 现编译 hub，导致每次沙箱热运行多 ~0.6s，已废弃）。
+  2. **物化投影列**：`row["a"]*row["b"]` 的 IEEE double 乘积可缓存为影子列，热循环从两条 double 列降到一条；对 `business_rows` 是确定性语义等价（投影随影子失效重建，修改/替换/重排后差分与 mutation 测试均验证）。仅优化 record sum 的 float×float，其他表达式/整数乘法不动。
+  3. **融合校验不如 memcmp**：把行指针逐元素检查塞进 4-lane 归约循环（带早退或 OR 无分支）p10 无改善甚至中位数变差，原因是 memcmp 已是 SIMD/带宽最优，且额外 load 打断 4-lane 流水；保留独立 memcmp 精确校验。
+  4. **小样本 bench 噪声**：`_bc_verify` 的 5 次采样配对在几十微秒内核上单次可偏 2x；S2 按计划采用 61 次交替配对中位数作为权威验收（D037），后续可把 verifier 对短内核的 reps 自适应提高（不放松阈值）作为待办。
+- 边界：投影列最多 8 列/影子；watcher hub 依赖 `RTLD_GLOBAL`/`dlsym`（macOS/Linux，非 Windows）；`KEEL_NO_DICT_WATCH=1` 仅测试用；既有磁盘缓存未加 codegen 版本戳，老缓存命中时仍能正确运行（退回独立 watcher/无投影）但需重新构建才获得新优化（沿用既有缓存语义）。
+  5. **共享机负载会反向污染基线（收尾发现）**：S2 首轮在 load 13–22 下刷新 `bench/baseline.json`，当时 Python 侧被抢占放大（如 nested_loops python_median 5.90ms，安静时 3.05ms），python_speedup 虚高到 24.73x；等 load 回落到 3–4 重跑只有 12.59x，导致 `test_other_bench_cases_stay_within_regression_tolerance` 的 60% 基线门槛（14.84x）误报“回退”——实际内核耗时 0.152ms 反而优于高负载基线 0.239ms。处理：在 load 3–4 安静窗口重跑 `keel bench --suite`（/tmp/s2_bench_quiet.json：numeric 23.07x、business 78.73x、strings 1.00x、nested 12.59x、io 23.07x，vs C 1.32x）与 `--workloads`（/tmp/s2_workloads_quiet.json：2.91/3.88/0.62/3.17/1.43x，热几何平均 1.99x）并据此刷新两份基线，CI 门禁复验通过；同时 `test_m6_ai` 的 C 候选测试因生成 prelude 新增 `dlfcn.h` 与 hub dlsym 被白名单拒，已按 D037 第 4 条精确适配。安静窗口下 nested_loops 内核相对 C 仍为 0.70–0.82x（低于 1.0x，S3 待优化），未用旧基线掩盖。
+  6. **端到端比值的顺序/抢占偏差**：同一次 `keel bench --workloads` 中 Python 基线先跑，如遇负载尖峰会被放大从而虚高加速比（曾出现 numeric 8.64x / etl 7.47x）；S1–S2 以多轮中位数 + 安静窗口记录为准，S7 启动优化后需重测基线。
+
