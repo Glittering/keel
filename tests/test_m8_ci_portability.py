@@ -138,3 +138,24 @@ class CiWorkflowDoctorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TraceCompatibilityTests(unittest.TestCase):
+    def test_trace_records_opcodes_and_loop_on_all_supported_pythons(self):
+        from keel.bytecode_ir import build_ir
+        from keel.bytecode_trace import trace_call
+
+        def sum_rows(rows):
+            total = 0.0
+            for r in rows:
+                total += r["price"] * r["qty"]
+            return total
+
+        rows = [{"price": float(i), "qty": float(i % 5)} for i in range(20)]
+        (result, trace) = trace_call(sum_rows, (rows,))
+        self.assertAlmostEqual(result, sum(r["price"] * r["qty"] for r in rows))
+        self.assertGreater(trace["event_count"], 0, trace)
+        self.assertIsNotNone(trace["loop"], trace)
+        self.assertIn("rows", trace["container_layouts"], trace["container_layouts"])
+        ir = build_ir(sum_rows, trace)
+        self.assertTrue(ir.get("loops"), ir)
