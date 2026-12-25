@@ -187,6 +187,7 @@ def run_script(
     policy: Policy | None = None,
     out_dir: str | Path | None = None,
     force_profile: bool = False,
+    quiet: bool = False,
 ) -> RunResult:
     policy = policy or Policy()
     entry_arg = str(entry)
@@ -249,6 +250,8 @@ def run_script(
             env=env,
             start_new_session=True,
             preexec_fn=_make_cpu_limit(cpu_soft_seconds),
+            stdout=subprocess.DEVNULL if quiet else None,
+            stderr=subprocess.DEVNULL if quiet else None,
         )
         try:
             returncode, rusage, reason, sampled_peak_mb = _wait_with_limits(

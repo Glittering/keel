@@ -7,3 +7,4 @@ dist/
 .keel/
 .keel-out/
 .DS_Store
+bench/last-report.json

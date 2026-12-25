@@ -5,6 +5,8 @@
 
 ## 当前目标
 
+**M6 全部完成（S1–S10，2026-12-25），M6-P3 版本 v0.12.0**：S9 AI 字节码优化闭环（D033/F027）+ S10 性能回归门禁与度量（D034/F028）完成；`keel bench` 子命令、`bench/` 5 类样例与 C 参考、可执行 `bench/run_ci.sh`、`bench/baseline.json` 就绪；M6 十套件 107 条全绿；全量 238 条 → 237 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+
 **PyPI 改名：`keel-runtime-py` → `keel-rt`，版本 0.5.0（2026-12-25，D023）**：`keel` 被占用，`keel-py` 被 PyPI ultranormalize 相似性规则拒绝（碰撞已有 `keelpy`），`keel-run` 碰撞 `keelrun`；`keel-rt` 上传成功 https://pypi.org/project/keel-rt/0.5.0/ ，已改 `python/pyproject.toml`、`keel.__version__`、README/ARCHITECTURE/PLAN/DECISIONS，重新构建并 `twine check` 通过，全新 venv 从 PyPI `pip install keel-rt` 后 `keel 0.5.0` 冒烟通过；全量测试 101/102（唯一失败 `test_cpu_quota_kills_and_marks_cpu_limit`：本机当前不强制执行 `RLIMIT_CPU`，用 3 行独立脚本复现，与本次改名无关）。
 
 **M4 已完成（2026-12-25），并发布 v0.4.0（D022/F016）**：GitHub `Glittering/keel` 公开、GitHub Release + PyPI `keel-runtime-py`、MIT；`docs/PLAN.md` 规划内 M0–M4 全部完成，后续可选 Linux bwrap 与 pytest 实机验证、可选托管 PR 集成。

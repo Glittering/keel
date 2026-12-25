@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "keel-rt"
-version = "0.11.0"
+version = "0.12.0"
 description = "Keel: default-safe execution, adaptive native acceleration, and evidence-based acceptance for ordinary Python."
 readme = { text = "Keel: default-safe execution, adaptive native acceleration, and evidence-based acceptance for ordinary Python.", content-type = "text/markdown" }
 requires-python = ">=3.10"

@@ -4,6 +4,7 @@ M5 surface (what a normal user sees):
 
     keel run <script.py>      # run in sandbox, auto-accelerate, 4-line summary
     keel build <script.py>    # analyze + precompile + plain-language report (+ --fix AI loop)
+    keel bench                # benchmark suite + performance regression gate (CI)
     keel internal ...         # AI / acceptance pipeline (manifest, evidence, agent)
 
 Legacy top-level `manifest` / `evidence` / `agent` still work (argv is rewritten
@@ -24,10 +25,10 @@ from .policy import Policy
 from .report import render_build_summary
 from .runner import run_script
 
-STAGE = "M6-P2 (bytecode JIT) — complete (v0.11.0)"
+STAGE = "M6-P3 (bytecode JIT) — complete (v0.12.0)"
 INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
 
-DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "PLAN_M5.md", "DECISIONS.md"]
+DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "PLAN_M5.md", "PLAN_M6.md", "DECISIONS.md"]
 
 
 def _repo_root() -> Path:
@@ -50,6 +51,7 @@ def cmd_status(_: argparse.Namespace) -> int:
     print()
     print("run:   `keel run <script.py> [--out DIR] [--verbose]`")
     print("build: `keel build <script.py> [--out DIR]`")
+    print("bench:  `keel bench [--only a,b] [--check bench/baseline.json] [--out FILE]`")
     print("internal (AI/acceptance): `keel internal manifest|evidence|agent ...`")
     return 0
 
@@ -141,6 +143,62 @@ def cmd_build(args: argparse.Namespace) -> int:
         if not fixer.is_accepted(fix):
             return 1
     return 0 if result.record.get("status") == "ok" else 1
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    from . import bench as bench_layer
+
+    only = None
+    if getattr(args, "only", None):
+        only = [item.strip() for item in args.only.split(",") if item.strip()]
+    try:
+        report = bench_layer.run_bench(
+            suite_dir=args.suite,
+            cases=only,
+            parallel=bool(args.parallel),
+        )
+    except (ValueError, OSError) as exc:
+        print(f"keel bench: {exc}", file=sys.stderr)
+        return 2
+    if args.out:
+        try:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print(f"keel bench: cannot write output: {exc}", file=sys.stderr)
+            return 2
+    gate_failed = False
+    if args.check:
+        try:
+            baseline = bench_layer.load_json(args.check)
+        except (OSError, ValueError) as exc:
+            print(f"keel bench: cannot read baseline: {exc}", file=sys.stderr)
+            return 2
+        ok, reasons = bench_layer.evaluate_gate(report, baseline)
+        report["gate"] = {
+            "ok": bool(ok),
+            "reasons": list(reasons),
+            "baseline": str(Path(args.check).resolve()),
+        }
+        gate_failed = not ok
+        if args.out:
+            try:
+                Path(args.out).write_text(
+                    json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                print(f"keel bench: cannot write output: {exc}", file=sys.stderr)
+                return 2
+    print(bench_layer.render_summary(report))
+    if args.out:
+        print(f"报告：{args.out}")
+    sys.stdout.flush()
+    return 1 if gate_failed else 0
 
 
 def _cmd_manifest(args: argparse.Namespace) -> int:
@@ -392,6 +450,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_quota_args(p_build)
     p_build.set_defaults(func=cmd_build)
+
+    p_bench = sub.add_parser(
+        "bench",
+        help="run the benchmark suite and check performance regressions (CI)",
+    )
+    p_bench.add_argument("--suite", help="bench suite directory (default: repo bench/)")
+    p_bench.add_argument("--out", help="write the JSON report to this file")
+    p_bench.add_argument(
+        "--check", help="baseline JSON (keel.m6.bench.v1); exit 1 if the gate fails"
+    )
+    p_bench.add_argument(
+        "--only", help="comma-separated case ids (default: all five suite cases)"
+    )
+    p_bench.add_argument(
+        "--parallel",
+        action="store_true",
+        help="allow multi-core kernels (default: single-thread vs clang -O3 reference)",
+    )
+    p_bench.set_defaults(func=cmd_bench)
 
     p_internal = sub.add_parser(
         "internal", help="AI / acceptance pipeline (manifest, evidence, agent)"

@@ -325,3 +325,16 @@
 - 验收对照：“至少 2 个真实优化候选通过证据并被采纳”由三类模拟 AI 候选满足：`ir-fast`（27.52x，IR pass 配置）、`c-kernel-1`（37.15x，独立 C 源码）、`src-1`（源码改写经 M4 管线 merged）；它们由桩 Agent 交付、经与真实 Agent 相同的白名单+差分+fuzz+测试+基准门禁，不是硬编码绕过。
 - 门禁与数据路径要点：内核候选一次测试套件（`run_test_suite` + manifest 快照）复用给所有候选；每个内核候选两次 `_bc_verify`（`bench=True` seed=7 reps=max(DEFAULT_REPS,7)=7 threshold=1.2；`bench=False` seed=108）；证据包 `agent/evidence/<id>.json/.md` 与 `fix.json` 记录 `candidates/selected/audit/evidence/rollback`；采纳只写缓存不改工作区，回滚为删除该缓存条目（`rollback.command="rm -rf <entry>"`）。
 - 边界（详见 D033）：C 白名单是文本级静态检查+沙箱执行双层，未列出的良性 API 会被保守拒绝；`ir-pass` 只能组合既有 6 个 pass；`source` 候选仅在内核候选无 winner 时才评估；3.14 环境无 numpy 时旧 `shapes` patch 证据仍不可用（字节码 plan 走 `arg_spec` 不受影响）。
+
+## F028：M6-S10 —— 公开基准数字与回归门禁实测
+
+- 测试：`tests/test_m6_regression.py` 11 条（先红 `e6a1d21`）；完整回归见 `progress.md`。
+- 基准套件（`bench/cases`，5 类样例；每样例冷构建 `force_profile=True` + 热运行缓存命中，临时 `KEEL_CACHE_DIR`；C 参考各自临时目录编译 `clang -O3 -ffp-contract=off`、预热 3 次、31 次（`nested_loops` 21 次）中位数；Python 3.13.15，macOS 共享 M4 机器，代表运行 2026-12-25）：
+  - `numeric_sum`（60000 float list 求和）：Python 加速 **23.01x**；vs C **1.79x**；内核实测 1.79x 于 `clang -O3` C 参考。
+  - `business_rows`（40000 行 `list[dict]` 的 `price*qty` 求和）：**34.64x**；vs C **0.59x**（C 参考为紧凑 SoA double 数组，keel 影子布局仍需每调用校验行对象/字段指针）。
+  - `strings`（30000 词字符串逐字符扫描）：**未编译**（预期；保持解释执行并记录原因）；vs C **0.07x**（解释执行 vs 原生 C）。
+  - `nested_loops`（400×400 双列表嵌套乘加）：**13.45x**；vs C **0.81x**。
+  - `io_mix`（60000 行文本写/读 + float 解析 + 求和）：**26.28x**；vs C **1.13x**（C 参考只计纯求和内核，不包含 I/O，故 >1 不代表 I/O 也被加速；它度量热点内核相对 C 纯循环的水平）。
+  - 汇总：编译覆盖率 **80.0%**（4/5）；回退率 **0.00%**；缓存写入 4 / 命中 4 / 失效 0；冷启动中位数 **504ms** → 热启动中位数 **238ms**；几何平均 vs Python **23.04x**、vs C（已编译 4 项）**0.99x**、vs C（全部 5 项含未编译字符串）**0.58x**。基线记录（`bench/baseline.json`，同日首次完整运行）：vs Python 17.50x、vs C 已编译 0.77x、全部 0.50x、冷 395ms → 热 242ms；两次差异来自共享机器负载波动，也说明门禁设 40% 回归容差的原因。
+- 门禁：`bench/run_ci.sh` 完整跑 5 样例并输出 `门禁：通过`；单元测试构造加速回退、vs C 回退、覆盖率下降/已编译样例变未编译、回退率升高、验证不一致、缓存缺失/失效、缺样例、status 失败、CLI `--check` 失败（退出码 1 + 中文原因）均能拦截。
+- 已知边界/热点选择修正：样例原先定义 `make_inputs()` 时绝对路径冷构建的 profile 热点会落到 `make_inputs` 而跳过计算函数；改为模块级 `DATA` 构造（不定义顶层输入函数）后 4 个可编译样例稳定编译。`strings` 20% 覆盖缺口是设计内度量，说明字符串循环仍需 AI/源码改写或后续扩展；`business_rows` 0.59x 是最明显的性能差距（影子布局校验成本），列为后续优化候选。

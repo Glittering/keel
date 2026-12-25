@@ -297,3 +297,15 @@
   6. **源码候选评估链**：接受状态沿用 `pr_ready/merged/fallback_pr`；主审计记 `candidate_adopted`，fix 顶层沿用 agent_result 的 status/branch/merge_commit/pr/evidence/rollback；只有在内核候选无 winner（或全部失败）时才评估 source 候选；内核 winner 已采纳时不处理 source。
 - **代价/边界**：C 白名单为文本级静态检查 + 沙箱执行两层，不等同完整 C 安全审计（如宏展开/未列出的良性 API 会被保守拒绝）；IR 候选只能在既有 pass 组合中选择，不能新增未注册 pass；`source` 候选依赖工作区 git 与证据管线（需可用的 `keel` 缓存计划提供 `arg_spec`，或提案自带 `evaluation`）；`bytecode_ai` 与 `agent.run_agent` 的审计文件分属 `out/agent/audit.jsonl` 与 `out/agent/source-*/audit.jsonl`，通过事件名与字段约定保持一致（D033 记录此结构而非硬造统一模块）；多候选基准受共享负载噪声影响，采用 `max(DEFAULT_REPS, 7)=7` 与 `threshold=1.2` 的证据门槛，单次候选选择以同一验证子进程内的配对基准为据。
 - **验证**：`tests/test_m6_ai.py` 8 条在 Python 3.13.15 与 3.14.7（无 numpy）均通过；M6 九套件 96 条 + `tests/test_m5_fix.py` 7 条全绿；全量 227 条 → 226 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）；代表运行：`ir-slow` 8.7433x（`not_selected`）、`ir-fast` 27.522x（`adopted`，`transform=bytecode-ir-pass`）、`c-kernel-1` 37.1486x（`adopted`）、`source/local-annotation` 经 M4 管线 `merged`；`keel build --fix` 无 Agent 时 `prompt_ready`、工作区 git status 为空、无缓存条目；详见 F027。
+
+## D034：M6-S10 —— 基准样例的输入构造归属、门禁零容忍语义与基线
+
+- **背景**：S10 落地 `keel bench` 时，样例最初用顶层 `make_inputs()` 构造输入并在 `main()` 中调用热点函数，结果在 bench 使用绝对路径做冷构建时 `make_inputs` 的 profile self_ms 略高于热点 `sum_list`，`_select_job` 选到 0 参数的 `make_inputs` 后 M5/字节码都拒绝编译，导致 `numeric_sum` 等样例显示未编译、覆盖率 0%；同时 `evaluate_gate` 把回归阈值 `0.0` 当成禁用，测试要求 0 表示零容忍；样例脚本 stdout 也会混进 `keel bench` 终端输出。
+- **证据/决定**：
+  1. **输入构造放在模块级、不定义成顶层函数**：样例脚本用模块级 `DATA = (...)` 构造输入，只保留一个顶层计算热点函数（`sum_list`/`total_price`/`word_score`/`nested_sum`/`sum_parsed`），`if __name__ == "__main__":` 里只负责调用和打印；cProfile 不把模块帧算作函数热点，字节码 trace 只包裹顶层 def，热构建稳定选到计算函数。bench 的未编译 Python 基线测量也读取 `module.DATA` 直接调用目标函数。
+  2. **`quiet` 运行选项**：`runner.run_script` 增加 `quiet: bool = False`，为 True 时子进程 stdout/stderr 重定向 `DEVNULL`；`bench.run_bench` 的冷/热执行传 `quiet=True`，避免样例打印污染报告。
+  3. **门禁零容忍语义**：`evaluate_gate` 的 `max_geomean_regression_pct` / `max_vs_c_regression_pct` 仅在 `None` 或负数时禁用，`0.0` 表示不允许任何回退（`floor = baseline`，带 `1e-12` 浮点容差）；其余门禁默认：`min_compile_coverage=0.6`、`max_fallback_rate=0.0`、`require_cache_hit/require_cache_written/require_verification/require_status_ok=True`。
+  4. **基线来源与比较口径**：`bench/baseline.json` 由真实完整运行报告复制并加 `kind="baseline"` 与 `DEFAULT_GATE` 生成，不手写数字；门禁比较几何平均加速比、编译覆盖率、回退率、缓存写入/命中/失效、验证一致、状态和样例集合，**不**比较冷/热启动绝对 ms（共享负载下噪声大），冷热启动数字仍完整写入报告用于观察。
+  5. **`bench/run_ci.sh`**：自动定位仓库与 Python（`PYTHON` 环境变量 > `.venv/bin/python` > `python3`），`PYTHONPATH` 指向 `python/src`，输出默认 `bench/last-report.json`（已加入 `.gitignore`），可被 `KEEL_BENCH_OUT` 覆盖，固定 `--suite bench --check bench/baseline.json` 并透传额外参数。
+- **代价/边界**：模块级 `DATA` 在每次冷/热启动时都会构造（真实脚本本来也会构造输入，冷热启动指标包含这部分开销）；`strings` 样例按设计不编译（字符串逐字符循环不在字节码白名单内），用它的 20% 覆盖缺口度量“不可编译写法保持解释执行并给出原因”；C 参考是各自独立的手写 harness（确定性输入、预热 3 次、31/21 次中位数、checksum），与 keel 内核的计时边界大体一致但非逐指令同构（例如 `business_rows` 是 SoA 数组访问，对应 keel 影子布局）；40% 回归容差用于吸收共享开发机噪声，不是性能目标。
+- **验证**：`tests/test_m6_regression.py` 11 条全绿；完整 5 样例 CI 运行门禁通过（编译覆盖率 80%、vs Python 几何平均 23.04x、vs C 已编译 0.99x、全部 0.58x、回退率 0、缓存写入 4/命中 4/失效 0）；详见 F028。
