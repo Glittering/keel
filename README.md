@@ -4,7 +4,7 @@
 
 写的时候是普通 Python；跑的时候自动进沙箱、按配额执行、热点自动变原生内核、失败自动退回；人只在异常和需要授权时出现。
 
-**状态（2026-12-24）：M1、M2 完成** —— `keel run` 在默认沙箱与配额下运行普通 Python，产出 `runs.jsonl` 运行记录与 `report.md` 热点报告；M2 自动识别数值归约热点（如 `hello_hotloop.py` 的 `dot`），生成并编译 C 原生内核、加严格守卫、实测输出一致且 ≥1.2x 加速后写入缓存，下次运行自动启用，守卫不匹配则回退 Python 并记录原因。M3（自动证据与验收）下一步，M4 仍是规划。详见 [docs/PLAN.md](docs/PLAN.md)。
+**状态（2026-12-25）：M1、M2、M3 完成** —— `keel run` 在默认沙箱与配额下运行普通 Python，产出 `runs.jsonl` 运行记录与 `report.md` 热点报告；M2 自动识别数值归约热点（如 `hello_hotloop.py` 的 `dot`），生成并编译 C 原生内核、加严格守卫、实测输出一致且 ≥1.2x 加速后写入缓存，下次运行自动启用，守卫不匹配则回退 Python 并记录原因；M3 的 `keel evidence` 把已有测试（unittest/pytest）、差分、fuzz/守卫与同机基准汇总成完整的 `EvidenceBundle` JSON 与 markdown 摘要并给出 `pass` / `fail` / `insufficient_evidence` 判决，`keel manifest` 记录测试文件哈希以拦截对测试的削弱。M4（Agent 闭环）仍是规划。详见 [docs/PLAN.md](docs/PLAN.md)。
 
 ---
 
@@ -65,7 +65,7 @@
    - 授权后：白名单内的低风险改动才自动合
 ```
 
-## 快速开始（M1–M2）
+## 快速开始（M1–M3）
 
 ```sh
 python3.13 -m venv .venv
@@ -83,6 +83,16 @@ python3.13 -m venv .venv
 # 无限循环：墙钟 1.2s 到点被杀，exit 137，timeout: true
 .venv/bin/keel run examples/infinite_loop.py --out .keel-out --wall-ms 1200
 
+# 测试保护：记录已有测试文件哈希；之后任何改动/删除会被 evidence 拒绝
+.venv/bin/keel manifest path/to/tests --out .keel-test-manifest.json
+
+# 自动证据与验收：已有测试 + 差分 + fuzz/守卫 + 同机基准（含手动基准误差校验）
+# 默认使用已缓存的内核；也可 --kernel FILE 或 --candidate FILE 评估补丁
+.venv/bin/keel evidence examples/hello_hotloop.py \
+  --tests path/to/tests --test-manifest .keel-test-manifest.json --out .keel-out
+# 写出 .keel-out/evidence.json 与 evidence.md 并打印 markdown
+# 退出码：pass=0，fail=1，用法/输入错误=2，insufficient_evidence=3
+
 # 测试（标准库 unittest，无第三方依赖；优化示例需 numpy）
 .venv/bin/python -m unittest discover -s tests -v
 ```
@@ -96,22 +106,24 @@ python3.13 -m venv .venv
 
 管理员/平台配额覆盖：`--wall-ms` / `--cpu-ms` / `--mem-mb`（默认 30000 ms / 10000 ms / 512 MB）。这是平台策略覆盖，不是开发者写在代码里的合同；非法值启动前拒绝（退出码 2）。
 
-安全边界：沙箱强度显式记录并展示——macOS `partial`（`sandbox-exec`）；Linux `full`（`bwrap` 命令构造已实现，尚未在 Linux 实机验证）；无沙箱后端时 `none` + 警告。优化器父进程只做 AST 分析与编译，不执行用户代码、不改源文件；验证与基准在独立沙箱子进程内运行。
+安全边界：沙箱强度显式记录并展示——macOS `partial`（`sandbox-exec`）；Linux `full`（`bwrap` 命令构造已实现，尚未在 Linux 实机验证）；无沙箱后端时 `none` + 警告。优化器父进程只做 AST 分析与编译，不执行用户代码、不改源文件；验证、基准与证据评估（差分/fuzz/守卫/测试）都在独立沙箱子进程内运行。
+
+`keel evidence` 的证据规则：测试在沙箱子进程用 unittest（有 pytest 标记且已安装 pytest 时用 pytest）运行；测试保护清单中的文件被修改或删除时直接 `rejected`、不计入通过数；内核候选需通过解释路径 vs 内核的 3 组差分、12 组 fuzz + 守卫正反例、同机中位基准（默认阈值 1.2x）与独立手动基准误差 ≤15%；补丁候选需通过基线 vs 候选的差分与 fuzz（基准不适用）。任一硬失败为 `fail`，证据缺失/未完成为 `insufficient_evidence`，全部通过才 `pass`。
 
 ## 文档
 
 - [docs/VISION.md](docs/VISION.md) —— 第一性原理、定位与取舍
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 系统架构、组件、数据对象、运行时序
 - [docs/PLAN.md](docs/PLAN.md) —— 里程碑、范围、验收标准、风险
-- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D017）
+- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D019）
 - `task_plan.md` / `findings.md` / `progress.md` —— 执行工作记忆、实测发现与执行日志
 
 ## 仓库结构
 
 ```text
 keel/
-├── python/src/keel/     # CLI、策略、沙箱、runner、观察、优化器/内核/守卫/缓存/验证、记录与报告
-├── tests/               # 标准库 unittest（49 条：单元 + 集成 + fixtures）
+├── python/src/keel/     # CLI、策略、沙箱、runner、观察、优化器/内核/守卫/缓存/验证、证据与验收、记录与报告
+├── tests/               # 标准库 unittest（73 条：单元 + 集成 + 证据流 + fixtures）
 ├── examples/            # hello_hotloop.py、infinite_loop.py
 ├── runtime/             # Go daemon 占位（M2 评估后不抽离，见 D016）
 ├── skills/              # Agent Skill 占位（M4 起）
@@ -120,7 +132,7 @@ keel/
 
 ## 下一步
 
-M1（安全运行与观察）与 M2（自适应原生加速）已完成并验证。按 [docs/PLAN.md](docs/PLAN.md) 进入 **M3（自动证据与验收）**：接入已有测试套件、新旧版本差分、fuzz、证据包 `EvidenceBundle` 与 `verdict`。
+M1（安全运行与观察）、M2（自适应原生加速）与 M3（自动证据与验收）已完成并验证。按 [docs/PLAN.md](docs/PLAN.md) 下一步进入 **M4（Agent 闭环）**：报告 → Agent 诊断/补丁/PR → 三档权限 → Skill，所有 Agent 产物必须带证据包与审计日志。
 
 ## License
 

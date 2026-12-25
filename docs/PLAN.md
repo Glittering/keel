@@ -1,6 +1,6 @@
 # Keel 规划
 
-> 状态（2026-12-24）：**M0 骨架完成（发布前事项待办）→ M1 安全运行与观察完成 → M2 自适应原生加速完成 → 下一步 M3**。
+> 状态（2026-12-25）：**M0 骨架完成（发布前事项待办）→ M1 安全运行与观察完成 → M2 自适应原生加速完成 → M3 自动证据与验收完成 → 下一步 M4**。
 > 执行记录与测试证据见 `progress.md` / `findings.md`；测试代号见 `tests/`。
 
 ## 里程碑总览
@@ -10,7 +10,7 @@
 | M0 | 规划与骨架 | 文档、CLI 骨架、示例 | 完成（LICENSE/PyPI 名发布前再定） |
 | M1 | 安全运行与观察 | `keel run` 沙箱 + 配额 + 运行记录 + 热点报告 | **完成**（26 条测试通过） |
 | M2 | 自适应原生加速 | 热点特化 → 原生内核 → 守卫 → 回退 → 缓存 → 基准 | **完成**（49 条测试通过） |
-| M3 | 自动证据与验收 | 测试套件接入、差分、fuzz、证据包与 verdict | 下一步 |
+| M3 | 自动证据与验收 | 测试套件接入、差分、fuzz、证据包与 verdict | **完成**（73 条测试通过） |
 | M4 | Agent 闭环 | 报告 → Agent 诊断/补丁/PR → 三档权限 → Skill | 未开始 |
 | 以后 | 可选扩展 | C/Rust/Triton 后端、形式合同/证明插件、类型子集 DSL、自有 IR | — |
 
@@ -91,9 +91,9 @@
 4. [x] 不支持的代码（如动态属性操作）自动保持解释执行，报告写明原因：
    - 证据：`tests/test_m2_integration.py::test_dynamic_attribute_stays_interpreted_with_reason`（`not_supported`，原因含 `attribute`/`interpreted`，无缓存条目）；`tests/test_optimizer_analysis.py` 4 条。
 5. [x] 优化后整体运行时间不高于基线（编译开销计入缓存后摊薄）：
-   - 证据：`tests/test_m2_integration.py::test_overall_warm_run_not_slower_than_baseline`（3 次冷基线 vs 3 次热缓存子进程 wall 中位数）；手工实测热运行 ~80.8–84.5ms ≤ 冷观察 ~101.1ms（F011）。
+   - 证据：`tests/test_m2_integration.py::test_overall_warm_run_not_slower_than_baseline`（交替 5 次冷基线 vs 5 次热缓存子进程 CPU 时间中位数；F013 将易受共享机器调度噪声影响的 wall 改为 rusage CPU 时间）；手工实测热运行 wall ~80.8–84.5ms ≤ 冷观察 ~101.1ms（F011），热 CPU 中位 ~77–87ms ≤ 冷基线 ~91–100ms。
 
-测试命令：`.venv/bin/python -m unittest discover -s tests -v`（49 条通过，约 16s）。
+测试命令：`.venv/bin/python -m unittest discover -s tests -v`（M2 完成时 49 条通过，约 16s；含 M3 后全量 73 条）。
 
 **风险/局限**：
 - 原生后端只覆盖 MVP 受限数值归约子集（1–2 个 float64 1-D 连续数组、`zip`/单数组循环、`+`/`-`/`*`、float 累加器）；其他代码保持解释执行。
@@ -120,10 +120,23 @@
 不做：形式合同、定理证明、覆盖率强门禁。
 
 **验收**：
-1. 对任一候选补丁/内核，能生成完整 `EvidenceBundle` JSON 与 markdown 摘要；
-2. 人为制造一个输出不一致的内核 → 差分捕获 → verdict 为 fail；
-3. 人为削弱测试 → 被测试保护规则标记，不参与判定或直接拒绝；
-4. 报告中的加速比与手动基准误差在可接受范围（如 ±15%）。
+1. [x] 对任一候选补丁/内核，能生成完整 `EvidenceBundle` JSON 与 markdown 摘要：
+   - 证据：`tests/test_evidence_bundle.py`（6 条）、`tests/test_evidence_flow.py::test_cli_manifest_and_passing_kernel_evidence`、`test_cli_patch_candidate_pass_and_fail`；实测 `keel evidence` 写出 `evidence.json` + `evidence.md`（F012）。
+2. [x] 人为制造一个输出不一致的内核 → 差分捕获 → verdict 为 fail：
+   - 证据：`tests/test_evidence_evaluation.py::test_wrong_kernel_is_caught_by_differential`、`test_fuzz_catches_boundary_only_wrong_kernel`、`tests/test_evidence_flow.py::test_cli_wrong_kernel_evidence_fails`；实测恒返回 42 的 C 内核被 3/3 差分与 fuzz 捕获，verdict `fail`（F012）。
+3. [x] 人为削弱测试 → 被测试保护规则标记，不参与判定或直接拒绝：
+   - 证据：`tests/test_evidence_tests.py::test_modified_test_file_is_rejected_by_protection`、`test_deleted_test_file_is_rejected_by_protection`、`tests/test_evidence_flow.py::test_cli_modified_tests_rejected`；清单哈希变化 → `rejected`、`protected=false`、文件名进入 reasons（F012）。
+4. [x] 报告中的加速比与手动基准误差在可接受范围（如 ±15%）：
+   - 证据：`tests/test_evidence_evaluation.py::test_good_kernel_passes_differential_fuzz_guard_and_benchmark`（独立计时复测误差 ≤15%）；实测报告 111.67x vs 手动 116.80x，误差 4.39%（F012）。
+
+测试命令：`.venv/bin/python -m unittest discover -s tests -v`（73 条通过，约 16s）。
+
+**风险/局限**：
+- 差分/fuzz 输入生成当前仅支持 1-D 形状；更高维候选会得到评估错误并判 `insufficient_evidence`，不误判 `fail`。
+- fuzz 是固定 12 组有限组合（边界长度 + 值模式）+ 5 组守卫正反例，不是覆盖率门禁。
+- 测试保护只覆盖显式测试目录内的文件（清单哈希）；目录外配置/依赖改动不在保护范围。
+- 当前环境未安装 pytest：pytest 输出解析与运行器选择仅以合成输出 + mock 验证，未实机执行；Linux bwrap 沙箱同样待实机验证。
+- 内核候选会启动测试与评估两个沙箱子进程；CLI 实测约 0.5s/次（含 7 次基准 + 9 次手动校验），不追求极低延迟，热路径不受影响。
 
 ---
 

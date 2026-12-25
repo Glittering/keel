@@ -5,15 +5,14 @@
 
 ## 当前目标
 
-**M2 已完成（2026-12-24）**；下一个里程碑：**M3（自动证据与验收）**。
+**M3 已完成（2026-12-25）**；下一个里程碑：**M4（Agent 闭环）**。
 
-M2 验收结果（docs/PLAN.md，全部通过）：
-1. [x] `hello_hotloop.py` 循环同机稳定 ≥3x 加速且输出一致（实测 ~103–113x，3 组输入 `outputs_equal`）；
-2. [x] dtype/形状/非连续/list 输入守卫失败 → Python 回退，结果正确并记录原因；
-3. [x] 删除缓存或更换硬件指纹后自动重建（key 随指纹变化，旧条目保留）；
-4. [x] `dynamic_attr.py` 等不支持代码保持解释执行，报告写明原因；
-5. [x] 缓存热运行整体子进程 wall（~81–85ms）不高于基线观察运行（~101ms），编译/基准只付一次。
-- 测试：49/49 通过（`.venv/bin/python -m unittest discover -s tests -v`）。
+M3 验收结果（docs/PLAN.md，全部通过）：
+1. [x] 任一候选补丁/内核生成完整 `EvidenceBundle` JSON 与 markdown 摘要（`evidence.json` + `evidence.md`；6 条 bundle + 6 条 flow 测试；F012）；
+2. [x] 伪造错误输出内核（恒返回 42）→ 差分 3/3 捕获 + fuzz 12/12 → verdict `fail`（退出码 1）；
+3. [x] 削弱测试（改断言/删除测试文件）→ 清单哈希保护 `rejected`、`protected=false`、文件名进入 reasons，不参与判定；
+4. [x] 报告加速比 vs 手动基准误差在 ±15% 内：实测报告 111.67x vs 手动 116.80x，误差 4.39%。
+- 测试：73/73 通过（`.venv/bin/python -m unittest discover -s tests -v`，约 16.2s）。
 
 ## 工作协议
 
@@ -37,14 +36,21 @@ M2 验收结果（docs/PLAN.md，全部通过）：
 - [x] **S2 特化内核 + 守卫 + 回退**：clang/LLVM AOT 编译数值归约（`dot` 类）为原生内核 + ctypes；入口守卫 dtype/形状/连续性；失败/不支持走原 Python；测试先行。
 - [x] **S3 实测基准与缓存**：同机同输入新旧输出一致 + 加速比阈值 ≥1.2x；按 code_hash/类型形状/平台/硬件指纹缓存与失效重建；验收 5 条（#5 整体时间）。证据 F011。
 
+## M3 切片（完成）
+
+- [x] **S1 证据核心**：`EvidenceBundle` 构造/确定性 `bundle_id`、`compute_verdict`（fail/insufficient_evidence/pass 规则）、markdown 渲染与原因列表；测试先行 `tests/test_evidence_bundle.py`（6 条）。
+- [x] **S2 测试保护与运行**：`keel manifest` 哈希清单；修改/删除受保护测试 → `rejected`（不计入通过数），新增测试只记 `added_tests`；unittest/pytest 发现与解析；沙箱子进程运行测试；`tests/test_evidence_tests.py`（8 条）。
+- [x] **S3 沙箱评估**：`_evidence_child.py` 差分（解释 vs 内核 3 组；基线 vs 补丁 3 组）、fuzz 12 组 + 守卫正反例 5 组、同机交替中位基准（7 次，阈值 1.2x）+ 独立手动基准（9 次，误差 ≤15%）、基准不适用补丁；`tests/test_evidence_evaluation.py`（4 条）。
+- [x] **S4 高层与 CLI**：`build_evidence`（缓存内核自动查找、错误处理、证据缺失判 insufficient_evidence）、`keel evidence` / `keel manifest` 端到端；`tests/test_evidence_flow.py`（6 条）；记录 D018/F012，更新文档，版本 0.3.0。
+
 ## 阶段状态
 
 - M0：完成（发布前 LICENSE/PyPI 名待办）
 - M1：**完成**（26/26 测试；五条验收通过）
 - M2：**完成**（49/49 测试；五条验收通过；版本 0.2.0）
-- M3：下一步（未开始）
-- M4：未开始
+- M3：**完成**（73/73 测试；四条验收通过；版本 0.3.0；D018/F012）
+- M4：下一步（未开始）
 
 ## Errors Encountered
 
-记录在 `progress.md` 日志；关键失败与修正：F001 样例热点偏差、F002 macOS RLIMIT_AS/DATA 不可用、F005 嵌套 sandbox-exec 不可用。
+记录在 `progress.md` 日志；关键失败与修正：F001 样例热点偏差、F002 macOS RLIMIT_AS/DATA 不可用、F005 嵌套 sandbox-exec 不可用、F013 M2 验收 #5 测试 wall 噪声（D019 改交替采样 CPU 时间）。

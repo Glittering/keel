@@ -109,3 +109,33 @@
 - 验证器伪造内核（返回常数 42.0）：在子进程对比 3 组确定性输入时检出 `output_mismatch`，不写缓存（测试覆盖）。
 - 测试：全量 **49/49 通过**（`.venv/bin/python -m unittest discover -s tests -v`，约 16.4s）；M1 26 条回归全部通过。
 - 实现要点：`cache.py`（确定性 32-hex key、原子落盘 `pending`→`verified`、失效校验）；`_verify.py`（父进程仅准备配置，子进程沙箱内 `runpy` 加载函数、比对输出并用中位数计时，阈值 1.2x、5 次交替重复、3 组输入）；`optflow.py`（冷/热运行编排）；`_bootstrap.py`（AST 内存注入观察/守卫包装，不改源文件，过滤 Keel 包自身帧）；`runtime_opt.py`（懒加载 numpy/ctypes，保持热路径轻量）；`report.py`（Optimization 段与摘要）。
+
+### F012 M3 端到端实测与验收证据（2026-12-25）
+
+- 环境：macOS 27（arm64），Python 3.13.15（`.venv`），`/usr/bin/cc`（Apple clang），`numpy==2.5.5`；`pytest` **未安装**（仅以合成输出/`mock.patch.object(evidence, "pytest_available", return_value=True)` 覆盖解析与运行器选择）。
+- **验收 #1 / #4（完整证据包 + 手动基准误差）**：临时 `KEEL_CACHE_DIR` 先 `keel run examples/hello_hotloop.py` 冷准备，再 `keel manifest` 记录 2 条示例测试，`keel evidence examples/hello_hotloop.py --tests ... --test-manifest ... --out ...`：
+  - 退出码 0，verdict `pass`，reasons `[]`，bundle_id `e_83193e46fce3`；写出 `evidence.json` + `evidence.md`（1931 字节）；CLI wall 约 **0.50s**（`/usr/bin/time -p real`）。
+  - tests：`status=pass, runner=unittest, total=2, passed=2, failed=0, protected=true`；
+  - differential：`oracle=interpreted_python_vs_kernel, cases=3, mismatches=0, status=pass`；
+  - fuzz：`cases=12, mismatches=0, crashes=0, guard_cases=5, guard_rejections=4, guard_failures=0, status=pass`；fallback 原因：`arg0: dtype float32 != float64`、`arg0: shape (199999,) != (200000,)`、`arg0: not contiguous`、`arg0: type list != numpy.ndarray` 各 1 次；
+  - bench：`reps=7, baseline=13.33125ms, candidate=0.119386ms, speedup=111.6656x, threshold=1.2, accepted=true, status=pass`；
+  - manual：`reps=9, baseline=13.257541ms, candidate=0.11351ms, speedup=116.7959x, relative_error_pct=4.393% ≤ 15%, within_tolerance=true`（独立新数组/单独重复，满足验收 #4）。
+- **验收 #2（错误输出内核 → 差分捕获 → fail）**：手工 C 内核恒返回 42.0，作为 `--kernel` 评估：
+  - 退出码 1，verdict `fail`；tests 仍 `pass`；differential `status=fail, cases=3, mismatches=3`，首条 `mismatch: python=np.float64(886.2731646476327) kernel=42.0`；fuzz `status=fail, mismatches=12`；bench `status=fail`（跳过计时，accepted=false）；reasons 同时列出差分、fuzz、基准失败。
+- **验收 #3（削弱测试 → 保护拒绝）**：把 `test_sample.py` 两条 assert 改成 `assertTrue(True)` 后再次 `keel evidence`（同一清单）：
+  - 退出码 1，verdict `fail`；tests `status=rejected, protected=false, modified_tests=["test_sample.py"], total=0`；reasons：`test protection rejected: protected test files modified/missing: test_sample.py`；测试未执行、不计入通过数。
+- **补丁候选**（S3/S4 测试）：基线/候选相同 → `oracle=baseline_vs_candidate, pass`、bench `not_applicable`；候选 `x*y+1` → 差分/fuzz 捕获 `fail`；无需编译器缓存。
+- **证据不足**（S4 测试）：空测试目录 → `tests.status=no_tests`，内核其余检查通过，verdict `insufficient_evidence`，退出码 3；损坏 `--shapes` JSON / 空缓存无候选 → stderr 明确原因，退出码 2。
+- 测试：全量 **73/73 通过**（`.venv/bin/python -m unittest discover -s tests`，约 16.2s）；新增 M3 测试 6（bundle）+8（tests/protection/runner）+4（evaluation）+6（flow）=24 条。
+- 观察/局限：评估子进程出错时记 `error` 证据（判 insufficient_evidence 而非误判 fail）；当前 fuzz/差分仅 1-D 形状；中位数替代显式离群剔除；pytest 与 Linux 沙箱待实机验证。
+
+### F013 M3 收尾回归暴露 M2 验收 #5 测试的 wall 噪声（已修复测试）
+
+- 现象：M3 收尾全量回归时 `tests/test_m2_integration.py::test_overall_warm_run_not_slower_than_baseline`（原 3 次冷基线 + 3 次热缓存，比较子进程 `wall_ms` 中位数）偶发失败：
+  - 全量回归 1/9 次失败：warm 101.26ms > baseline 99.72ms（baseline `[113.95, 97.94, 99.72]`，warm `[97.02, 101.26, 107.96]`）；
+  - 单独重复 12 次失败 2 次：warm 111.02 > baseline 99.58（baseline `[95.59, 99.58, 99.7]`，warm `[107.45, 113.71, 111.02]`）；warm 167.94 > baseline 158.73（baseline `[114.3, 158.73, 194.41]`，warm `[165.8, 167.94, 168.24]`）。
+- 环境：共享 macOS 开发机（load avg ~3.0，浏览器/桌面 Agent 等持续活跃）；19 次全量尝试中仅此测试失败，M3 证据测试 8/8 轮通过、M2 集成 5/5 轮通过。
+- 定位：冷基线子进程 ~98–100ms，热缓存子进程快时 ~82–85ms、慢时 ~97–108ms（`applied` 且内核调用正常）；热运行净收益仅约 2–14ms（省下 Python `dot` 循环 ~13ms，但热子进程多付 `import ctypes` + dylib 加载 + 守卫包装），而单次 wall 在后台负载下可尖峰到 140–400ms。原测试 3+3 顺序采样且按 wall 中位数比较，容易被调度噪声翻转。
+- 尝试 1（仅改为交替 5+5 的 wall 中位数）：持续连跑 10 次仍失败 2 次（尖峰落在 warm 侧：warm 中位 169.88 vs baseline 134.1；194.22 vs 190.11），说明 wall 指标本身在共享负载下不稳定。
+- 实测 CPU 时间（`quota_used.cpu_ms`，`wait4` rusage user+sys）交替 5+5：baseline `[100.3, 100.0, 91.3, 97.3, 101.0]` vs warm `[87.0, 78.7, 79.1, 93.2, 87.2]` → 中位 100.0 vs 87.0；下一轮 baseline 中位 92.7 vs warm 77.2；4 轮中位差稳定在 ~13–14ms，受外部调度尖峰影响小。
+- 处理（D019）：测试改为交替 5 次冷基线/5 次热缓存，比较 `quota_used.cpu_ms` 中位数，仍要求 warm ≤ baseline；产品代码与阈值不变。验证：该测试在持续负载下单独 10/10 通过，全量套件连续 4/4 轮通过（73/73；负载下约 25s/轮）。

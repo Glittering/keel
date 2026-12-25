@@ -143,3 +143,11 @@
   - `cli.py`：`keel manifest TESTS_DIR [--out FILE]`（写 `keel.m3.test-manifest.v1` 清单）；`keel evidence SCRIPT [--out DIR] [--tests DIR] [--test-manifest FILE] [--kernel FILE | --candidate FILE] [--function NAME] [--line N] [--shapes JSON] [--cache-dir DIR] [--bench-reps N] [--manual-reps N] [--threshold X] [--seed N]`，写 `evidence.json` + `evidence.md` 并打印 markdown；退出码 pass=0 / fail=1 / 用法或输入错误=2 / insufficient_evidence=3。
 - 结果：S4 6/6 通过（约 6.5s）；全量 73/73 通过（约 16.2s）。
 - 下一步：记录 D018/F012（真实手动基准误差实测）、更新 README/ARCHITECTURE/PLAN/DECISIONS/version 0.3.0，提交 M3 完成。
+
+### M3 完成与收尾（2026-12-25）
+
+- 记录决策 D018（证据核心与沙箱评估子进程、确定性 bundle/verdict 规则、哈希清单测试保护、双通道基准误差校验、CLI 接口与退出码）；记录 F012：端到端实测 pass（speedup 111.67x vs 手动 116.80x，误差 4.39% ≤15%，CLI wall 约 0.50s）、伪造内核 42.0 被差分 3/3 与 fuzz 12/12 捕获判 fail、削弱测试被保护 `rejected` 判 fail、空测试 insufficient_evidence、补丁候选 pass/fail。
+- 回归中发现 F013：M2 已有验收 #5 测试 `test_overall_warm_run_not_slower_than_baseline` 在共享开发机负载下偶发失败（全量 1/9、单测 2/12）；定位为 3+3 顺序 wall 中位数被调度尖峰（140–400ms）翻转，热/冷子进程 net CPU 差 ~14ms 稳定。处理（D019）：测试改为交替 5+5、比较子进程 `quota_used.cpu_ms` 中位数，仍要求 warm ≤ baseline；产品代码不变；验证单测 10/10、全量 4/4 轮通过。
+- 文档更新：README、docs/ARCHITECTURE.md（2.3 证据层、3.2 EvidenceBundle/测试清单实际 schema、4.1 evidence 时序、仓库结构）、docs/PLAN.md（M3 验收勾选与局限、M2 #5 证据说明）、docs/DECISIONS.md（D018、D019）、task_plan.md（M3 切片与阶段状态）、findings.md（F012、F013）。
+- 版本：`keel-runtime` 0.2.0 → **0.3.0**（`python/pyproject.toml`、`keel.__version__`）；CLI STAGE 更新为 M3 完成；`keel status` 增加 evidence/manifest 用法提示。
+- 全量回归：**73/73 通过**，连续 4 轮通过（共享机器负载下约 25s/轮；轻载时约 16s）；提交后工作树干净。M3 四条验收全部满足；下一步 M4（Agent 闭环）。
