@@ -98,3 +98,12 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 
 - 目标：端到端可用性与性能补齐（S1–S8，v0.13.0/v0.14.0/v0.15.0）。纪律：每步测试先行、全量回归、真实基线/文档后再进入下一步；偏差须强证据并记录。
 - 步骤状态：S1 完成（端到端度量与真实工作负载，D036/F029）；S2 完成（业务行投影列与 watcher hub，D037/F030）；S3 完成（嵌套双循环位精确特化与小输入旁路，D038/F031）；S4 完成（常见写法覆盖：列表推导/zip/建议链路，D039/F032，测试 13 条全绿，全量 275→274 通过，唯一失败为已知 quota 环境问题）；S5 完成（字符串/文本循环：`str_iter_init/next`、`str_len`、`str_char`、单字符码点比较、ASCII 计数快路径与热启动瘦身，D040/F033，测试 10 条在 3.13.15 与 3.14 全绿，bench 5/5 覆盖率 100%，`strings` 81.43x vs Python、`text_clean` 端到端热 2.34x；全量 285→282，3 失败为已知 quota + 2 条 load 9–10 计时噪声，单测复跑通过）；S6 完成（`keel optimize` 多轮 AI 闭环：隔离缓存 baseline build、`KEEL_OPTIMIZE_CONTEXT/ROUND/OUT` 外部 Agent 契约、staging 缓存择优 + 每轮胜者快照、只安装最佳内核并清理同函数旧条目、prompt-only 零工作区/零缓存、`--json`；红测 `5969e7e`，`test_m7_optimize` 7/7，CLI+M5/M6 related 23/23，全量 292 条 290 通过 + 已知 quota + 1 条高负载计时噪声单独复跑通过；D041/F034）；S7 完成（启动剖析与 AOT 预编译缓存：`aot.py` manifest 导出/校验/加载，`run --aot/--profile-startup`、`build --aot`，`keel.m7.aot.v1`/`keel.m7.startup.v1`；红测 `7c07c09`，`test_m7_startup` 5/5，热 child wall 中位 101.4ms vs S1 238ms 降 57.4%，全量 297 条 295 通过 + 已知 quota + 高负载计时噪声单独复跑通过；D042/F035）；S8 完成（`keel doctor` JSON 自诊断、`platform_support.py` 平台编译选择、`.github/workflows/ci.yml` macOS/Ubuntu × 3.12/3.13/3.14 矩阵、README 支持矩阵/已知限制、版本统一 0.15.0、M7 总目标证据表；红测 `7dfb04f`，`test_m7_platform` 8 条 7 通过 + 1 条非 Linux 条件跳过；D043/F036）；**M7 全部完成（S1–S8，v0.15.0）**。
+
+
+## M8 计划（2026-12-25 敲定，D044）
+
+- 规划文件：`docs/PLAN_M8.md`（S1–S8，v0.16.0/v0.17.0/v0.18.0）。
+- 背景：v0.15.0 首次 GitHub Actions 矩阵 run `51810003860` 暴露 Linux/GCC OpenMP 编译失败（`#pragma omp simd` + 空初始化 for 循环）、Linux 沙箱/配额断言平台差异、启动性能绝对阈值跨机不可比；`mixed_io` 1.33x 未达 1.5x；负载集仅 5 个；AOT/optimize 仍需手工配置。
+- 阶段：M8-P0（S1 GCC/Linux 编译兼容 → S2 CI 测试可移植性与同机基准）→ M8-P1（S3 真实负载扩展 → S4 跨函数内联 → S5 过滤聚合/自动列式与批量 I/O）→ M8-P2（S6 AOT 自动发现与冷启动 → S7 optimize 一键化 → S8 发布 v0.18.0）。
+- 纪律：每步测试先行、红测提交、实现、全量回归、真实基线/文档、本地提交；强证据调整必须按 PLAN_M8 第 5 节记录 D/F。
+- 当前进度：**S1 待开始**。
