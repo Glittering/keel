@@ -113,35 +113,40 @@ class M2IntegrationTests(unittest.TestCase):
         # Acceptance #5: compile/benchmark cost is paid once while preparing
         # the cache; cached runs execute the script once and do not cost more
         # than the baseline run.
-        baseline_walls = []
-        for index in range(3):
-            out = self.tmp / f"base-{index}"
-            env = {"KEEL_CACHE_DIR": str(self.tmp / f"base-cache-{index}")}
-            result = self._run("examples/hello_hotloop.py", out, extra_env=env)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            rec = self._record(out)
-            self.assertEqual(rec["optimization"]["status"], "prepared")
-            baseline_walls.append(rec["quota_used"]["wall_ms"])
+        samples = 5
+        baseline_cpu = []
+        warm_cpu = []
 
-        # Prepare one cache entry, then measure warm cached runs.
+        # Prepare one cache entry, then interleave fresh-cache baseline runs
+        # with warm cached runs. F013: wall time on a shared/loaded machine can
+        # spike 3-4x from scheduler noise on either side, while child CPU time
+        # (rusage, recorded in the same RunRecord) is stable and directly
+        # measures the executed work this acceptance criterion is about.
         warm_setup = self._run("examples/hello_hotloop.py", self.tmp / "warm-setup")
         self.assertEqual(warm_setup.returncode, 0, warm_setup.stdout + warm_setup.stderr)
-        warm_walls = []
-        for index in range(3):
-            out = self.tmp / f"warm-{index}"
-            result = self._run("examples/hello_hotloop.py", out)
+        for index in range(samples):
+            base_out = self.tmp / f"base-{index}"
+            base_env = {"KEEL_CACHE_DIR": str(self.tmp / f"base-cache-{index}")}
+            result = self._run("examples/hello_hotloop.py", base_out, extra_env=base_env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            rec = self._record(out)
-            self.assertEqual(rec["optimization"]["status"], "applied")
-            warm_walls.append(rec["quota_used"]["wall_ms"])
+            rec = self._record(base_out)
+            self.assertEqual(rec["optimization"]["status"], "prepared")
+            baseline_cpu.append(rec["quota_used"]["cpu_ms"])
 
-        base_median = statistics.median(baseline_walls)
-        warm_median = statistics.median(warm_walls)
+            warm_out = self.tmp / f"warm-{index}"
+            result = self._run("examples/hello_hotloop.py", warm_out)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rec = self._record(warm_out)
+            self.assertEqual(rec["optimization"]["status"], "applied")
+            warm_cpu.append(rec["quota_used"]["cpu_ms"])
+
+        base_median = statistics.median(baseline_cpu)
+        warm_median = statistics.median(warm_cpu)
         self.assertLessEqual(
             warm_median,
             base_median,
-            f"warm {warm_median}ms > baseline {base_median}ms "
-            f"(baseline={baseline_walls}, warm={warm_walls})",
+            f"warm cpu {warm_median}ms > baseline {base_median}ms "
+            f"(baseline={baseline_cpu}, warm={warm_cpu})",
         )
 
     def test_guard_falls_back_for_dtype_shape_noncontiguous_and_list(self):
