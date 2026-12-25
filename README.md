@@ -4,7 +4,7 @@
 
 写的时候是普通 Python；`keel build` 摸底并预编译，`keel run` 直接跑（自动命中内核）；不符合条件的自动退回纯 Python，结果永远一致。
 
-**状态（2026-12-25）：M5 三阶段全部完成（v0.8.0）** —— 主命令仍只有两条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）与 `keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）。`keel build <script> --fix` 会生成给外部编码 Agent 的现成提示词；加 `--agent-cmd "<命令>"` 即把 Agent 提案送进「校验 → 隔离分支 → 证据 → PR/白名单合并」闭环（Keel 自身不联网、不内置模型）；`--auto` 仅对白名单低风险改动自动合并并记录回滚。可自动编译的写法覆盖索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
+**状态（2026-12-25）：M6-P0 字节码特化引擎最小闭环完成（v0.9.0）** —— 主命令仍只有两条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）与 `keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）。除 M5 的 numpy 数值模式外，**普通 Python 的 list 循环（如 `for x in xs: total += x * x`）现在也会在 `keel build`/首次 `keel run` 时被字节码追踪、特化成原生 C 内核并缓存**，热启动直接命中缓存；类型/元素/溢出不符时守卫自动回退纯 Python 并把原因写进报告。M6 后续计划（控制流扩展、IR 优化、容器布局、向量化并行、AI 优化闭环）见 [docs/PLAN_M6.md](docs/PLAN_M6.md)。`keel build <script> --fix` 会生成给外部编码 Agent 的现成提示词；加 `--agent-cmd "<命令>"` 即把 Agent 提案送进「校验 → 隔离分支 → 证据 → PR/白名单合并」闭环（Keel 自身不联网、不内置模型）；`--auto` 仅对白名单低风险改动自动合并并记录回滚。可自动编译的写法覆盖索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
 
 ---
 
@@ -65,7 +65,7 @@
    - 授权后：白名单内的低风险改动才自动合
 ```
 
-## 快速开始（v0.8.0）
+## 快速开始（v0.9.0）
 
 ```sh
 python3.13 -m venv .venv
@@ -164,7 +164,7 @@ keel/
 
 ## 下一步
 
-M0–M4 已完成；M5 三阶段全部完成：P0 体验收口（v0.6.0）、P1 真加速（v0.7.0）、P2 AI 闭环产品化（v0.8.0：`keel build --fix [--agent-cmd ...] [--auto]`）。下一步方向见 [docs/PLAN_M5.md](docs/PLAN_M5.md) 与 [docs/DECISIONS.md](docs/DECISIONS.md)。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
+M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6-P0 字节码特化最小闭环完成（v0.9.0：纯 Python list 循环自动特化为 `bytecode-c` 内核，守卫失败回退，报告给出不加速类别）。下一步为 M6-P1（S5 控制流扩展、S6 IR 优化 pass），见 [docs/PLAN_M6.md](docs/PLAN_M6.md) 与 [docs/DECISIONS.md](docs/DECISIONS.md)。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
 
 ## License
 
