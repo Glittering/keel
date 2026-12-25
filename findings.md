@@ -224,3 +224,9 @@
   - 不加速三类新原因（build 端到端）：`total_bits`（循环里 `x.bit_length()`）→ `unsupported opcode LOAD_ATTR` / 类别 `unsupported_bytecode`；`acc([1, 2.5])` 混合元素 → `unstable type` / 类别 `unstable_type`；6000 句直线函数（>20000 事件无循环）→ `trace truncated ... before a complete loop was observed` / 类别 `trace_truncated`。
 - 边界（与 S4 计划一致）：单函数最多 4 个位置参数；只接受 exact list/tuple 元素为 exact float/int/bool（逐元素守卫失败即整次回退）；kwargs/默认值/*args/生成器类函数不做字节码追踪；每次冷运行最多追踪 6 个顶层函数；循环体单次执行超过 20000 事件仍会被判 trace_truncated；一次 build 仍只编译耗时最高的一个热点；未做向量化/并行/IR 优化（S6–S8 范围）。
 - 测试：`tests/test_m6_runtime.py` 7 条全绿；全量 **167 条 → 166 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+
+## F022：v0.9.0 发布冒烟 —— Python 3.14 新操作码暂未覆盖
+
+- PyPI 发布 `keel-rt 0.9.0` 后，用本机默认 `python3`（3.14.7）建全新 venv 安装冒烟：`keel --version` 为 0.9.0；`keel build` 200000 元素 `sum_sq` list 循环时输出正确结果 `164175000.0`，但报告为「没加速」：`unsupported opcode LOAD_FAST_BORROW at offset 6`（3.14 把部分 `LOAD_FAST` 换成 `LOAD_FAST_BORROW` / `LOAD_FAST_BORROW_LOAD_FAST_BORROW` 等新操作码），自动保持解释执行并给出中文原因，不产生错误结果。
+- 用 `.venv`（Python 3.13.15）从 PyPI wheel 安装同样脚本：`keel build` → `已加速 1 个：sum_sq 加速 13.4x`、热 `keel run` 命中缓存并输出一致结果。说明 0.9.0 的字节码 JIT 在 3.13 实测通过；3.14 为**安全降级但未加速**，需要把 3.14 的借用加载类操作码（以及后续测试覆盖）加入 S1/S2 白名单后再宣称支持；S1 验收原文即注明“3.10+ 可用（3.13 实测）”。
+- 处理：不热改已发布版本；记入 M6 后续兼容 backlog，S5（控制流扩展）时一并加 3.14 字节码兼容测试与白名单。
