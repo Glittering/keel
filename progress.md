@@ -238,3 +238,12 @@
 - 2026-12-25 M8 计划敲定（D044，`docs/PLAN_M8.md`，S1–S8 / v0.16.0–v0.18.0）：基于 v0.15.0 首次 GitHub Actions 实机 run `51810003860` 的证据——Ubuntu GCC 15 在 `-fopenmp` 下对 `#pragma omp simd` 后的 `for (; _i + 3 < end; _i += 4)` 报错（内核编译失败引发 30 failures/25 errors）、Linux bwrap 拒绝错误类型与测试断言不符、Ubuntu runner 启动中位 341.7ms 超绝对阈值、`mixed_io` 1.33x/冷启动 0.37x/负载仅 5 个、AOT 与 `keel optimize` 仍需手工配置——制定 M8 三阶段计划：P0 跨平台修复与 CI 实机全绿（S1 GCC/Linux/OpenMP 编译兼容、S2 CI 测试可移植性与同机基准），P1 端到端性能与真实负载（S3 扩展 call_chain/group_filter/io_batch、S4 跨函数内联、S5 过滤聚合/自动列式与批量 I/O），P2 冷启动与 AI 一键化及发布（S6 AOT 自动发现与冷启动、S7 optimize 一键化与改写闭环、S8 收尾/发布 v0.18.0）。每步测试先行；强证据调整规则见 PLAN_M8 第 5 节。当前 S1 待开始。
 
 - 2026-12-25 M8-S1（Linux/GCC/OpenMP 编译兼容）：红测 `tests/test_m8_platform_compile.py`（4 条，3 失败/1 skip）→ 实现 `bytecode_codegen.py` canonical 循环（`for (_i = start; _i + 3 < end; _i += 4)`、`for (_j = 0; _j + 3 < _len; _j += 4)`、prelude `for (j = 0; j < n; j++)`）。本机 3 通过 + 1 GNU gcc skip（日志 `/tmp/keel_m8_s1_run1.log`）；相关 57 条中 2 条共享机计时噪声失败；全量 `/tmp/keel_m8_s1_full.log` 309 条 → 307 通过、1 skip、2 失败（已知 quota + evidence 计时噪声，`/tmp/keel_m8_s1_retry.log`）；D045/F037。待推送触发 Ubuntu CI 验证 GCC 真编译。
+
+## M8-S1 完成（2026-12-25）
+- 红测 + 两次实现迭代（首次 `for (;` 去空初始化；GCC 仍报 `invalid controlling predicate`；最终 4-lane 谓词改为 canonical `_i < end - 3` / `_j < _len - 3` 并保留 `#pragma omp simd`）。
+- Ubuntu CI run `51814097058`：`grep -c "error:" = 0`；`test_m8_platform_compile` 与 `test_m6_vector.VectorAnalysisTests` 均不在失败列表；真 GCC 编译用例通过。剩余 Linux 可移植性失败进入 S2。
+
+## M8-S2 实现（2026-12-25，待 CI 验证）
+- 红测 `5324a04`：拒绝解析器、组 RSS/CPU 兜底、启动同机标定、CI doctor 步骤；实现 `ca0bb39`。
+- 本地：`test_m8_ci_portability` 8/8、`test_quotas` 4/4、`test_isolation` 3/3、`StartupPerformanceTests` 通过；`keel doctor` `ok=true`。
+- 发现并处理：SQLite? 无。Python 3.14 PEP709 列表推导导致 BytecodeRepo 热点选中 `main` 且 IR 报 LOAD_FAST_AND_CLEAR；fixture 改等价常量列表，生产仍如实拒绝不支持 opcode。

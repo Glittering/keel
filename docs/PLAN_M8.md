@@ -54,6 +54,8 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 ### S2 CI 矩阵测试可移植性与同机基准口径（`tests/test_isolation.py`/`tests/test_quotas.py`/`tests/test_m7_startup.py`/`runner.py`/`sandbox.py`；`tests/test_m8_ci_portability.py`）
 
+- **状态：实现完成，待远端 CI 六矩阵验证（2026-12-25）** —— 红测 `5324a04`（`tests/test_m8_ci_portability.py`、helpers 解析器、isolation 接入、启动标定、fixture 去 PEP709 推导）；实现 `ca0bb39`（runner 组 RSS/CPU 兜底+包装信号、ci doctor 步骤）；本地相关 15 条通过；D046/F038。
+
 - **先写测试**：
   1. 沙箱拒绝断言平台化：新增 `test_m8_ci_portability.py` 验证拒绝输出解析器接受 macOS `*_DENIED:PermissionError` 与 Linux bwrap `*_DENIED:OSError:30`/`*_DENIED:ConnectionRefusedError`（仅当 sandbox strength 为 `partial/full` 且无 `*_ALLOWED`/无文件创建/无连接接受），继续严格拒绝 `ALLOWED` 或成功创建文件；更新 `tests/test_isolation.py` 用该解析器，不删除拒绝验证。
   2. 配额测试环境探测：对 `test_cpu_quota_kills_and_marks_cpu_limit` / `test_memory_quota_kills_and_marks_memory_limit`，先在当前环境探测 `RLIMIT_CPU`/`RLIMIT_AS` 是否实际生效；若生效但产品记录错误（如 Linux bwrap 下 reason 丢失），先作为产品 bug 修（测试保持严格）；只有宿主内核/沙箱明确不支持时，测试用 `skipTest` 并打印环境探测证据（D/F 记录），不允许改成宽松 `assertTrue(reason in (...))` 蒙混。
