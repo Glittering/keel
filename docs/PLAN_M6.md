@@ -1,0 +1,124 @@
+# M6：字节码特化引擎（Bytecode Specialization JIT）
+
+> 状态：**计划已敲定（2026-12-25）；S1、S2 完成，S3 待实施**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 勾选记录**；除记录在案的强证据调整外，严格按本计划推进，不扩范围、不跳步。
+
+## 0. 一句话目标
+
+把普通 Python 函数的热点**从字节码层**观察、特化、下沉成原生机器码：写的时候仍是普通 Python，跑的时候热点按观测到的类型/容器布局变成无装箱的 C 循环，守卫失败立即回退解释执行；由此把覆盖面和性能都推到"追平/超过朴素 C"。
+
+## 1. 第一性原理（为什么押字节码，为什么 AI 更适合做）
+
+执行时间 ≈ 指令数 × 每指令周期 ÷ 并行度 + 固定开销。CPython 的四笔税：解释调度、对象装箱、动态派发、数据布局。
+
+**字节码是 Python 语义与机器码之间唯一的收敛点**：
+
+1. 源码写法千变万化，字节码只有约 100 个操作码；分析字节码而不是 AST，不会被语法糖/格式/变量名干扰，也更接近真实执行成本；
+2. CPython 3.11+ 的自适应解释器已经在字节码上做局部特化（`BINARY_OP_ADD_FLOAT` 等），证明"按观测类型特化字节码"语义可行；但它仍逐条 dispatch、仍装箱。把同一套特化推到"整函数编译成无装箱原生循环 + 守卫"，就是数量级的差距；
+3. 热点执行轨迹给出的是**动态类型/容器/分支事实**，这是 C 编译器看不到的信息：按观测类型生成专用内核、按分支概率布局代码、按容器形状选布局，是 Python 方案**反超朴素 C** 的合法来源；
+4. AI 最适合干这件事：读字节码/IR/性能计数、生成特化规则、IR pass 与 C 代码、批量产出候选并用差分+基准验证——每一步都有客观 oracle（旧版本输出、随机差分、基准），不靠"AI 觉得对"。**LLM 依然不进入运行热路径**：它在离线/构建阶段产出规则或内核，运行时只有守卫和原生代码。
+
+## 2. 架构（在 Keel 现有 M1–M5 之上）
+
+```
+① 观察   bytecode_trace.py   字节码事件 + 类型反馈（LOOP 区域、每偏移观测类型、容器元素类型）
+② 翻译   bytecode_ir.py      字节码 CFG → 带类型的三地址 IR（keel.m6.ir.v1），逐 opcode 白名单
+③ 优化   bytecode_passes.py  IR 级优化：常量折叠、复写传播、LICM、边界检查外提、强度削减、循环展开
+④ 下沉   bytecode_codegen.py IR → C（无装箱局部变量，CPython C-API 读 list/tuple，int64 溢出检查）
+⑤ 守卫   runtime_opt / bytecode_opt  参数类型/容器类型/元素类型守卫，任何不满足 → 回退原 Python 函数
+⑥ 证据   _verify / evidence   随机差分 + 边界用例 + 守卫正反例 + 基准（≥1.2x 才启用）
+⑦ AI     fixer/agent（离线）  AI 读 trace+IR+性能计数，产出 IR 规则/内核/源代码改写，多候选自动基准选优
+```
+
+**不可动摇的约束**（继承 M1–M5）：零声明（不要求类型标注/合同）、语义不变（守卫失败回退，结果逐位/逐值一致）、每次优化有证据、可回滚、核心运行时只用标准库（`numpy` 仍只用于已有数值路径与基准）、LLM 不进热路径。
+
+## 3. 阶段与版本
+
+| 阶段 | 版本 | 内容 | 验收主线 |
+|---|---|---|---|
+| **M6-P0 最小闭环** | v0.9.0 | S1 追踪 → S2 IR → S3 C 代码生成 → S4 运行时/缓存/报告接入 | 无 numpy 的 list 循环函数（算术/条件/for）冷 build 自动加速、热 run 走缓存内核、类型不符回退且结果一致 |
+| **M6-P1 控制流与 IR 优化** | v0.10.0 | S5 控制流扩展 → S6 IR 优化 pass | 覆盖面套件（while/break/continue/嵌套/多返回/索引循环/len/enumerate）全部一致且有效加速；IR pass 单测 + 基准验收 |
+| **M6-P2 数据布局与吞吐** | v0.11.0 | S7 容器特化（list[dict] 字段布局 / list[tuple] 解包）→ S8 向量化与并行 | 业务数据（list[dict]）不改代码下沉原生；对 `clang -O3` 基准套件给出几何平均比 |
+| **M6-P3 AI 字节码优化闭环** | v0.12.0 | S9 trace/IR 驱动的 AI 规则与多候选基准选优 → S10 性能回归门禁 | AI 产出的优化必须过差分+基准；CI 防回归 suite |
+
+## 4. 分步计划（每步：先写测试 → 再实现 → 验收）
+
+### S1 字节码追踪与类型反馈（`bytecode_trace.py`；`tests/test_m6_trace.py`）
+- **状态：完成（2026-12-25）** —— 8 条测试全绿
+- **先写测试**：`sum_sq`（for 循环 + 算术）loop 区域（header/backedge/body_offsets）与类型反馈（`x: float`）；`count_pos`（if 分支）与 while 循环 `max_while` 的回边识别；`max_events` 截断时 `truncated=True` 且函数返回值不变；函数抛异常时异常原样传播且 `sys.gettrace()` 恢复为 `None`；调用其它函数时只记录目标 code 的事件；`code_sha` 对同一 code 稳定、对改动敏感。
+- **实现**：`trace_function(fn, args=(), kwargs=None, *, max_events=20000)` → `keel.m6.trace.v1`：函数身份（qualname/file/firstlineno/code_sha/arg_names）、`events`（offset/op/arg/argrepr 截断保护）、`loop`（header/backedge/body_offsets/iterations）、`type_feedback`（`{offset: {op, types}}`，记录 LOAD_FAST/LOAD_FAST_LOAD_FAST/LOAD_CONST 等能直接读到值的站点）、`locals_types`、`unsupported_ops`、`truncated`。
+- **验收标准**：上述测试全绿；追踪关闭时零开销（只有显式调用才 settrace）；事件预算用尽后自动停止记录、不改变函数行为；3.10+ 可用（3.13 实测）。
+
+### S2 字节码 → 类型化 IR（`bytecode_ir.py`；`tests/test_m6_ir.py`）
+- **状态：完成（2026-12-25）** —— 9 条测试全绿
+- **先写测试**：`sum_sq` 的 IR（块结构、float 二元运算、return）；`count_pos` 的条件分支 CFG；while 循环回边；`len()` 调用（先拒绝，S5 支持）；不支持操作码（`print`/dict/字符串方法/闭包）抛 `NotCompilable` 且 reason 含操作码名；同一函数 IR 稳定可复现。
+- **实现**：`build_ir(fn, trace=None)` → `keel.m6.ir.v1`：`dis.get_instructions` 逐条符号执行（值栈 + 局部变量环境 + 类型推导），按跳转目标切基本块，输出三地址指令（const/load_arg/load_local/store_local/binop/cmp/unary/iter_next/branch/jump/return）与块后继；白名单操作码：`RESUME/NOP/LOAD_CONST/LOAD_FAST/LOAD_FAST_LOAD_FAST/STORE_FAST/BINARY_OP/COMPARE_OP/UNARY_*/TO_BOOL/POP_JUMP_IF_*/JUMP_*/FOR_ITER/GET_ITER/END_FOR/POP_TOP/RETURN_VALUE`，其余抛 `NotCompilable`。
+- **验收标准**：上述测试全绿；任何不在白名单的字节码都不会产生半成品 IR；类型冲突（同一变量观测到多类型）明确拒绝并给原因。
+
+### S3 字节码 IR → C 内核（`bytecode_codegen.py`；`tests/test_m6_codegen.py`）
+- **状态：待实施（下一步）**
+- **先写测试**：`sum_sq`/`count_pos`/`max_while` 生成的 C 能编译并通过随机差分（含空列表、负数、NaN、int/float 混合触发回退）；int64 溢出触发回退；类型守卫失败（换 tuple/str/元素混入 int）返回 fallback 标记；结果与 Python 完全一致。
+- **实现**：C 函数 `int keel_bc_call(PyObject* const* args, int64_t nargs, KeelOut* out)`，用 CPython C-API 读 list/tuple 元素（逐元素 `PyFloat_CheckExact`/`PyLong_CheckExact` 守卫，失败置回退码），局部变量为 C 标量，int64 用 `__builtin_*_overflow` 溢出即回退；编译复用现有 cc 探测（macOS `-undefined dynamic_lookup`，Linux 链接 libpython/动态符号）；ABI 自描述（`keel_bc_abi`）。
+- **验收标准**：三个样例的 C 内核差分通过；回退路径覆盖到每类守卫；生成 C 在 `-O3` 下无警告编译。
+
+### S4 运行时接入与缓存（`bytecode_opt.py` + `runtime_opt/runner/optflow/cache/advice/report`；`tests/test_m6_runtime.py`）
+- **先写测试**：端到端 `keel build` 一个无 numpy 的 list 脚本 → 报告出现「已加速」；`keel run` 热启动命中缓存内核且结果一致；换不同输入类型触发回退并计入 `fallback_calls`；缓存 key 包含 `code_sha + trace 类型签名 + hardware`；`keel build` 仍出人话报告；旧 131 条测试不回归。
+- **实现**：冷运行时在沙箱子进程里对非数值热点做一次有界追踪（`KEEL_BC_TRACE=1`），父进程 `build_ir` → `codegen` → 沙箱差分/基准验证 → 写缓存计划（`backend: "bytecode-c"`）；热运行 `runtime_opt.instrument` 支持新计划类型，守卫 + 回退计数；`advice`/`report` 识别新 backend（新增不加速类别：类型不稳定/含不支持字节码/追踪被截断）。
+- **验收标准**：端到端测试全绿；冷 build 加速比 ≥3x（样例脚本实测写入 `findings.md`）；热启动不重新追踪/不重新编译；守卫失败回退率/原因在报告中可见。
+
+### S5 控制流扩展（`bytecode_ir.py` + `bytecode_codegen.py`；`tests/test_m6_controlflow.py`）
+- **先写测试**：`while` 计数、`break`/`continue`、`if/else`、`min/max` 条件、索引循环 `xs[i]`、`range(n)`、`len(xs)`、`enumerate`、多返回点、多累加器元组返回；每类至少一个差分用例 + 一个守卫失败用例。
+- **实现**：扩展白名单：`BINARY_SUBSCR`（list/tuple + int）、`BUILD_TUPLE`、`UNPACK_SEQUENCE`、`LOAD_GLOBAL len` + `CALL`（仅内置 `len`）、`FOR_ITER` 的 range 快路径、多返回经 out 槽；`CALL` 非白名单仍拒绝。
+- **验收标准**：覆盖套件全部通过且每个函数生成的内核实测 ≥1.2x（低于阈值不启用，给出原因）；不支持写法继续走报告建议，不静默。
+
+### S6 IR 优化 pass（`bytecode_passes.py`；`tests/test_m6_passes.py`）
+- **先写测试**：常量折叠（`x * 2 * 2 → x * 4` 类）、复写传播、死代码消除、LICM（循环不变量提到循环前）、边界/类型检查外提（循环内不变守卫只查一次）、强度削减（`i * 2` 类）；每个 pass 有 IR 前后对比断言；整体跑优化前后基准对比不回退。
+- **实现**：pass 管理器（可开关、可组合、每 pass 幂等），`optimize_ir(ir)`；应用于 S3 代码生成前；IR schema 保持向后兼容。
+- **验收标准**：pass 单测全绿；优化后所有既有差分用例仍通过；基准样例（`sum_sq`/`count_pos`/索引循环）实测收益写入 `findings.md`。
+
+### S7 容器特化与数据布局（`bytecode_layout.py`；`tests/test_m6_layout.py`）
+- **先写测试**：`list[float]`/`list[int]` 直接迭代的零拷贝（或影子缓冲区）路径；`list[dict]` 字段求和（`r["price"] * r["qty"]`）自动按列布局编译并差分；`list[tuple]` 解包；混合/变异（列表在调用间被修改）守卫触发重打包或回退；结果一致。
+- **实现**：类型反馈记录容器元素类型与字段名；`list[dict]` → 影子 SoA 缓冲区（元素类型/字段集合/长度守卫 + 版本复核），`list[tuple]` 同理；`BINARY_SUBSCR`/`LOAD_ATTR` 在 IR 中体现为字段访问。
+- **验收标准**：上述业务写法不改源码获得 ≥3x 加速；任何容器变更都安全回退/重打包，结果逐值一致。
+
+### S8 向量化与并行（`bytecode_codegen.py` + `bytecode_passes.py`；`tests/test_m6_vector.py`）
+- **先写测试**：可向量化归约/独立循环生成的 C 含向量化/并行结构；多核归约分片合并与 Python 结果在浮点容差/位精确策略内一致；线程/进程失败安全回退；结果随机差分。
+- **实现**：`#pragma omp simd`/clang 向量扩展、对齐与 `restrict`；独立循环线程池/OpenMP 可选后端（编译探测失败自动退回单线程）；归约分片再合并；循环融合。
+- **验收标准**：基准套件（大数组 dot/sum/max/条件计数）对 `clang -O3` 单线程 C 的几何平均比 ≥1.0（多核场景 ≥2x），逐项写入 `findings.md`；差分全部通过。
+
+### S9 AI 字节码优化闭环（`fixer.py`/`bytecode_ai.py`；`tests/test_m6_ai.py`）
+- **先写测试**：桩 Agent 给出 IR 规则/C 候选/源码改写时，经差分+基准+白名单门禁后才被采纳；多候选自动选最快；非法/不安全候选被拒绝并写原因；无 Agent 时只产出优化提示词；审计事件齐全。
+- **实现**：把 trace + IR + 基准数据打包成 AI 提示词；回收候选（IR pass 片段/新内核/源码提案）；统一走 `agent.run_agent` 证据管线；`keel build --fix` 增加字节码模式；多候选基准择优；记录采纳/拒绝原因。
+- **验收标准**：桩 Agent 闭环测试全绿；至少 2 个真实优化候选（由 AI 生成或手写模拟）通过证据并被采纳。
+
+### S10 性能回归门禁与度量（`bench/` + `tests/test_m6_regression.py`）
+- **先写测试**：基准套件可重复运行并输出 JSON（几何平均加速比、编译覆盖率、回退率、冷/热启动）；超过阈值回退/缓存失效会失败；CI 脚本可跑。
+- **实现**：`bench/` 样例集（纯数值/业务 list[dict]/字符串/嵌套循环/I-O 混合），对 CPython 与 `clang -O3` 的 C 参考实现量化；`keel bench` 子命令（收进主命令或 internal，遵守 M5 极简原则）。
+- **验收标准**：输出可复现报告；与 C 参考比有公开数字；回归门禁在新增优化时能拦住性能倒退。
+
+## 5. 偏差处理规则（严格）
+
+1. **优先级**：测试文件先于实现文件提交；先看到测试失败（红），再写实现（绿）；每步完成后跑全量 `unittest discover -s tests`，只允许已知环境失败 `test_cpu_quota_kills_and_marks_cpu_limit`。
+2. **不得扩大当前步骤范围**：实现中冒出的新想法记入 backlog，不进入当前步骤。
+3. **允许调整计划的条件**（需同时满足）：有可复现的失败/基准数据作为强证据；调整内容记录到 `docs/DECISIONS.md`（新编号）和本文件"计划修订记录"（改了什么、证据、影响哪些步骤）；调整后仍满足对应阶段验收主线。
+4. **每步收尾**：更新本文件勾选与实施记录、`progress.md`、`findings.md`（实测数字）；本地 commit（`-c user.name=keel -c user.email=keel@localhost`）；版本与发布按阶段（P0→v0.9.0、P1→v0.10.0、P2→v0.11.0、P3→v0.12.0）统一做，不在单步里发版。
+5. **不做的取舍（非目标）**：完整 CPython 语义（生成器/异常处理/类与描述符/猴子补丁下的动态属性）；不支持的写法明确拒绝并给原因，保持解释执行 + 报告建议，不静默降级。
+
+## 6. 计划修订记录
+
+- 2026-12-25：初版敲定（M6-P0..P3，S1–S10）。
+
+### 实施记录
+
+- **S1（2026-12-25）**：`bytecode_trace.py` → `keel.m6.trace.v1`。`trace_function(fn, args, kwargs, max_events=20000)` 用 `sys.settrace` + `f_trace_opcodes` 只跟踪目标 code 对象；`events`（offset/op/arg/argrepr）、`loop`（最内层回边：header/backedge/body_offsets/ops/iterations）、`type_feedback`（LOAD_FAST / LOAD_FAST_LOAD_FAST 按操作数位置 / LOAD_CONST 的观测类型）、`locals_types`、`unsupported_ops`（白名单外操作码）、`truncated`；预算到顶后自动停止记录但函数正常跑完；异常原样传播并恢复原 tracer。实现中发现并修正：`'call'` 事件里除 `f_trace_opcodes=True` 外必须同时设 `frame.f_trace=local_trace`（3.13 实测）；`iterations` 定义为"最忙的非 header 循环体偏移执行次数"，兼容 for（header=FOR_ITER）与 3.13 旋转后的 while（header=循环体入口）。测试 `tests/test_m6_trace.py` 8 条全绿。
+- **S2（2026-12-25）**：`bytecode_ir.py` → `keel.m6.ir.v1`。`build_ir(fn, trace)` 用 `dis.get_instructions` 逐条符号执行（值栈 + 稳定命名局部变量 + SSA 临时量 `tN`/`itN`），按跳转目标切基本块（label=`b<offset>`），终止符 `jump/branch/iter_next/return`；类型来自 S1 `locals_types`（多类型报 `unstable type`）；`GET_ITER` 前瞻 `FOR_ITER + STORE_FAST` 推断元素类型并生成 `iter_init`；`FOR_ITER` 生成 `iter_next` 条件终止符（耗尽边弹出迭代器，循环边压回迭代器+元素）；`END_FOR`/空栈 `POP_TOP` 作为 3.13 循环退出簿记忽略。白名单外操作码、非数值运算、非 list/tuple 容器、缺失反馈一律抛 `NotCompilable`（含操作码名与偏移）。测试 `tests/test_m6_ir.py` 9 条全绿。
+- 全量回归（S1+S2 后）：**148 条 → 147 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+
+## 7. 风险与应对
+
+| 风险 | 应对 |
+|---|---|
+| CPython 版本间字节码差异（3.10/3.11/3.12/3.13） | 以 `dis.get_instructions(fn.__code__)` 的操作码名和 argval 为准，按版本自适应解析；每步测试固定当前环境并注明版本；遇到未知操作码一律 `NotCompilable` |
+| 守卫漏洞导致错误结果 | 所有未在编译期证明安全的输入路径都回退；差分覆盖边界（空/负/NaN/溢出/混合类型/容器被修改）；S7 影子缓冲区必须版本复核 |
+| 生成 C 的内存/类型安全 | 只使用 CPython C-API 稳定宏读容器 + 边界检查；`-O3` 无警告；后续接入 ASan/UBSan（S10 或独立步骤） |
+| 性能收益不足或过拟合 | 基准套件对 C 参考量化；加速 <1.2x 不启用；每阶段记录真实数字与未覆盖场景 |
+| 范围膨胀导致烂尾 | 严格按步骤白名单实现；计划调整必须走第 5 节证据流程 |
