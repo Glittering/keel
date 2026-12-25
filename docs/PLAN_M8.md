@@ -181,8 +181,8 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 | 总目标指标 | v0.15.0 基线 | M8 实测结果 | 证据（D/F/run） |
 |---|---|---|---|
-| GitHub Actions CI 矩阵 | 首次 run `51810003860` 多任务失败 | macOS/Ubuntu × Python 3.12/3.13/3.14 六矩阵全部 success（S2 run `51825809597`；v0.18.0 最终 run 见发布记录） | D046–D048 / F038–F040 / `docs/RELEASE_v0.18.0.md` |
-| 已知失败/平台跳过 | 1 条 quota 环境失败 + 1 条非 Linux 跳过 | S7 全量 365 tests OK (skipped=2：Linux 专属探测等有原因跳过)，0 失败；S8 最终回归见发布记录 | F046 / `progress.md` / `docs/RELEASE_v0.18.0.md` |
+| GitHub Actions CI 矩阵 | 首次 run `51810003860` 多任务失败 | macOS/Ubuntu × Python 3.12/3.13/3.14 六矩阵全部 success（S2 run `51825809597`；v0.18.0 发布提交 `80243fa` run `51842783708` attempt 3 六任务全 success，见发布记录） | D046–D048 / F038–F040 / `docs/RELEASE_v0.18.0.md` |
+| 已知失败/平台跳过 | 1 条 quota 环境失败 + 1 条非 Linux 跳过 | S7 全量 365 tests OK (skipped=2)；S8 全量 372 tests OK (skipped=2，243.109s)，0 失败 | F046 / `progress.md` / `docs/RELEASE_v0.18.0.md` |
 | 真实负载集 | 5 个 | 8 个：新增 `call_chain` / `group_filter` / `io_batch`，全部确定性、可门禁 | D049 / F041 |
 | 真实负载端到端热加速 | 几何 3.08x；`mixed_io` 1.33x | 8 负载热几何 2.96x；`mixed_io` 1.89x；`group_filter` 7.40x；`io_batch` 2.45x（内核 4.68x）；全部 ≥2.0x | D049–D052 / F041–F044 / F046（`/tmp/keel_m8_s7_baseline_check.log`） |
 | 编译覆盖率 | 5/5 = 100% | 8/8 = 100%（回退率 0%，缓存写入/命中/失效 8/8/0） | D051–D052 / F043–F044 / F046 |
@@ -191,4 +191,6 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 | 冷启动与 AOT | 冷 e2e 几何 0.37x；AOT 需手传 `--aot` | `keel run` 自动发现 `.keel-aot`/`keel.aot`（`--no-aot` 可关，显式优先，6 类篡改安全回退），无编译器可运行；冷构建 20% 目标按 D053 强证据修订为不回归+首次运行/热启动达标 | D053 / F045 |
 | 启动开销 | hot child wall 101.4ms；整进程 0.16–0.19s | child wall 中位 45.30ms（-55.3%）；整进程热启动 93.03ms vs v0.15.0 111.03ms（-16.2%）；首次缓存 run 102.2 vs 139.5ms（-26.7%） | D053 / F045 |
 | AI 优化 | `--agent-cmd` 必填；无 Agent 仅 prompt_ready | `keel optimize` 自动读 `KEEL_AGENT_CMD` / `.keel/optimize.json`（字符串/数组），显式优先；无 Agent 单行中文 `next_step` + 零缓存/零工作区；不可编译热点提示词带中文类别/原因/改前改后；source 改写走 M4 证据管线 | D054 / F046 |
-| 版本/发布 | 0.15.0 | 0.18.0 三处一致（pyproject/`keel.__init__`/`cli.STAGE`）；README 支持矩阵/已知限制更新；wheel/sdist + twine + 全新 venv 冒烟；tag/PyPI/GitHub Release/CI 实机记录见 `docs/RELEASE_v0.18.0.md` | S8 / D055 / F047 / `docs/RELEASE_v0.18.0.md` |
+| 版本/发布 | 0.15.0 | 0.18.0 三处一致（pyproject/`keel.__init__`/`cli.STAGE`）；README 支持矩阵/已知限制更新；wheel/sdist + twine + 全新 venv 冒烟；tag `v0.18.0`→`80243fa`、PyPI `keel-rt 0.18.0`、GitHub Release 已发布；CI run `51842783708` 六矩阵 success | S8 / D055 / F047 / `docs/RELEASE_v0.18.0.md` |
+
+- 2026-12-26（S8）：红测 `tests/test_m8_release.py` 7 条（首跑版本/文档/CI/证据表/发布记录等红，实现后 7/7 OK）→ 版本 0.18.0 三处一致、README 支持矩阵/已知限制/文档入口、CI doctor schema 校验、总目标证据表、真实基线与 372 tests 全量回归；修复 CI 跨平台基线/配额/并行候选/AOT 重试问题（D055/F047）；wheel/sdist + twine + 全新 venv 冒烟通过，上传 PyPI `keel-rt 0.18.0`，创建 tag `v0.18.0`（`80243fa`）与 GitHub Release；发布提交 CI run `51842783708` 六矩阵全绿。**S8 完成，M8 全部完成（v0.18.0 已发布）**。

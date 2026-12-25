@@ -535,3 +535,22 @@
 - **回归**：`tests.test_m8_optimize` 9/9 OK；`tests.test_m5_cli_surface` 5/5；`tests.test_m5_build tests.test_m5_patterns tests.test_m5_fix tests.test_m6_runtime tests.test_m7_platform` 39 OK (skip 1)；全量 `unittest discover -s tests`（`/tmp/keel_m8_s7_tests_full.log`）：365 tests in 282.593s，OK (skipped=2)，含原 `test_m7_optimize` 7 条全部通过。期间一次单独连续跑 `test_m7_optimize` 因共享机高负载（Qoder/浏览器等负载 4–5）出现 2 条 ir-fast 基准 0.80–0.82x 失败（S6 F045 同类计时噪声），全量运行与冷却后通过，未放松生产阈值，非 S7 功能回归。
 - **基线门禁**：`/tmp/keel_m8_s7_baseline_check.log` 退出 0：8/8 负载编译（100%，回退率 0%，缓存 8/8/0），热几何 2.74x，内核 24.30x，`门禁：通过`。
 - **结论**：S7 验收项满足；下一步 S8 文档/基线/v0.18.0 发布收尾。
+
+
+## F047：M8-S8 发布验证、CI 六矩阵实机与 v0.18.0 发布结果
+
+- **先红后绿**：`tests/test_m8_release.py` 7 条首跑因版本仍 0.15.0、README 缺 0.18.0 支持矩阵/限制、CI 缺 doctor schema 断言、PLAN 缺总目标证据表、发布记录缺失等失败；实现后 7/7 通过（含 wheel/sdist 构建、twine check、全新 venv `keel --version/doctor/build/run` 冒烟）。`tests/test_m7_platform.py` 版本期望同步更新为 0.18.0。
+- **全量本地回归**：`/tmp/keel_m8_s8_tests_full_final.log`：372 tests in 243.109s，OK (skipped=2)，0 失败。期间高负载下 `test_m8_startup_aot.StartupPerformanceTests.test_whole_process_hot_startup_is_15_percent_below_v015_baseline` 曾一次 137.1ms ≥ 136.0ms 失败，冷却单跑 `/tmp/keel_m8_s8_startup_perf_rerun.log` 2/2 OK（3.003s），未改该阈值。
+- **CI 失败与修复证据**：
+  - run `51839034052`（S6 推送）5 任务失败：`test_m8_workloads.NewWorkloadCliTests` 的 `call_chain` `cpu_limit`、macOS 3.13 `test_m7_optimize` 并行候选 0.3654x、macOS 3.14 AOT manifest 空条目；
+  - run `51841411776`（`6a587d4`）3 任务失败：`test_m6_ai` 并行候选 0.8956x、`test_m6_regression.BenchCliGateTests.test_ci_script_runs_full_suite_and_gate` Linux 实测 vs C 1.507x < 刷新基线 2.586x 的 40% 下限 1.551x；
+  - 修复：e2e harness 配额（D055）、非 perf_gate 候选 `parallel=False`、AOT helper 空 manifest 重试一次、`bench/baseline.json` 恢复 S5 跨平台真实基线；`bench/workloads/baseline.json` 用 S8 真实 8 负载运行刷新（8/8 编译 100%，热几何 2.96x，`mixed_io` 1.89x，`group_filter` 7.40x，`io_batch` 2.45x/内核 4.68x，内核几何 25.83x）；`bench/baseline.json` 门禁检查通过。
+  - CI 最终实机：发布代码提交 `80243fa5d8bea64b394197a185d5fb5bbba8b0a0`，run **`51842783708`**（attempt 3；macOS runner 排队 15 分钟超时被取消，重跑后全部完成；未改代码/测试）最终 `success`，macOS/Ubuntu × Python 3.12/3.13/3.14 六矩阵全部 success。首次重跑时 3.12 先成功、3.13/3.14 再次排队超时，第二次 `gh run rerun --failed` 依次完成 3.13 与 3.14，最终六任务均 success。
+- **基线门禁**：`/tmp/keel_m8_s8_bench_check.log` 退出 0（5/5 编译 100%，`门禁：通过`）；`/tmp/keel_m8_s8_workloads_check.log` 退出 0（8/8 编译 100%，热几何 2.96x，内核 25.83x，`门禁：通过`）。
+- **发布实机结果**：
+  - 产物：`keel_rt-0.18.0-py3-none-any.whl`（sha256 `c67a632f...8272e3`）、`keel_rt-0.18.0.tar.gz`（sha256 `a123e926...24903f`），`twine check` PASSED；
+  - PyPI：`keel-rt 0.18.0` 上传成功，`https://pypi.org/pypi/keel-rt/0.18.0/json` HTTP 200，含 wheel 与 sdist；
+  - git tag：`v0.18.0` → `80243fa5d8bea64b394197a185d5fb5bbba8b0a0` 已推送；
+  - GitHub Release：`https://github.com/Glittering/keel/releases/tag/v0.18.0` 非 draft，附 wheel/sdist；
+  - 全新 venv 安装 wheel：`keel --version`→`keel 0.18.0`；`keel doctor`→`keel.m7.doctor.v1`、`ok=true`；纯 Python 冒烟 `keel build` 输出“已加速”，`keel run` 与纯 Python 同为 `40000.000`。
+- **结论**：M8 S1–S8 全部完成，v0.18.0 已发布；发布记录见 `docs/RELEASE_v0.18.0.md`，总目标证据表见 `docs/PLAN_M8.md` §8。

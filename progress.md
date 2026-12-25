@@ -303,3 +303,14 @@
 - 验证（`/tmp/keel_m8_s7_tests_full.log`）：全量 365 tests 282.593s OK (skipped=2)，含原 `test_m7_optimize` 7 条；`tests.test_m8_optimize` 9/9、`test_m5_cli_surface` 5/5 等 targeted 全绿；基线门禁 `/tmp/keel_m8_s7_baseline_check.log` 退出 0（8/8 编译 100%、热几何 2.74x、内核 24.30x、`门禁：通过`）。
 - 文档：README/SKILL/ARCHITECTURE/PLAN_M8 同步；D054/F046。
 - 下一步：S8 收尾（版本 0.18.0、文档/支持矩阵/已知限制、CI/基线检查、wheel/sdist 与发布实机记录）。
+
+
+### M8-S8 完成（v0.18.0 发布收尾）
+
+- 版本：`0.18.0` 三处一致（`pyproject.toml`/`keel.__init__`/`cli.STAGE`）；README 支持矩阵/已知限制/文档入口/下一步更新；CI 增 doctor schema 校验与 docs-only `paths-ignore`。
+- 测试：`tests/test_m8_release.py` 7/7（先红后绿）；全量 372 tests in 243.109s OK (skipped=2)；CI 修复后的 `test_m7_optimize`/`test_m7_startup.AotCacheTests`/`test_m8_workloads.NewWorkloadCliTests`/`test_m6_ai.BytecodeAiClosedLoopTests`/`test_m6_regression.BenchCliGateTests` 全绿；本地启动性能计时用例冷却单跑 2/2 OK。
+- CI 实机：发布代码提交 `80243fa` run `51842783708`（attempt 3）六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success；修复 D055/F047。
+- 基线：`bench/workloads/baseline.json` S8 真实刷新（8/8 编译 100%，热几何 2.96x，内核 25.83x，`门禁：通过`）；`bench/baseline.json` 保留/恢复 S5 跨平台真实基线（`门禁：通过`，未放宽阈值）。
+- 发布：wheel/sdist + twine + 全新 venv 冒烟通过；PyPI `keel-rt 0.18.0` 上传并验证；tag `v0.18.0`（`80243fa`）与 GitHub Release <https://github.com/Glittering/keel/releases/tag/v0.18.0> 已创建并附带构建产物。
+- 文档：`docs/RELEASE_v0.18.0.md`、`docs/PLAN_M8.md` 总目标证据表、`docs/DECISIONS.md` D055、`findings.md` F047、`progress.md`、`task_plan.md` 同步。
+- **M8 S1–S8 全部完成（v0.18.0 已发布）**。

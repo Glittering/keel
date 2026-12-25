@@ -505,3 +505,18 @@
   4. source 候选缺 `evaluation` 时由 context 注入 `function/line/arg_spec` 再走 `agent.validate_proposal` + worktree 证据管线；`optimize` 的内核/源码候选分派条件接受 `adopted`/`merged`/`fallback_pr`/`pr_ready`，避免已通过证据的 source 候选被误判 rejected。
 - **验证**：`tests.test_m8_optimize` 9 条全绿（含无 Agent 零缓存/零工作区、config 数组/字符串、env/显式优先级、env 配置两轮择优拒绝空包保留最佳与回滚、空候选 exit 1 保留报告、生成器不可编译 prompt 建议、source 改写证据通过、坏 source 拒绝且工作区不变）；`tests.test_m5_cli_surface` 5 条、`tests.test_m5_build/patterns/fix` + `test_m6_runtime` + `test_m7_platform` 39 条（1 skip）通过；全量回归见 F046。
 - **代价/边界**：不改变任何沙箱、配额、白名单、差分/fuzz/测试保护/基准阈值；配置无效只给 `prompt_ready` + 指引，不静默改命令；未白名单 source 改写（如 generator-to-list-comprehension）在 `--auto` 下保留 `fallback_pr` 分支由用户复核，不自动合并。
+
+
+## D055：M8-S8 —— 发布前 CI 稳定性修复与跨平台基线取舍
+
+- **背景/证据**：
+  1. S6/S7 推送后的 GitHub Actions 六矩阵未全绿：`test_m8_workloads.NewWorkloadCliTests` 在 Linux/macOS 上 `call_chain` 因基准 profiler 额外开销触发默认 `cpu_limit`（`status=failed`，见 run `51839034052`）；`test_m7_optimize`/`test_m6_ai` 的 `ir-fast`（`parallel=True`）在共享 macOS runner 上实测加速比 0.365x/0.896x 被阈值拒绝（非产品内核回归）；`test_m7_startup` AOT 导出在 macOS 3.14 一次 manifest 空条目；`bench/baseline.json` 用本机 M4 刷新为 vs C 2.586x 后 Linux CI 实测 1.507x < 40% 门槛下限 1.551x（run `51841411776`）。
+  2. 重跑后发布提交 `80243fa` 的 CI run `51842783708`（attempt 3，仅 macOS runner 队列超时重跑）六矩阵全 success，证明上述为共享 runner 资源/跨平台计时问题，不是功能回归。
+- **决定**（均不动用户默认安全配额、验证/差分/白名单/1.2x 加速门槛、bench 40% 回退门限）：
+  1. `keel bench --workloads` 的内部 `build`/`run` 子进程显式传 `--cpu-ms 120000 --wall-ms 240000`，只扩大基准 harness 自身预算，解决慢速共享 runner 上 profiler+verification 触发 `cpu_limit`。
+  2. 非 `perf_gate` 的 optimize/AI 候选测试改用 `parallel=False` 的向量化候选，避免线程并行在共享 runner 上的启动/争抢噪声；线程并行由专项测试覆盖。
+  3. `test_m7_startup` 的 `build_aot` helper 在首次 manifest 空条目时清目录重试一次；持续失败仍失败，不掩盖真实编译/验证问题。
+  4. `bench/workloads/baseline.json` 用 S8 真实 8 负载运行刷新（热几何 2.96x、内核 25.83x）；`bench/baseline.json` 恢复 S5 的真实跨平台基线（vs C 1.3588x / vs Python 35.73x），因 S8 未改内核且 M4 刷新值导致 Linux CI 门禁误报，不放宽门禁。
+  5. CI 增加 `paths-ignore`（仅文档类变更不触发），发布提交的六矩阵 run 作为最终实机证据；发布记录写入 `docs/RELEASE_v0.18.0.md`。
+- **验证**：`tests.test_m7_optimize` 7/7、`test_m7_startup.AotCacheTests` 3/3、`test_m8_workloads.NewWorkloadCliTests` 1/1、`test_m6_ai.BytecodeAiClosedLoopTests` 6/6、`test_m6_regression.BenchCliGateTests.test_ci_script_runs_full_suite_and_gate` 1/1 全绿；全量 372 tests OK (skipped=2)；CI run `51842783708` 六矩阵全绿；PyPI/tag/GitHub Release 已发布。
+- **代价/边界**：基准 harness 的放宽配额只影响 `keel bench --workloads` 内部子进程，不影响 `keel run/build` 用户默认 10s CPU/30s wall 配额；跨平台 bench 基线仍可能受不同 CPU/编译器影响，后续若再刷新需同时用 Linux CI 实机验证门禁余量。
