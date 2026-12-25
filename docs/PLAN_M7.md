@@ -1,6 +1,6 @@
 # Keel M7 计划：端到端可用性与性能补齐
 
-> 状态：**计划敲定（2026-12-25）；S1–S8 待实施（M7-P0 发版 v0.13.0，M7-P1 发版 v0.14.0，M7-P2 发版 v0.15.0）**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 更新记录**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步。
+> 状态：**计划敲定（2026-12-25）；S1 完成，S2–S8 待实施（M7-P0 发版 v0.13.0，M7-P1 发版 v0.14.0，M7-P2 发版 v0.15.0）**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 更新记录**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步。
 
 ## 1. 背景与目标
 
@@ -40,6 +40,8 @@ M6（v0.12.0）已经完成字节码特化引擎的闭环：热点 trace → 类
 ## 3. 步骤明细（每步测试先行，先验收标准后实现）
 
 ### S1 端到端度量与真实工作负载集（`keel/e2e.py` + `bench/workloads/` + `tests/test_m7_e2e.py`）
+
+- **状态：完成（2026-12-25）** —— 4 条测试全绿（红测 `568cf16`）；5 个真实负载 + `keel bench --workloads` + `keel.m7.e2e.v1` 报告 + `bench/workloads/baseline.json` + gate；完整真实基线：numeric_stats 端到端热 **3.35x**、etl_rows **3.33x**、text_clean 未编译 **0.66x**、nested_matrix **2.71x**、mixed_io **1.52x**；几何平均热 **1.98x** / 冷 **0.39x** / 内核（已编译）**19.52x**；编译覆盖率 80%、回退率 0%、缓存写入/命中 4/4/0；D036/F029。
 
 - **先写测试**（测试文件先于实现提交，确认失败）：
   1. `bench/workloads/` 至少 5 个真实形状脚本：`numeric_stats.py`（纯数值统计循环）、`etl_rows.py`（`list[dict]` 业务聚合）、`text_clean.py`（字符串清洗循环）、`nested_matrix.py`（嵌套循环）、`mixed_io.py`（文件 I/O + 计算），均确定性、使用临时目录、不污染仓库。
@@ -172,3 +174,4 @@ M6（v0.12.0）已经完成字节码特化引擎的闭环：热点 trace → 类
 
 （待 S1 起逐步填写）
 - 2026-12-25（S1 开始前，D036）：**端到端墙钟必须包含 Keel CLI 进程启动开销；冷构建采样 1 次、热运行/Python 采样 3 次中位数**。强证据：本机裸 `python -c pass` 约 60ms，`python -m keel --version` 约 205ms，简单脚本 `keel run` 整进程约 390ms，而 `runner.run_script` 记录的 child quota wall 约 150ms；若按 runner 内部墙钟算“端到端”，会漏掉约 130–160ms 的 CLI/加载成本，低估用户实际体感。另实测一次冷构建约 2.8s，重复 3 次对每个负载成本过高且编译路径确定性高，故冷构建 1 次、热运行与 Python 各 3 次中位数，报告记录 reps。修订 S1 度量口径为 `python -B script` vs `python -m keel build/run` 独立子进程整进程墙钟；验收目标（numeric_stats/etl_rows ≥2x）与后续 S2/S5/S7 目标不变。
+- **S1（2026-12-25）**：端到端度量与真实工作负载集。先写 `tests/test_m7_e2e.py` 4 条并提交红测 `568cf16`（红：缺 `keel.e2e`、缺 `bench/workloads`）；实现 `keel/e2e.py`（`keel.m7.e2e.v1`：`WORKLOADS`/`run_workloads`/`summarize_e2e`/`evaluate_e2e_gate`/`render_summary`；原版 Python `python -B script` 与 Keel `python -m keel build/run` 均为独立子进程整进程墙钟，python/hot 3 次中位数、cold 1 次，独立临时 `KEEL_CACHE_DIR`+TMPDIR）；新增 `bench/workloads/{numeric_stats,etl_rows,text_clean,nested_matrix,mixed_io}.py`（模块级 `DATA`，输出 `RESULT` 验证不泄露到 CLI）；`cli.py` 的 `keel bench --workloads`（与 `--suite` 互斥、复用 `--only/--out/--check`，`cmd_bench` 分支调用 e2e gate/summary）；`bench/run_ci.sh` 支持 `KEEL_WORKLOADS_CI=1` 追加负载门禁；`.gitignore` 忽略 `bench/workloads/last-report.json`；真实全量报告生成 `bench/workloads/baseline.json`（`kind=baseline`+`DEFAULT_GATE`）。**实测基线**（3.13.15，2026-12-25）：numeric_stats Python 1582ms/热 471ms/冷 3858ms → 端到端 3.35x；etl_rows 1615/485/3793 → 3.33x；text_clean 733/1110/1470 → 未编译 0.66x（原因保留）；nested_matrix 1148/424/2696 → 2.71x；mixed_io 537/353/2185 → 1.52x；汇总端到端几何平均热 1.98x、冷 0.39x、内核（已编译）19.52x，覆盖率 80%，回退率 0%，缓存写入/命中/失效 4/4/0。`tests/test_m7_e2e.py` 4 条全绿（含第二次重复运行结构稳定、CLI `--check` 0% 回归阈值拦截）；`tests/test_m6_regression.py` 11 条全绿；`bench/run_ci.sh` 原门禁通过；全量回归见 progress。文档：PLAN_M7、DECISIONS D036、findings F029、progress、task_plan、README。

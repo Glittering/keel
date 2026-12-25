@@ -5,6 +5,7 @@ M5 surface (what a normal user sees):
     keel run <script.py>      # run in sandbox, auto-accelerate, 4-line summary
     keel build <script.py>    # analyze + precompile + plain-language report (+ --fix AI loop)
     keel bench                # benchmark suite + performance regression gate (CI)
+    keel bench --workloads    # end-to-end workload suite (whole-process wall clock)
     keel internal ...         # AI / acceptance pipeline (manifest, evidence, agent)
 
 Legacy top-level `manifest` / `evidence` / `agent` still work (argv is rewritten
@@ -28,7 +29,7 @@ from .runner import run_script
 STAGE = "M6-P3 (bytecode JIT) — complete (v0.12.0)"
 INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
 
-DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "PLAN_M5.md", "PLAN_M6.md", "DECISIONS.md"]
+DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "PLAN_M5.md", "PLAN_M6.md", "PLAN_M7.md", "DECISIONS.md"]
 
 
 def _repo_root() -> Path:
@@ -147,16 +148,27 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 def cmd_bench(args: argparse.Namespace) -> int:
     from . import bench as bench_layer
+    from . import e2e as e2e_layer
 
     only = None
     if getattr(args, "only", None):
         only = [item.strip() for item in args.only.split(",") if item.strip()]
+    workloads = bool(getattr(args, "workloads", False))
+    if workloads and args.suite:
+        print("keel bench: --workloads and --suite cannot be used together", file=sys.stderr)
+        return 2
+    if workloads and args.parallel:
+        print("keel bench: --parallel is only supported for microbench suite", file=sys.stderr)
+        return 2
     try:
-        report = bench_layer.run_bench(
-            suite_dir=args.suite,
-            cases=only,
-            parallel=bool(args.parallel),
-        )
+        if workloads:
+            report = e2e_layer.run_workloads(cases=only)
+        else:
+            report = bench_layer.run_bench(
+                suite_dir=args.suite,
+                cases=only,
+                parallel=bool(args.parallel),
+            )
     except (ValueError, OSError) as exc:
         print(f"keel bench: {exc}", file=sys.stderr)
         return 2
@@ -178,7 +190,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             print(f"keel bench: cannot read baseline: {exc}", file=sys.stderr)
             return 2
-        ok, reasons = bench_layer.evaluate_gate(report, baseline)
+        if workloads:
+            ok, reasons = e2e_layer.evaluate_e2e_gate(report, baseline)
+        else:
+            ok, reasons = bench_layer.evaluate_gate(report, baseline)
         report["gate"] = {
             "ok": bool(ok),
             "reasons": list(reasons),
@@ -194,7 +209,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
             except OSError as exc:
                 print(f"keel bench: cannot write output: {exc}", file=sys.stderr)
                 return 2
-    print(bench_layer.render_summary(report))
+    if workloads:
+        print(e2e_layer.render_summary(report))
+    else:
+        print(bench_layer.render_summary(report))
     if args.out:
         print(f"报告：{args.out}")
     sys.stdout.flush()
@@ -456,9 +474,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="run the benchmark suite and check performance regressions (CI)",
     )
     p_bench.add_argument("--suite", help="bench suite directory (default: repo bench/)")
+    p_bench.add_argument(
+        "--workloads",
+        action="store_true",
+        help="run the end-to-end workload suite (keel.m7.e2e.v1) instead of microbench cases",
+    )
     p_bench.add_argument("--out", help="write the JSON report to this file")
     p_bench.add_argument(
-        "--check", help="baseline JSON (keel.m6.bench.v1); exit 1 if the gate fails"
+        "--check",
+        help="baseline JSON (keel.m6.bench.v1 / keel.m7.e2e.v1); exit 1 if the gate fails",
     )
     p_bench.add_argument(
         "--only", help="comma-separated case ids (default: all five suite cases)"

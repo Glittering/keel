@@ -8,3 +8,4 @@ dist/
 .keel-out/
 .DS_Store
 bench/last-report.json
+bench/workloads/last-report.json

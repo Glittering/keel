@@ -13,8 +13,16 @@ if [ -z "$PY" ]; then
 fi
 export PYTHONPATH="$REPO/python/src${PYTHONPATH:+:$PYTHONPATH}"
 OUT="${KEEL_BENCH_OUT:-$REPO/bench/last-report.json}"
-exec "$PY" -m keel bench \
+"$PY" -m keel bench \
   --suite "$REPO/bench" \
   --out "$OUT" \
   --check "$REPO/bench/baseline.json" \
   "$@"
+
+if [ "${KEEL_WORKLOADS_CI:-0}" = "1" ]; then
+  WOUT="${KEEL_WORKLOADS_OUT:-$REPO/bench/workloads/last-report.json}"
+  "$PY" -m keel bench \
+    --workloads \
+    --out "$WOUT" \
+    --check "$REPO/bench/workloads/baseline.json"
+fi
