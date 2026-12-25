@@ -279,7 +279,7 @@ def cold_optimization(
     if job is None:
         return {"attempted": False}
 
-    from . import bytecode_codegen, bytecode_ir, cache
+    from . import bytecode_codegen, bytecode_ir, bytecode_passes, cache
 
     function = str(job["function"])
     line = int(job["line"])
@@ -312,6 +312,7 @@ def cold_optimization(
     try:
         code = _function_code(entry_abs, function, line)
         ir = bytecode_ir.build_ir(code, trace)
+        ir = bytecode_passes.optimize_ir(ir)
     except bytecode_ir.NotCompilable as exc:
         return {
             "attempted": True,

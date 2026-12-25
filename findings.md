@@ -253,3 +253,24 @@
 - **Python 3.14.7 修复验证（F022 关闭）**：`PYTHONPATH=python/src /opt/homebrew/bin/python3.14 -m unittest tests.test_m6_*` 54/54 通过；3.14 下 `keel build sum_sq`（200k float list）→ 17.9x，热 `keel run` 17.9x 缓存命中。3.14 差异：`LOAD_FAST_BORROW*`、`LOAD_SMALL_INT`、`POP_ITER`、`NOT_TAKEN`、`BINARY_OP "[]"`、`SWAP 2`；顶测 while 的 header 条件会比循环体多执行 1 次（已修正 iterations 统计）。
 - 边界：容器元素类型来自前 16 个元素的有界采样（仅 IR 选型），运行时逐元素精确类型/越界守卫仍是否决权；元组返回最多 4 个数值元素；`range` 仅单参数；单测与端到端均不改变阈值（1.2x）。
 - 全量回归：**185 条 → 184 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+
+
+## F024：M6-S6 —— IR 优化 pass 实测与边界
+
+- 测试：`tests/test_m6_passes.py` 11 条（先写测试确认红：模块未实现/`compile_ir` 无 `optimize` 参数，8 failures + 3 errors → 实现后全绿）；M6 六套件合计 **65 条在 Python 3.13.15 与 3.14.7 均全绿**；全量回归 **196 条 → 195 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+- 各 pass 的 IR 证据：`fold_consts` 的 `a=2; b=a+3; return b+n` 折叠为常量 5 参与返回；`scale_chain` 的 `x*2*2` 优化为单条 `t1 = x * 4`；`copy_chain` 的 binop 操作数不再出现 `a/b`；`dead_junk` 中只供 `junk` 使用的 `x+1.0`/move 被删除；`keep_div` 的死除法保留（语义要求）；`invariant_scale` 的 `scale*scale` 被 LICM 提到入口/preheader；`while_index` 的 `len` 检查被提到 preheader 且与循环前 `len` 去重（只剩 1 条 `len`）；`times_two` 的 `i*2` 改写为 `i+i`；`index_loop` 的 `subscr` 标记 `bounds_checked=true` 而 `while_index` 不标记。
+- 优化前后基准（3.13.15，n=200000；40 次随机交错采样中位数，未优化内核 vs 优化后内核；Python 为 5 次中位数参考）：
+
+  | 函数 | Python (ms) | 未优化内核 (ms) | 优化内核 (ms) | 优化/基线 |
+  |---|---:|---:|---:|---:|
+  | `sum_sq` | 2.478 | 0.260 | 0.261 | 0.997x |
+  | `count_pos` | 2.293 | 0.472 | 0.460 | 1.028x |
+  | `index_loop` | 4.000 | 0.276 | 0.239 | 1.154x |
+  | `while_index` | 7.094 | 0.282 | 0.267 | 1.059x |
+  | `invariant_scale` | 3.066 | 0.271 | 0.262 | 1.034x |
+  | **合计** | — | **1.561** | **1.488** | **1.049x** |
+
+  观察：未优化内核已由 clang `-O3` 消除大部分 move/常量工作，因此 `sum_sq`/`count_pos` 的 IR pass 收益基本持平（0.997x/1.028x 属测量噪声，优化集整体无回退）；可见收益主要来自 `index_loop` 的边界检查消除（+15.4%）和 `while_index`/`invariant_scale` 的 LICM/`len` 外提（+5.9%/+3.4%）。所有内核仍保持对 Python 的 4.99x–16.76x 加速。
+- 端到端 `keel build/run` 冒烟（3.13.15，顶层 `index_loop` 200k）：冷 build 22.0x（缓存写入），热 `keel run` 22.0x（缓存命中），输出与解释执行一致。
+- 3.14.7：`PYTHONPATH=python/src /opt/homebrew/bin/python3.14 -m unittest tests.test_m6_passes` 11/11 OK；全部 M6 65 条在 3.14.7 通过。
+- 额外尝试（本机/本实现边界）：若把整个列表元素类型检查外提为预扫描，会对提前退出循环增加固定 O(n) 成本，故 S6 只外提 `len`/容器检查与已证明 `range(len(xs))` 边界检查；逐元素类型守卫保留。无优化前后真实回退（合计 1.049x 正向收益）。

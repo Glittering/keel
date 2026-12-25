@@ -219,6 +219,45 @@ static int64_t keel_len(PyObject* seq) {
     if (PyTuple_CheckExact(seq)) return (int64_t)PyTuple_GET_SIZE(seq);
     return 0;
 }
+/* Bounds-proven variants: `subscr.bounds_checked` is only set by
+ * bytecode_passes.hoist_guards for `for i in range(len(seq)): seq[i]` where the
+ * index comes from the range and the container is an immutable arg. Under the
+ * held GIL the exact list/tuple length cannot change during the kernel call,
+ * so the upper-bound check and negative-index adjustment can be skipped while
+ * the element-type guard stays in place. */
+static int keel_subscr_f_checked(PyObject* seq, int64_t idx, double* out) {
+    if (idx < 0) return 0;
+    PyObject* item;
+    if (PyList_CheckExact(seq)) item = PyList_GET_ITEM(seq, (Py_ssize_t)idx);
+    else if (PyTuple_CheckExact(seq)) item = PyTuple_GET_ITEM(seq, (Py_ssize_t)idx);
+    else return 0;
+    if (!PyFloat_CheckExact(item)) return 0;
+    *out = PyFloat_AS_DOUBLE(item);
+    return 1;
+}
+static int keel_subscr_i_checked(PyObject* seq, int64_t idx, int64_t* out) {
+    if (idx < 0) return 0;
+    PyObject* item;
+    if (PyList_CheckExact(seq)) item = PyList_GET_ITEM(seq, (Py_ssize_t)idx);
+    else if (PyTuple_CheckExact(seq)) item = PyTuple_GET_ITEM(seq, (Py_ssize_t)idx);
+    else return 0;
+    if (!PyLong_CheckExact(item)) return 0;
+    int overflow = 0;
+    long long value = PyLong_AsLongLongAndOverflow(item, &overflow);
+    if (overflow || (value == -1 && PyErr_Occurred())) { PyErr_Clear(); return 0; }
+    *out = (int64_t)value;
+    return 1;
+}
+static int keel_subscr_b_checked(PyObject* seq, int64_t idx, int64_t* out) {
+    if (idx < 0) return 0;
+    PyObject* item;
+    if (PyList_CheckExact(seq)) item = PyList_GET_ITEM(seq, (Py_ssize_t)idx);
+    else if (PyTuple_CheckExact(seq)) item = PyTuple_GET_ITEM(seq, (Py_ssize_t)idx);
+    else return 0;
+    if (!PyBool_Check(item)) return 0;
+    *out = (item == Py_True) ? 1 : 0;
+    return 1;
+}
 
 static int keel_enum_next_f(KeelIter* it, int64_t* out_idx, double* out_val) {
     if (it->idx >= it->len) return 0;
@@ -376,10 +415,18 @@ def _gen_guard(index: int, arg_obj: str, name: str, type_name: str) -> list[str]
     raise BCCompileError(f"unsupported argument type {type_name!r} for {name}")
 
 
-def generate_c(ir: Mapping[str, Any]) -> str:
-    """Lower `keel.m6.ir.v1` into C source text."""
+def generate_c(ir: Mapping[str, Any], *, optimize: bool = True) -> str:
+    """Lower `keel.m6.ir.v1` into C source text.
+
+    By default the S6 IR optimization passes (`bytecode_passes.optimize_ir`)
+    run first; pass `optimize=False` only for pass/benchmark comparisons.
+    """
     if ir.get("schema") != "keel.m6.ir.v1":
         raise BCCompileError(f"unsupported IR schema {ir.get('schema')!r}")
+    if optimize:
+        from . import bytecode_passes
+
+        ir = bytecode_passes.optimize_ir(ir)
     arg_names = list(ir.get("arg_names") or [])
     arg_types = list(ir.get("arg_types") or [])
     vars_table: dict[str, str] = dict(ir.get("vars") or {})
@@ -485,11 +532,18 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
         container = _expr(instr["container"])
         index = _expr(instr["index"])
         elem = instr.get("elem")
-        helper = {
-            "float": "keel_subscr_f",
-            "int": "keel_subscr_i",
-            "bool": "keel_subscr_b",
-        }.get(elem)
+        if instr.get("bounds_checked"):
+            helper = {
+                "float": "keel_subscr_f_checked",
+                "int": "keel_subscr_i_checked",
+                "bool": "keel_subscr_b_checked",
+            }.get(elem)
+        else:
+            helper = {
+                "float": "keel_subscr_f",
+                "int": "keel_subscr_i",
+                "bool": "keel_subscr_b",
+            }.get(elem)
         if helper is None:
             raise BCCompileError(f"unsupported subscript element type {elem!r}")
         return [
@@ -747,10 +801,14 @@ def _compiler() -> str:
 
 
 def compile_ir(
-    ir: Mapping[str, Any], out_dir: str | Path, *, cc: str | None = None
+    ir: Mapping[str, Any],
+    out_dir: str | Path,
+    *,
+    cc: str | None = None,
+    optimize: bool = True,
 ) -> Path:
     """Generate C from IR, compile it to a shared library, return its path."""
-    source_text = generate_c(ir)
+    source_text = generate_c(ir, optimize=optimize)
     compiler = cc if cc is not None else _compiler()
     if os.path.sep in compiler and not os.path.isfile(compiler):
         raise BCCompileError(f"C compiler not found: {compiler}")

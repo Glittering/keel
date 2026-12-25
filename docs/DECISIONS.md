@@ -246,3 +246,15 @@
   4. **不支持的调用**：仅 `len`（1 参数、list/tuple）、`range`（1 参数、int/bool）、`enumerate`（1 参数、list/tuple）允许；其它 `CALL` 抛 `unsupported CALL to '<name>'` 并保持解释执行，`advice.py` 归入 `unsupported_bytecode` 给中文原因/改法。
 - **代价/边界**：元组返回最多 4 个元素（每个元素仅 float/int/bool）；`range` 只支持单参数 `range(stop)`（不支持 start/step）；索引只支持 list/tuple + int 索引，越界或元素类型不符时整次回退 Python（由 Python 抛原始异常）；`enumerate` 仅支持直接遍历 list/tuple 变量；嵌套循环支持直接双层 for，不支持在循环内改变外层容器结构（运行时长度快照/逐元素守卫保证安全回退）；3.14 的 `NOT_TAKEN` 计入 trace events/loop body_offsets 但不计入 iterations。
 - **验证**：`tests/test_m6_controlflow.py` 17 条全绿（3.13.15 与 3.14.7）；M6 合计 54 条在两版本均全绿；11 个 S5 函数单测基准 10.77x–78.22x；端到端 `keel build` 冒烟 sum_and_prod 11.9x / index_loop 19.9x / enum_weighted 28.9x / nested_sum 13.2x；3.14.7 下 `keel build sum_sq` 17.9x、热 run 17.9x；全量 185 条 → 184 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+
+
+## D030：M6-S6 —— IR 优化 pass、守卫外提范围与固定点管线
+
+- **背景**：S6 计划要求 `bytecode_passes.py` 实现常量折叠、复写传播、死代码消除、LICM、边界/类型检查外提、强度削减，每个 pass 幂等可开关，`optimize_ir` 接入 S3 代码生成前，IR schema 向后兼容，且优化前后基准不回退。实现中发现本 IR 的“守卫”不是独立节点而是内嵌在 C 助手里：函数参数守卫在 C 入口执行一次；`len` 内含 exact list/tuple 检查+长度读取；`subscr` 内含容器类型+越界/负索引+元素类型检查。若把元素类型检查外提为全列表预扫描，会新增固定 O(n) 且让提前退出循环变慢。
+- **决定**：
+  1. **六类 pass 固定点管线**：`copy_prop`、`constant_fold`、`strength_reduce`、`licm`、`hoist_guards`、`dce`，`optimize_ir(ir, passes=None)` 返回深拷贝后的新 IR（不修改输入），schema 保持 `keel.m6.ir.v1`，每个 pass 单独幂等可开关；`generate_c`/`compile_ir` 默认 `optimize=True`，`bytecode_opt.cold_optimization` 在 `_ir_signature` 前优化 IR（缓存 key 随优化后的 blocks 变化），`optimize=False` 仅用于优化前后对比测试/基准。
+  2. **LICM 外提不变检查**：只提升支配所有 latch 的 always-executed 块内单定义临时量（`t\d+`）的纯指令（binop/cmp/unary/len/subscr）到唯一外前驱 preheader；`len` 与 preheader 已有同容器 `len` 去重并替换使用。`while i < len(xs)` 因此把容器检查/长度加载提到循环前（只查一次）。
+  3. **边界检查外提只做有证明的窄路径**：`hoist_guards` 仅当循环头终止符为 `range_next`、`range_init` 的 stop 可解析为循环外 `len(container)`、container 是无任何重定义的 list/tuple 参数、索引变量必须是该 `range_next` 输出（经 move 链 must 分析，且路径上未被改写）时，给对应 `subscr` 加 `bounds_checked: true`；codegen 改用 `keel_subscr_*_checked`，只省去越界/负索引调整，仍保留 exact list/tuple 分发与逐元素类型守卫。其它索引循环（如 `while i < len(xs): xs[i]`）不标记，继续每次查越界。安全性依据：ctypes.PyDLL 调用期间 GIL 不释放，内核不执行 Python 回调/容器变更，且 `len` 与循环共用同一不可重定义参数。
+  4. **语义保守边界**：DCE 只删除纯且不会抛异常的指令（move/add/sub/mul/cmp/unary/len），保留 `subscr`（越界需回退抛 IndexError）与 `truediv/floordiv/mod/pow`（零除/域错误需回退）；常量折叠跳过 int64 越界（保持内核溢出回退语义）和 float `floordiv/mod/pow`（避免非有限值/符号细节偏差），int 乘法常量重组只用于相邻 `(x*c1)*c2`（整数精确且溢出回退等价），float 不重组（结合律不保证逐位一致）；DCE/liveness 只对无副作用指令生效。
+- **代价/边界**：IR 没有显式 guard 节点，因此未实现“全列表元素类型预检查”式外提（对提前退出循环是负优化）；`bounds_checked` 仅覆盖 canonical `for i in range(len(xs))` 索引别名；`hoist_guards` 不做 while/手动索引归纳证明；DCE 不删除循环携带的死累加器（活性分析保守保留）；优化 IR 仍是 v1，新增可选字段 `bounds_checked` 对旧 codegen 透明（旧 codegen 会忽略并走完整检查）。
+- **验证**：`tests/test_m6_passes.py` 11 条全绿（pass IR 对比、开关/组合/幂等、优化内核差分与守卫失败回退、基准不回退）；M6 合计 65 条在 3.13.15 与 3.14.7 均通过；全量 196 条 → 195 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）；实测优化前后内核（n=200000，40 次随机交错中位数）合计 1.561→1.488ms（1.049x，无回退），`index_loop` 0.276→0.239ms（1.154x），详见 F024。
