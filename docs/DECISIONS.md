@@ -192,10 +192,12 @@
 - **代价/边界**：发行名与仓库名不同（`keel-runtime-py` vs `keel`），文档与 `pip install` 命令必须写清；`keel-runtime` 名称不可用；用户需为 PyPI 提供 API token 或自行上传；后续版本发布需先改版本号、重新构建、打新 tag。
 - **证据/验证**：F016（构建产物、`twine check`、102 条测试回归、wheel 安装冒烟、GitHub Release 与 PyPI 页面）。
 
-## D023：PyPI 发行名由 `keel-runtime-py` 改为 `keel-py`，版本 0.5.0
+## D023：PyPI 发行名由 `keel-runtime-py` 改为 `keel-rt`，版本 0.5.0
 
 - **背景**：用户觉得 `keel-runtime-py` 太长，要求直接改成 `keel`。
-- **证据**：2026-12-25 复查 PyPI JSON API：`keel` 仍返回 200（无关项目 `keel` 0.1，2018-06-06 上传，摘要 “Kill proccesses effectively and easily”，作者 Anguel Hristozov），无法占用；候选短名 `keel-py`、`keel-run`、`keelrt`、`keel-rt`、`keel-lang` 返回 404（可用），`keelpy`、`keel-cli`、`keel-core` 已被占用。`keel-py` 与现有 HTTP 包无冲突。
-- **决定**（用户确认）：PyPI 发行名改为 `keel-py`；导入包与 CLI 仍为 `keel`；`pyproject.toml` 与 `keel.__version__` 升至 `0.5.0`；README/ARCHITECTURE/PLAN 更新安装命令；旧名 `keel-runtime-py` 保留已发布的 0.4.0 不再更新，新版本发布到 `keel-py`。
-- **代价/边界**：PyPI 上换名等于新建项目，旧安装不会自动升级到 `keel-py`（需先 `pip uninstall keel-runtime-py` 再 `pip install keel-py`）；`keel` 名称不可用，除非向 PyPI 提交 PEP 541 名称申请（成功率低、周期长）；用户需自行用同一 PyPI 账号 `twine upload` 新发行名。
-- **验证**：`python -m build python` 产出 `keel_py-0.5.0-*.whl` / `.tar.gz`，`twine check` 通过；全新 venv 从 wheel 安装后 `keel --version` 输出 `keel 0.5.0`，`keel run` 冒烟通过；全量 102 条测试通过。
+- **证据**：2026-12-25 复查 PyPI JSON API：`keel` 仍返回 200（无关项目 `keel` 0.1，2018-06-06 上传，摘要 “Kill proccesses effectively and easily”，作者 Anguel Hristozov），无法占用。
+- **第一次尝试 `keel-py`（失败）**：JSON API 返回 404，但 `twine upload` 被 PyPI 拒绝：HTTP 400 “The name 'keel-py' is too similar to an existing project”。查 PyPI warehouse 源码（`warehouse/packaging/services.py:check_project_name` + 迁移 `d18d443f89f0` 的 `ultranormalize_name`）：PyPI 会把名字转小写、去掉 `. _ -`、把 `l/i` 换成 `1`、`o` 换成 `0` 后判重名。`keel-py` → `keelpy`，与已存在项目 `keelpy`（0.8.5，ECS 游戏引擎）碰撞；同理 `keel-run` → `keelrun`（0.7.0）也不可用；`keel-kit`/`keel-cli`/`keel-core` 已被占用。
+- **第二次尝试 `keel-rt`（成功）**：`ultranormalize("keel-rt") = "kee1rt"`，候选及其变体 `keelrt`/`keel_rt`/`kee1rt` 均 404（无碰撞）；`twine upload` 成功，PyPI 页面 https://pypi.org/project/keel-rt/0.5.0/ 。
+- **决定**（用户确认）：PyPI 发行名改为 `keel-rt`；导入包与 CLI 仍为 `keel`；`pyproject.toml` 与 `keel.__version__` 升至 `0.5.0`；README/ARCHITECTURE/PLAN 更新安装命令；旧名 `keel-runtime-py` 保留已发布的 0.4.0 不再更新，新版本发布到 `keel-rt`；若 `keel-rt` 也不可用则回退 `keel-runtime-py`。
+- **代价/边界**：PyPI 上换名等于新建项目，旧安装不会自动升级到 `keel-rt`（需先 `pip uninstall keel-runtime-py` 再 `pip install keel-rt`）；`keel` 名称不可用，除非向 PyPI 提交 PEP 541 名称申请（成功率低、周期长）；后续发布继续使用当前同一 PyPI 账号 token。
+- **验证**：`python -m build python` 产出 `keel_rt-0.5.0-*.whl` / `.tar.gz`，`twine check` PASSED，`twine upload` 成功；PyPI JSON API 200（`name=keel-rt`、`version=0.5.0`、`license=MIT`、`requires_python=>=3.10`）；全新 Python 3.13 venv `pip install keel-rt` 后 `keel --version` → `keel 0.5.0`、`keel status` 正常；全量测试 101/102（唯一失败 `test_cpu_quota_kills_and_marks_cpu_limit` 为本机 `RLIMIT_CPU` 不生效的环境问题，用 3 行独立脚本复现，与改名无关）。

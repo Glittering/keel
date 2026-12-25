@@ -425,4 +425,4 @@ keel/
 - M3 证据层：测试/评估均在独立沙箱子进程执行；测试保护以 `keel manifest` 哈希清单为准；差分/fuzz 当前仅 1-D 形状、固定 12 组 fuzz + 5 组守卫；基准用交替重复中位数（离群处理）并另跑同窗口交错的手动通道，误差超 15% 即失败；未安装 pytest 时自动用 unittest；pytest 与 Linux bwrap 路径待实机验证（D018/F012/D021）。
 - 核心 runner 与 M3/M4 层不引入新第三方依赖；pytest 仅作为已安装时的可选运行器；Agent 层只用标准库 + `git` 命令，不调用网络/LLM。
 - M4 Agent 层：“PR”是本地隔离分支 + `pr.json`/`pr.md` + 证据包/审计日志，不接网络托管平台；提案只能替换完整文件内容且必须改动入口脚本才可被差分评估；`auto` 白名单按实际内容做 AST/行级等价校验（`local-annotation`、`loop-invariant-hoist`、`pure-specialization-marker`），其余变换回退 PR；已有测试/测试清单/策略/越界路径/空改动/脏工作区拒绝；证据非 `pass` 阻断不建 PR（D020/F014）。
-- 网络与安装：PyPI 发行名 `keel-py`（`keel`/`keel-runtime` 已被占用，D022/D023；0.4.0 及以前为 `keel-runtime-py`），导入包与 CLI 仍为 `keel`；仓库 `https://github.com/Glittering/keel`；许可证 MIT；本地开发 `pip install -e python`。
+- 网络与安装：PyPI 发行名 `keel-rt`（`keel`/`keel-runtime`/`keelpy`/`keelrun` 已被占用，D022/D023；0.4.0 及以前为 `keel-runtime-py`），导入包与 CLI 仍为 `keel`；仓库 `https://github.com/Glittering/keel`；许可证 MIT；本地开发 `pip install -e python`。
