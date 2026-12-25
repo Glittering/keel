@@ -330,6 +330,22 @@ def prepare_context(
     else:
         trace_signature = bytecode_opt._ir_signature(ir)
 
+    # Advice (Chinese category / reason / before-after rewrite hints) for
+    # uncompilable hotspots is forwarded to the prompt so the agent can return
+    # an executable source candidate instead of guessing.
+    advice_entry: dict[str, Any] | None = None
+    advice_payload = record.get("advice")
+    if isinstance(advice_payload, Mapping):
+        for item in advice_payload.get("not_accelerated") or []:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("function") != function:
+                continue
+            if line is not None and item.get("line") not in (None, line):
+                continue
+            advice_entry = dict(item)
+            break
+
     return {
         "schema": "keel.m6.ai.context.v1",
         "created_at": utc_now_iso(),
@@ -351,6 +367,7 @@ def prepare_context(
         "arg_spec": arg_spec or [],
         "benchmark": benchmark,
         "trace_signature": trace_signature,
+        "advice": advice_entry,
         "optimization": {
             "status": opt.get("status"),
             "reason": opt.get("reason"),
@@ -363,12 +380,14 @@ def prepare_context(
 
 
 def hotspot_summary(context: Mapping[str, Any]) -> dict[str, Any]:
+    advice = context.get("advice") if isinstance(context.get("advice"), Mapping) else {}
     return {
         "function": context.get("function"),
         "line": context.get("line"),
         "file": context.get("script_rel"),
         "status": (context.get("optimization") or {}).get("status"),
         "reason": (context.get("optimization") or {}).get("reason"),
+        "category": advice.get("category"),
         "benchmark": context.get("benchmark"),
     }
 
@@ -407,6 +426,44 @@ def render_prompt(
         f"- 使用说明（SKILL）：`{skill}`" if skill else "- 使用说明（SKILL）：（未找到 skills/keel/SKILL.md）",
         f"- 上一次尝试：status=`{opt.get('status')}`"
         + (f"，reason=`{opt.get('reason')}`" if opt.get("reason") else ""),
+        "",
+    ]
+    advice = context.get("advice") if isinstance(context.get("advice"), Mapping) else None
+    if advice or opt.get("status") == "not_supported":
+        advice = dict(advice or {})
+        suggestion = (
+            advice.get("suggestion") if isinstance(advice.get("suggestion"), Mapping) else {}
+        )
+        before_text = str(suggestion.get("before") or "")
+        after_text = str(suggestion.get("after") or "")
+        lines += [
+            "## 不可编译原因与改写建议",
+            "",
+            f"- 类别：`{advice.get('category') or 'unsupported_bytecode'}`",
+            f"- 原因：{advice.get('reason') or opt.get('reason') or '当前热点不满足字节码内核条件，未生成特化内核'}",
+            f"- 建议：{suggestion.get('summary') or '把不支持的写法改写成可编译的标准循环/表达式。'}",
+            "",
+            "改前：",
+            "",
+            "```python",
+            before_text.rstrip() if before_text else source.rstrip(),
+            "```",
+            "",
+            "改后：",
+            "",
+            "```python",
+            (
+                after_text.rstrip()
+                if after_text
+                else "# 请根据上面的中文原因改写成受支持的写法，并给出完整入口脚本内容"
+            ),
+            "```",
+            "",
+            "如果热点当前不可编译，请优先给出 `source` 候选（完整文件内容），"
+            "由 Keel 走测试保护 + 差分/fuzz + 基准证据管线验证。",
+            "",
+        ]
+    lines += [
         "",
         "## 函数源码",
         "",
@@ -1354,6 +1411,16 @@ def run_bundle(
         rec = _candidate_record(cid, "source", raw.get("summary") if isinstance(raw.get("summary"), str) else None)
         audit.record("candidate_received", candidate_id=cid, kind="source", summary=rec.get("summary") or "")
         proposal = _convert_source_candidate(raw, rec.get("summary"))
+        if not isinstance(proposal.get("evaluation"), Mapping) and isinstance(
+            context.get("function"), str
+        ):
+            evaluation: dict[str, Any] = {"function": context.get("function")}
+            if isinstance(context.get("line"), int):
+                evaluation["line"] = context.get("line")
+            arg_spec_ctx = context.get("arg_spec")
+            if isinstance(arg_spec_ctx, list) and arg_spec_ctx:
+                evaluation["arg_spec"] = arg_spec_ctx
+            proposal["evaluation"] = evaluation
         try:
             normalized_proposal = agent_layer.validate_proposal(
                 proposal,

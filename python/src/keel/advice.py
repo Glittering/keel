@@ -292,6 +292,15 @@ def _suggestion(
     }
 
 
+def _rewrite_generator_example(source: str) -> str:
+    """Rewrite simple `(expr for var in iterable)` into a list comprehension."""
+    return re.sub(
+        r"\(\s*([^()\n]+?)\s+for\s+([A-Za-z_]\w*)\s+in\s+([^()\n]+?)\s*\)",
+        lambda m: f"[{m.group(1).strip()} for {m.group(2)} in {m.group(3).strip()}]",
+        source,
+    )
+
+
 def _int_accumulator_advice(node: ast.FunctionDef, source: str) -> dict[str, Any]:
     before = _source_segment(source, node)
     body = _strip_docstring(node.body)
@@ -683,6 +692,23 @@ def _explain_hotspot(
                 "把生成器表达式 `(x for x in xs)` 改写成列表推导 `[x for x in xs]` "
                 "或普通 for 循环（当前支持直接消费的结果循环），再跑一次 keel build。"
             )
+            rewritten = _rewrite_generator_example(before)
+            if rewritten and rewritten != before:
+                example_before, example_after = before, rewritten
+            else:
+                example_before = (
+                    "for value in (x * x for x in xs):\n    total += value"
+                )
+                example_after = (
+                    "for value in [x * x for x in xs]:\n    total += value"
+                )
+            base["suggestion"] = _suggestion(
+                suggestion_text,
+                before=example_before,
+                after=example_after,
+                est_gain="高",
+            )
+            return base
         elif "unsupported string method" in lowered:
             suggestion_text = (
                 "字符串方法（如 split/replace）目前不进入内核；把需要的逐字符判断改写成 "

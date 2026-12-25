@@ -139,6 +139,18 @@ def _advice_markdown(record: dict[str, Any]) -> list[str]:
         else:
             lines.append("- 建议：暂无自动建议")
         lines.append("")
+    if not_accelerated:
+        script_path = _pretty_path(record, record.get("entry"))
+        lines.extend(
+            [
+                "## 下一步",
+                "",
+                f"- 按上方「改前/改后」手动修改后重跑 `keel run {script_path}`；"
+                "或配置编码 Agent 后运行 "
+                f"`keel optimize {script_path}` 自动改写并走证据门禁（配置 `KEEL_AGENT_CMD` 或 `.keel/optimize.json` 的 `agent_cmd`）。",
+                "",
+            ]
+        )
     return lines
 
 
@@ -427,6 +439,10 @@ def render_summary(
     if advice.get("available"):
         if pending:
             lines.append(f"没加速：{pending} 个热点，原因和改法见报告")
+            script_path = _pretty_path(record, record.get("entry"))
+            lines.append(
+                f"下一步：按报告改前/改后修改，或运行 keel optimize {script_path} 接入 Agent"
+            )
         else:
             lines.append("没加速：无")
     elif record.get("status") != "ok":
@@ -491,6 +507,11 @@ def render_build_summary(
                 lines.append("     暂无自动建议")
     else:
         lines.append("  （无）")
+    if not_accelerated:
+        script_path = _pretty_path(record, record.get("entry"))
+        lines.append(
+            f"下一步：按报告里的改前/改后修改，或运行 keel optimize {script_path} 接入 Agent（配置 KEEL_AGENT_CMD 或 .keel/optimize.json）"
+        )
     lines.append(f"报告：{report_path}")
     lines.append(f"记录：{record_path}")
     return "\n".join(lines)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import tempfile
 from contextlib import contextmanager
@@ -33,6 +34,140 @@ PLAN_SCHEMA = "keel.m7.optimize.plan.v1"
 DEFAULT_ROUNDS = 2
 MAX_ROUNDS = 5
 DEFAULT_TIMEOUT = 600
+AGENT_ENV = "KEEL_AGENT_CMD"
+CONFIG_REL = ".keel/optimize.json"
+
+
+def _parse_agent_value(raw: Any, *, source: str, config_path: str | None = None) -> dict[str, Any]:
+    """Normalize an agent command from CLI/env/config into a shell command."""
+    result: dict[str, Any] = {
+        "source": source,
+        "command": None,
+        "argv": [],
+        "config_path": config_path,
+        "issue": None,
+    }
+    if isinstance(raw, (list, tuple)):
+        if not raw or any(not isinstance(item, str) or not item.strip() for item in raw):
+            result["issue"] = (
+                f".keel/optimize.json agent_cmd 数组必须是非空字符串列表（来源：{source}）"
+            )
+            return result
+        argv = [str(item) for item in raw]
+        result["argv"] = argv
+        result["command"] = shlex.join(argv)
+        return result
+    if not isinstance(raw, str):
+        result["issue"] = f"agent_cmd 必须是字符串或字符串数组（来源：{source}）"
+        return result
+    text = raw.strip()
+    if not text:
+        result["issue"] = f"agent_cmd 为空（来源：{source}）"
+        return result
+    try:
+        argv = shlex.split(text)
+    except ValueError as exc:
+        result["issue"] = f"agent_cmd 无法解析（来源：{source}）：{exc}"
+        return result
+    if not argv:
+        result["issue"] = f"agent_cmd 为空（来源：{source}）"
+        return result
+    result["argv"] = argv
+    result["command"] = text
+    return result
+
+
+def resolve_agent_cmd(
+    explicit: str | None,
+    workspace: str | Path,
+) -> dict[str, Any]:
+    """Resolve the external agent command.
+
+    Priority: explicit ``--agent-cmd`` > environment ``KEEL_AGENT_CMD`` >
+    project config ``.keel/optimize.json`` (``agent_cmd`` string or array).
+    Never raises on malformed config; returns ``command=None`` + ``issue``.
+    """
+    ws = Path(workspace).resolve()
+    if explicit is not None:
+        result = _parse_agent_value(explicit, source="explicit")
+        if result["command"] is None and result["issue"]:
+            result["issue"] = f"invalid --agent-cmd：{result['issue']}"
+        return result
+    env_value = os.environ.get(AGENT_ENV)
+    if env_value is not None and env_value.strip():
+        return _parse_agent_value(env_value, source="env")
+    cfg_path = ws / CONFIG_REL
+    if not cfg_path.is_file():
+        return {
+            "source": "none",
+            "command": None,
+            "argv": [],
+            "config_path": None,
+            "issue": None,
+        }
+    cfg_text = str(cfg_path)
+    try:
+        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "source": "none",
+            "command": None,
+            "argv": [],
+            "config_path": cfg_text,
+            "issue": f"无法读取 {CONFIG_REL}：{type(exc).__name__}: {exc}",
+        }
+    if not isinstance(loaded, dict):
+        return {
+            "source": "none",
+            "command": None,
+            "argv": [],
+            "config_path": cfg_text,
+            "issue": f"{CONFIG_REL} 必须是 JSON 对象",
+        }
+    raw = loaded.get("agent_cmd")
+    if raw is None:
+        return {
+            "source": "none",
+            "command": None,
+            "argv": [],
+            "config_path": cfg_text,
+            "issue": None,
+        }
+    result = _parse_agent_value(raw, source="config", config_path=cfg_text)
+    if result["command"] is None and result["issue"]:
+        result["issue"] = f"{CONFIG_REL} 配置无效：{result['issue']}"
+    return result
+
+
+def _prompt_ready_next_step(script_rel: str, issue: str | None = None) -> str:
+    prefix = f"下一步：{issue}；" if issue else "下一步："
+    return (
+        f"{prefix}配置编码 Agent 后重新运行——可执行 export KEEL_AGENT_CMD='<你的编码 Agent 命令>'，"
+        f"或写入 .keel/optimize.json 的 agent_cmd（字符串或数组），"
+        f"也可直接运行 keel optimize --agent-cmd \"<你的编码 Agent 命令>\" {script_rel}。"
+    )
+
+
+def _fill_next_step(report: dict[str, Any]) -> None:
+    if isinstance(report.get("next_step"), str) and report["next_step"].strip():
+        return
+    script_rel = str(report.get("script") or "script.py")
+    status = report.get("status")
+    rollback = report.get("rollback") if isinstance(report.get("rollback"), Mapping) else None
+    if status == "prompt_ready":
+        report["next_step"] = _prompt_ready_next_step(script_rel)
+    elif rollback and rollback.get("command"):
+        report["next_step"] = (
+            f"下一步：运行 keel run {script_rel} 验证加速效果；"
+            f"如需回退执行：{rollback.get('command')}"
+        )
+    elif report.get("exit_code") == 0:
+        report["next_step"] = f"下一步：运行 keel run {script_rel} 验证效果。"
+    else:
+        report["next_step"] = (
+            f"下一步：查看 optimize.md 中的原因与建议后，修正脚本或 Agent 命令再重跑 "
+            f"keel optimize {script_rel}。"
+        )
 
 
 @contextmanager
@@ -121,6 +256,7 @@ def _base_report(
     workspace: Path,
     rounds: int,
     agent_cmd: str | None,
+    agent_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "schema": SCHEMA,
@@ -129,6 +265,8 @@ def _base_report(
         "script": script_rel,
         "workspace": str(workspace),
         "agent_cmd": agent_cmd,
+        "agent_config": dict(agent_config or {}),
+        "next_step": None,
         "rounds_requested": int(rounds),
         "rounds_run": 0,
         "rounds": [],
@@ -171,6 +309,8 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
         rollback = report["rollback"] if isinstance(report["rollback"], Mapping) else {}
         if rollback.get("command"):
             lines.append(f"- 回滚：`{rollback.get('command')}`")
+    if report.get("next_step"):
+        lines.append(f"- {report.get('next_step')}")
     lines.append("")
     adopted = report.get("adopted") or []
     if adopted:
@@ -221,6 +361,7 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
 
 
 def _write_report(out_root: Path, report: dict[str, Any]) -> None:
+    _fill_next_step(report)
     _write_json(out_root / "optimize.json", report)
     (out_root / "optimize.md").write_text(_render_markdown(report), encoding="utf-8")
 
@@ -395,6 +536,16 @@ def run_optimize(
         raise FileNotFoundError(str(script))
     script_rel = _script_rel(workspace, script_path)
 
+    agent_resolution = resolve_agent_cmd(agent_cmd, workspace)
+    effective_agent_cmd = agent_resolution.get("command")
+    agent_config = {
+        "source": agent_resolution.get("source"),
+        "command": effective_agent_cmd,
+        "argv": list(agent_resolution.get("argv") or []),
+        "config_path": agent_resolution.get("config_path"),
+        "issue": agent_resolution.get("issue"),
+    }
+
     out_root = Path(out_dir).resolve()
     opt_dir = out_root / "optimize"
     opt_dir.mkdir(parents=True, exist_ok=True)
@@ -411,11 +562,19 @@ def run_optimize(
         script_rel=script_rel,
         workspace=workspace,
         rounds=rounds,
-        agent_cmd=agent_cmd,
+        agent_cmd=effective_agent_cmd,
+        agent_config=agent_config,
     )
     report["prompt"] = str(prompt_path)
     report["plan"] = str(plan_path)
     report["out_dir"] = str(out_root)
+
+    if agent_resolution.get("source") == "explicit" and agent_resolution.get("issue"):
+        report["status"] = "rejected"
+        report["exit_code"] = 1
+        report["reasons"] = [str(agent_resolution["issue"])]
+        _write_report(out_root, report)
+        return report
 
     try:
         # 1) Baseline build in an isolated cache: fresh profile + trace + plan
@@ -472,10 +631,15 @@ def run_optimize(
                     prompt_path=prompt_path,
                 ),
             )
-            if not agent_cmd:
+            if not effective_agent_cmd:
+                issue = agent_resolution.get("issue")
                 report["status"] = "prompt_ready"
+                report["exit_code"] = 0
+                report["next_step"] = _prompt_ready_next_step(script_rel, issue)
                 report["reasons"] = [
-                    "no --agent-cmd supplied; prompt written, workspace untouched"
+                    f"Agent 配置不可用或未配置：{issue}；提示词已生成，工作区与缓存未改动"
+                    if issue
+                    else "未配置外部 Agent（未提供 --agent-cmd，环境变量 KEEL_AGENT_CMD 与 .keel/optimize.json 的 agent_cmd 均未设置）；提示词已生成，工作区与缓存未改动"
                 ]
                 _write_report(out_root, report)
                 return report
@@ -512,18 +676,20 @@ def run_optimize(
             ),
         )
 
-        if not agent_cmd:
+        if not effective_agent_cmd:
+            issue = agent_resolution.get("issue")
             report["status"] = "prompt_ready"
+            report["exit_code"] = 0
+            report["next_step"] = _prompt_ready_next_step(script_rel, issue)
             report["reasons"] = [
-                "no --agent-cmd supplied; prompt written, workspace untouched"
+                f"Agent 配置不可用或未配置：{issue}；提示词已生成，工作区与缓存未改动"
+                if issue
+                else "未配置外部 Agent（未提供 --agent-cmd，环境变量 KEEL_AGENT_CMD 与 .keel/optimize.json 的 agent_cmd 均未设置）；提示词已生成，工作区与缓存未改动"
             ]
             _write_report(out_root, report)
             return report
 
-        try:
-            cmd_argv = fixer.shlex.split(agent_cmd)
-        except ValueError:
-            cmd_argv = []
+        cmd_argv = list(agent_resolution.get("argv") or [])
         if not cmd_argv:
             report["status"] = "rejected"
             report["exit_code"] = 1
@@ -578,7 +744,7 @@ def run_optimize(
                 }
             )
             returncode, stdout, stderr, run_error = fixer._run_command(
-                agent_cmd, workspace=workspace, env=env, timeout=timeout
+                effective_agent_cmd or "", workspace=workspace, env=env, timeout=timeout
             )
             round_record: dict[str, Any] = {
                 "round": round_no,
@@ -657,7 +823,7 @@ def run_optimize(
             round_record["raw_status"] = raw_status
 
             selected = bundle_result.get("selected") if isinstance(bundle_result.get("selected"), Mapping) else None
-            if raw_status == "adopted" and selected is not None:
+            if raw_status in ("adopted", "merged", "fallback_pr", "pr_ready") and selected is not None:
                 summary = _selected_summary(selected, round_no=round_no)
                 kind = str(selected.get("kind") or "")
                 speedup = summary.get("speedup")
@@ -903,13 +1069,14 @@ def render_summary(report: Mapping[str, Any]) -> str:
     if report.get("rejected"):
         lines.append(f"未采纳候选：{len(report['rejected'])} 个（原因见报告）")
     if status == "prompt_ready":
-        lines.append("未执行外部 Agent（没有给 --agent-cmd，工作区未改动）。")
+        lines.append("未执行外部 Agent（未配置 Agent，工作区与缓存未改动）。")
         lines.append(f"提示词：{report.get('prompt')}")
-        lines.append(
-            '接入任意编码 Agent：keel optimize <脚本> --agent-cmd "<你的 Agent 命令>"'
-        )
+        if report.get("next_step"):
+            lines.append(str(report.get("next_step")))
     elif report.get("rollback") and isinstance(report["rollback"], Mapping):
         lines.append(f"回滚：{report['rollback'].get('command')}")
+    if status != "prompt_ready" and report.get("next_step"):
+        lines.append(str(report.get("next_step")))
     if report.get("reasons") and status != "prompt_ready":
         lines.append("原因：")
         for reason in report["reasons"]:
