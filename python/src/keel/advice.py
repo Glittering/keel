@@ -594,7 +594,18 @@ def _explain_hotspot(
     before = _source_segment(source, node)
 
     lowered = (internal or "").lower()
-    if "unsupported opcode" in lowered:
+    if any(
+        marker in lowered
+        for marker in (
+            "unsupported opcode",
+            "unsupported call",
+            "unsupported binary op",
+            "unsupported comparison",
+            "unsupported builtin",
+            "range() expects",
+            "enumerate() expects",
+        )
+    ):
         base["category"] = "unsupported_bytecode"
         base["reason"] = (
             "函数里有字节码后端目前不支持的操作（内部原因："

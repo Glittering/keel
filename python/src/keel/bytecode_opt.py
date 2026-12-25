@@ -91,6 +91,7 @@ def trace_call(
             "event_count",
             "loop",
             "locals_types",
+            "container_elem_types",
             "unsupported_ops",
             "truncated",
         )
@@ -140,6 +141,7 @@ def _ir_signature(ir: dict[str, Any]) -> str:
         "schema": ir.get("schema"),
         "arg_names": ir.get("arg_names"),
         "arg_types": ir.get("arg_types"),
+        "container_elem": ir.get("container_elem"),
         "vars": ir.get("vars"),
         "entry": ir.get("entry"),
         "blocks": ir.get("blocks"),

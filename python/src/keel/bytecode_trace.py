@@ -33,8 +33,18 @@ SUPPORTED_OPS = frozenset(
         "CACHE",
         "LOAD_CONST",
         "LOAD_FAST",
-        "LOAD_FAST_LOAD_FAST",
         "LOAD_FAST_CHECK",
+        "LOAD_FAST_LOAD_FAST",
+        "LOAD_FAST_BORROW",
+        "LOAD_FAST_BORROW_LOAD_FAST_BORROW",
+        "LOAD_SMALL_INT",
+        "LOAD_GLOBAL",
+        "CALL",
+        "BINARY_SUBSCR",
+        "BUILD_TUPLE",
+        "UNPACK_SEQUENCE",
+        "STORE_FAST_STORE_FAST",
+        "SWAP",
         "STORE_FAST",
         "STORE_FAST_STORE_FAST",
         "BINARY_OP",
@@ -54,6 +64,8 @@ SUPPORTED_OPS = frozenset(
         "FOR_ITER",
         "GET_ITER",
         "END_FOR",
+        "POP_ITER",
+        "NOT_TAKEN",
         "POP_TOP",
         "RETURN_VALUE",
         "RETURN_CONST",
@@ -115,20 +127,46 @@ def _detect_loop(events: list[dict[str, Any]], instrs: dict[int, Any]) -> dict[s
     header, backedge = best
     body: set[int] = set()
     counts: dict[int, int] = {}
+    op_by_offset: dict[int, str] = {}
     ops: list[str] = []
     for event in events:
         offset = event["offset"]
         if header <= offset <= backedge:
             body.add(offset)
             counts[offset] = counts.get(offset, 0) + 1
+            op_by_offset[offset] = event["op"]
             op = event["op"]
             if op not in ops:
                 ops.append(op)
-    # "iterations" = how many times the loop body actually ran; counted from the
-    # busiest non-header body offset so rotated while-loops (whose header is the
-    # body start) and for-loops (whose header is FOR_ITER) both report the body
-    # trip count.
-    body_counts = [count for offset, count in counts.items() if offset != header]
+    # "iterations" = how many times the loop body actually ran. For-loops and
+    # rotated 3.13 while-loops start their body at the header; 3.14 top-tested
+    # while-loops put the exit test at the header and the body after the exit
+    # branch, so the test prefix (evaluated one extra time) must not be counted.
+    exit_branch = None
+    for offset in sorted(counts):
+        if op_by_offset.get(offset, "").startswith("POP_JUMP_IF_"):
+            ins = instrs.get(offset)
+            target = getattr(ins, "argval", None)
+            if isinstance(target, int) and (target > backedge or target < header):
+                exit_branch = offset
+                break
+    body_start = header
+    if exit_branch is not None:
+        after = [
+            offset
+            for offset in counts
+            if exit_branch < offset < backedge
+            and op_by_offset.get(offset) != "NOT_TAKEN"
+        ]
+        if after:
+            body_start = min(after)
+    body_counts = [
+        count
+        for offset, count in counts.items()
+        if offset >= body_start
+        and offset != header
+        and op_by_offset.get(offset) != "NOT_TAKEN"
+    ]
     iterations = max(body_counts) if body_counts else 0
     return {
         "header": header,
@@ -186,6 +224,7 @@ def trace_call(
     events: list[dict[str, Any]] = []
     type_feedback: dict[str, dict[str, Any]] = {}
     locals_types: dict[str, list[str]] = {}
+    container_elem_types: dict[str, list[str]] = {}
     unsupported: list[str] = []
     state = {"truncated": False, "budget_reached": False}
 
@@ -211,6 +250,31 @@ def trace_call(
         for value in values:
             if value not in entry["types"]:
                 entry["types"].append(value)
+
+    def record_container(name: str, value: Any) -> None:
+        # Bounded sample of container element types (used by indexed loops
+        # like `xs[i]`); runtime kernels still guard every element.
+        if not isinstance(value, (list, tuple)):
+            return
+        existing = container_elem_types.get(name)
+        if existing:
+            return
+        found: list[str] = []
+        limit = min(len(value), 16)
+        for index in range(limit):
+            tname = _type_name(value[index])
+            if tname not in found:
+                found.append(tname)
+        if found:
+            container_elem_types[name] = found
+
+    def record_local_value(name: str, value: Any) -> str:
+        tname = _type_name(value)
+        seen = locals_types.setdefault(name, [])
+        if tname not in seen:
+            seen.append(tname)
+        record_container(name, value)
+        return tname
 
     def note_unsupported(opname: str) -> None:
         if opname not in SUPPORTED_OPS and opname not in unsupported:
@@ -240,25 +304,23 @@ def trace_call(
                 }
             )
             try:
-                if opname in ("LOAD_FAST", "LOAD_FAST_CHECK"):
+                if opname in (
+                    "LOAD_FAST",
+                    "LOAD_FAST_CHECK",
+                    "LOAD_FAST_BORROW",
+                ):
                     name = ins.argval
                     if name in frame.f_locals:
-                        tname = _type_name(frame.f_locals[name])
+                        tname = record_local_value(name, frame.f_locals[name])
                         record_value_types(offset, opname, [tname])
-                        seen = locals_types.setdefault(name, [])
-                        if tname not in seen:
-                            seen.append(tname)
-                elif opname == "LOAD_FAST_LOAD_FAST":
+                elif opname in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
                     names = ins.argval
                     if isinstance(names, tuple) and len(names) == 2:
                         vals = []
                         for name in names:
                             if name in frame.f_locals:
-                                tname = _type_name(frame.f_locals[name])
+                                tname = record_local_value(name, frame.f_locals[name])
                                 vals.append(tname)
-                                seen = locals_types.setdefault(name, [])
-                                if tname not in seen:
-                                    seen.append(tname)
                         if len(vals) == 2:
                             # keep operand positions: record each distinct pair once
                             key = str(offset)
@@ -271,6 +333,8 @@ def trace_call(
                                     entry["types"].append(value)
                 elif opname == "LOAD_CONST":
                     record_value_types(offset, opname, [_type_name(ins.argval)])
+                elif opname == "LOAD_SMALL_INT":
+                    record_value_types(offset, opname, ["int"])
                 elif opname == "STORE_FAST":
                     # Record on next read; value is still on the stack here.
                     pass
@@ -308,6 +372,7 @@ def trace_call(
         "loop": loop,
         "type_feedback": type_feedback,
         "locals_types": locals_types,
+        "container_elem_types": container_elem_types,
         "unsupported_ops": unsupported,
         "truncated": bool(state["truncated"]),
     }

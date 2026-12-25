@@ -230,3 +230,26 @@
 - PyPI 发布 `keel-rt 0.9.0` 后，用本机默认 `python3`（3.14.7）建全新 venv 安装冒烟：`keel --version` 为 0.9.0；`keel build` 200000 元素 `sum_sq` list 循环时输出正确结果 `164175000.0`，但报告为「没加速」：`unsupported opcode LOAD_FAST_BORROW at offset 6`（3.14 把部分 `LOAD_FAST` 换成 `LOAD_FAST_BORROW` / `LOAD_FAST_BORROW_LOAD_FAST_BORROW` 等新操作码），自动保持解释执行并给出中文原因，不产生错误结果。
 - 用 `.venv`（Python 3.13.15）从 PyPI wheel 安装同样脚本：`keel build` → `已加速 1 个：sum_sq 加速 13.4x`、热 `keel run` 命中缓存并输出一致结果。说明 0.9.0 的字节码 JIT 在 3.13 实测通过；3.14 为**安全降级但未加速**，需要把 3.14 的借用加载类操作码（以及后续测试覆盖）加入 S1/S2 白名单后再宣称支持；S1 验收原文即注明“3.10+ 可用（3.13 实测）”。
 - 处理：不热改已发布版本；记入 M6 后续兼容 backlog，S5（控制流扩展）时一并加 3.14 字节码兼容测试与白名单。
+
+
+## F023：M6-S5 —— 控制流全面覆盖与 Python 3.14 兼容实测
+
+- 测试：`tests/test_m6_controlflow.py` 17 条（先写测试确认红 → 实现后全绿）；M6 合计 54 条在 **Python 3.13.15** 与 **Python 3.14.7** 均全绿。
+- 单测基准（3.13.15，macOS，5 次交错中位数，内核 vs CPython）：
+  | 函数 | 输入规模 | Python (ms) | 内核 (ms) | 加速比 | ABI |
+  |---|---|---:|---:|---:|---|
+  | `while_count` | n=200000 | 6.613 | 0.085 | 78.22x | v1 |
+  | `break_continue` | list 100000（含负/continue/break） | 3.374 | 0.126 | 26.75x | v1 |
+  | `if_else` | float list 100000 | 1.969 | 0.079 | 24.97x | v1 |
+  | `min_max_span` | float list 100000 | 2.715 | 0.092 | 29.60x | v1 |
+  | `index_loop` | `range(len(xs))` 100000 | 2.430 | 0.134 | 18.16x | v1 |
+  | `while_index` | while + `len` + `xs[i]` 100000 | 3.165 | 0.100 | 31.79x | v1 |
+  | `range_sum` | `range(200000)` | 4.584 | 0.077 | 59.35x | v1 |
+  | `enum_weighted` | `enumerate(xs)` 100000 | 3.220 | 0.121 | 26.67x | v1 |
+  | `find_negative` | 提前 return 100000 | 0.986 | 0.082 | 11.99x | v1 |
+  | `sum_and_prod` | 双累加器元组返回 100000 | 1.846 | 0.171 | 10.77x | v2 |
+  | `nested_sum` | 双层 for 200×1000 | 1.328 | 0.116 | 11.43x | v1 |
+- 端到端 `keel build` 冒烟（3.13.15）：`sum_and_prod` 200k → 11.9x；`index_loop` 200k → 19.9x（热 `keel run` 19.9x 缓存命中）；`enum_weighted` 200k → 28.9x；`nested_sum` 200×500 → 13.2x；`abs_sum`（`s += abs(x)`）→ 没加速，报告显示 `unsupported CALL to 'abs' ... stays interpreted` 及中文改法。
+- **Python 3.14.7 修复验证（F022 关闭）**：`PYTHONPATH=python/src /opt/homebrew/bin/python3.14 -m unittest tests.test_m6_*` 54/54 通过；3.14 下 `keel build sum_sq`（200k float list）→ 17.9x，热 `keel run` 17.9x 缓存命中。3.14 差异：`LOAD_FAST_BORROW*`、`LOAD_SMALL_INT`、`POP_ITER`、`NOT_TAKEN`、`BINARY_OP "[]"`、`SWAP 2`；顶测 while 的 header 条件会比循环体多执行 1 次（已修正 iterations 统计）。
+- 边界：容器元素类型来自前 16 个元素的有界采样（仅 IR 选型），运行时逐元素精确类型/越界守卫仍是否决权；元组返回最多 4 个数值元素；`range` 仅单参数；单测与端到端均不改变阈值（1.2x）。
+- 全量回归：**185 条 → 184 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。

@@ -234,3 +234,15 @@
 - **决定**：(1) 截断 trace 仅在“未观测到完整循环”（`loop` 为空或 `iterations<1`，如超大直线函数）时拒绝并报 `trace_truncated`；已观测完整循环体则继续构建 IR/编译（安全性仍由 S2 类型检查 + S3 守卫 + S4 差分验证保证）；(2) 失败原因取舍：字节码 `prepared` 优先；若数值 AST 模式匹配（`numeric.pattern` 非空）且数值失败原因是 ndarray `dtype`/`shape`，保留数值建议（如 int 初值改 `0.0`、dtype 转换）；否则字节码新增原因（`unstable type` / `truncated` / `unsupported opcode`）覆盖，其他（如动态属性/字典字段/调用等 M5 已覆盖的 AST 近因）保留数值原因；(3) 验收主线（冷 build ≥3x、热 run 命中缓存不重编译、守卫回退可见、不支持的写法明确报原因）不变。
 - **代价/边界**：循环体单次执行超过 20000 事件的超大循环体仍会因未完成一圈而被拒绝（提示拆分函数，属预期边界）；字节码路径与数值路径的失败原因按上述规则二选一展示（只展示更相关的一条，避免互相误导）。
 - **验证**：`tests/test_m6_runtime.py` 7 条全绿（含 13.40x 基准、热运行不重追踪/不重编译、守卫回退计数、unsupported_bytecode/unstable_type/trace_truncated 三类报告类别、缓存 key 对 code_hash/trace_signature/hardware 敏感）；全量 167 条 → 166 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+
+
+## D029：M6-S5 —— 控制流扩展、ABI v1/v2 双版本、容器元素采样与 Python 3.14 兼容
+
+- **背景**：S5 计划要求覆盖 while/break/continue/if-else/min-max/索引循环/range/len/enumerate/多返回/元组返回，并补上 F022 暴露的 Python 3.14 操作码兼容；实现中遇到三个需要明确记录的边界：元组返回需要多个输出槽、索引/枚举需要容器元素类型、3.14 顶测 while 的 loop iterations 会把条件前缀多算一次。
+- **决定**：
+  1. **ABI 双版本**：标量返回内核继续生成 `keel-bc-v1`（保持 v0.9.0 已缓存内核与现有签名不变）；只要 IR 中存在元组返回就生成 `keel-bc-v2`（`keel_bc_call(nargs, a0..a3, out_n, out_tags, out_fs, out_is)`，最多 `MAX_OUT=4` 个输出槽，Python 侧按 tag 还原 float/int/bool 并组装 tuple）；`BytecodeKernel` 读 `keel_bc_abi()` 分派 v1/v2。
+  2. **容器元素类型来源**：S1 trace 新增 `container_elem_types`（每个容器变量首次读取时有界采样前 16 个元素，最多记录两种类型）；S2 `build_ir` 只在唯一且为数值类型时写入 IR 的 `container_elem`，缺失/不稳定时对 `xs[i]`/`enumerate(xs)` 抛 `NotCompilable`；运行时仍按逐元素精确类型+越界守卫，采样仅用于静态选型。
+  3. **Python 3.14 兼容在 S5 内完成**：trace/IR 归一化 `LOAD_FAST_BORROW`、`LOAD_FAST_BORROW_LOAD_FAST_BORROW`、`LOAD_SMALL_INT`、`POP_ITER`、`NOT_TAKEN`、`BINARY_OP "[]"`、`SWAP 2`；`END_FOR`/`POP_ITER` 作为簿记不弹栈，3.13 的 bookkeeping `POP_TOP` 跳过，嵌套循环保留外层迭代器；loop iterations 对 3.14 顶测 while 跳过条件前缀（header..exit branch）与 `NOT_TAKEN`，3.13 rotated while 仍从 header 计。
+  4. **不支持的调用**：仅 `len`（1 参数、list/tuple）、`range`（1 参数、int/bool）、`enumerate`（1 参数、list/tuple）允许；其它 `CALL` 抛 `unsupported CALL to '<name>'` 并保持解释执行，`advice.py` 归入 `unsupported_bytecode` 给中文原因/改法。
+- **代价/边界**：元组返回最多 4 个元素（每个元素仅 float/int/bool）；`range` 只支持单参数 `range(stop)`（不支持 start/step）；索引只支持 list/tuple + int 索引，越界或元素类型不符时整次回退 Python（由 Python 抛原始异常）；`enumerate` 仅支持直接遍历 list/tuple 变量；嵌套循环支持直接双层 for，不支持在循环内改变外层容器结构（运行时长度快照/逐元素守卫保证安全回退）；3.14 的 `NOT_TAKEN` 计入 trace events/loop body_offsets 但不计入 iterations。
+- **验证**：`tests/test_m6_controlflow.py` 17 条全绿（3.13.15 与 3.14.7）；M6 合计 54 条在两版本均全绿；11 个 S5 函数单测基准 10.77x–78.22x；端到端 `keel build` 冒烟 sum_and_prod 11.9x / index_loop 19.9x / enum_weighted 28.9x / nested_sum 13.2x；3.14.7 下 `keel build sum_sq` 17.9x、热 run 17.9x；全量 185 条 → 184 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。

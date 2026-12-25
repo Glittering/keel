@@ -37,6 +37,10 @@ def with_len(xs):
     return len(xs)
 
 
+def with_method(text):
+    return text.upper()
+
+
 def helper(v):
     return v * 2
 
@@ -71,11 +75,22 @@ def variant_b(xs):
     return total
 
 
+_LOAD_OPS = ("LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_BORROW")
+_PAIR_OPS = ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW")
+
+
 def _offset_of(fn, opname, argval=None):
     for ins in dis.get_instructions(fn):
         if ins.opname == opname and (argval is None or ins.argval == argval):
             return ins.offset
     raise AssertionError(f"opcode {opname} ({argval!r}) not found in {fn.__name__}")
+
+
+def _offset_of_load(fn, argval):
+    for ins in dis.get_instructions(fn):
+        if ins.opname in _LOAD_OPS and ins.argval == argval:
+            return ins.offset, ins.opname
+    raise AssertionError(f"load of {argval!r} not found in {fn.__name__}")
 
 
 def _backedge_of(fn):
@@ -121,15 +136,15 @@ class TraceTests(unittest.TestCase):
         self.assertIn("JUMP_BACKWARD", loop["ops"])
         self.assertEqual(loop["body_offsets"], sorted(set(body)))
 
-        x_load = _offset_of(sum_sq, "LOAD_FAST", "x")
+        x_load, x_op = _offset_of_load(sum_sq, "x")
         self.assertIn(str(x_load), trace["type_feedback"])
-        self.assertEqual(trace["type_feedback"][str(x_load)]["op"], "LOAD_FAST")
+        self.assertEqual(trace["type_feedback"][str(x_load)]["op"], x_op)
         self.assertEqual(trace["type_feedback"][str(x_load)]["types"], ["float"])
         self.assertEqual(trace["locals_types"].get("x"), ["float"])
         # combined LOAD_FAST_LOAD_FAST site records both operand types
         pair = None
         for ins in dis.get_instructions(sum_sq):
-            if ins.opname == "LOAD_FAST_LOAD_FAST":
+            if ins.opname in _PAIR_OPS:
                 pair = ins.offset
                 break
         if pair is not None:
@@ -148,11 +163,7 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(trace["loop"]["header"], header)
         self.assertEqual(trace["loop"]["backedge"], backedge)
         self.assertEqual(trace["loop"]["iterations"], 3)
-        x_load = None
-        for ins in dis.get_instructions(count_pos):
-            if ins.opname == "LOAD_FAST" and ins.argval == "x":
-                x_load = ins.offset
-                break
+        x_load, _x_op = _offset_of_load(count_pos, "x")
         self.assertEqual(trace["type_feedback"][str(x_load)]["types"], ["int"])
         self.assertIn("COMPARE_OP", trace["loop"]["ops"])
 
@@ -162,11 +173,7 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(trace["loop"]["header"], target)
         self.assertEqual(trace["loop"]["backedge"], backedge)
         self.assertEqual(trace["loop"]["iterations"], 4)
-        i_load = None
-        for ins in dis.get_instructions(while_count):
-            if ins.opname == "LOAD_FAST" and ins.argval == "i":
-                i_load = ins.offset
-                break
+        i_load, _i_op = _offset_of_load(while_count, "i")
         self.assertEqual(trace["type_feedback"][str(i_load)]["types"], ["int"])
 
     def test_event_budget_truncates_but_result_is_unchanged(self):
@@ -179,10 +186,15 @@ class TraceTests(unittest.TestCase):
         self.assertAlmostEqual(sum(x * x for x in data), sum_sq(data))
         self.assertIsNone(sys.gettrace())
 
-    def test_unsupported_ops_are_reported(self):
+    def test_supported_ops_have_no_false_unsupported(self):
         trace = trace_function(with_len, ([1, 2],))
-        self.assertIn("CALL", trace["unsupported_ops"])
+        self.assertEqual(trace["unsupported_ops"], [])
         self.assertEqual(trace["function"], "with_len")
+
+    def test_unsupported_ops_are_reported(self):
+        trace = trace_function(with_method, ("abc",))
+        self.assertIn("LOAD_ATTR", trace["unsupported_ops"])
+        self.assertEqual(trace["function"], "with_method")
 
     def test_only_target_code_events_are_recorded(self):
         trace = trace_function(outer, ([1.0, 2.0],))

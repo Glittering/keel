@@ -25,7 +25,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 ABI = "keel-bc-v1"
+ABI_V2 = "keel-bc-v2"
 MAX_ARGS = 4
+MAX_OUT = 4
 
 
 class BCCompileError(RuntimeError):
@@ -42,6 +44,11 @@ typedef struct {
     Py_ssize_t idx;
     int is_tuple;
 } KeelIter;
+
+typedef struct {
+    int64_t cur;
+    int64_t stop;
+} KeelRange;
 
 static void keel_iter_init(KeelIter* it, PyObject* seq, int is_tuple) {
     it->seq = seq;
@@ -159,6 +166,97 @@ static int keel_fmod_py_op(double a, double b, double* out) {
     return 1;
 }
 
+
+static void keel_range_init(KeelRange* r, int64_t stop) {
+    r->cur = 0;
+    r->stop = stop;
+}
+static int keel_range_next(KeelRange* r, int64_t* out) {
+    if (r->cur >= r->stop) return 0;
+    *out = r->cur;
+    r->cur += 1;
+    return 1;
+}
+
+static int keel_seq_get(PyObject* seq, int64_t idx, PyObject** out) {
+    Py_ssize_t len;
+    int is_tuple;
+    if (PyList_CheckExact(seq)) { len = PyList_GET_SIZE(seq); is_tuple = 0; }
+    else if (PyTuple_CheckExact(seq)) { len = PyTuple_GET_SIZE(seq); is_tuple = 1; }
+    else return 0;
+    if (idx < 0) idx += (int64_t)len;
+    if (idx < 0 || idx >= (int64_t)len) return 0;
+    Py_ssize_t pos = (Py_ssize_t)idx;
+    *out = is_tuple ? PyTuple_GET_ITEM(seq, pos) : PyList_GET_ITEM(seq, pos);
+    return 1;
+}
+static int keel_subscr_f(PyObject* seq, int64_t idx, double* out) {
+    PyObject* item = NULL;
+    if (!keel_seq_get(seq, idx, &item)) return 0;
+    if (!PyFloat_CheckExact(item)) return 0;
+    *out = PyFloat_AS_DOUBLE(item);
+    return 1;
+}
+static int keel_subscr_i(PyObject* seq, int64_t idx, int64_t* out) {
+    PyObject* item = NULL;
+    if (!keel_seq_get(seq, idx, &item)) return 0;
+    if (!PyLong_CheckExact(item)) return 0;
+    int overflow = 0;
+    long long value = PyLong_AsLongLongAndOverflow(item, &overflow);
+    if (overflow || (value == -1 && PyErr_Occurred())) { PyErr_Clear(); return 0; }
+    *out = (int64_t)value;
+    return 1;
+}
+static int keel_subscr_b(PyObject* seq, int64_t idx, int64_t* out) {
+    PyObject* item = NULL;
+    if (!keel_seq_get(seq, idx, &item)) return 0;
+    if (!PyBool_Check(item)) return 0;
+    *out = (item == Py_True) ? 1 : 0;
+    return 1;
+}
+static int64_t keel_len(PyObject* seq) {
+    if (PyList_CheckExact(seq)) return (int64_t)PyList_GET_SIZE(seq);
+    if (PyTuple_CheckExact(seq)) return (int64_t)PyTuple_GET_SIZE(seq);
+    return 0;
+}
+
+static int keel_enum_next_f(KeelIter* it, int64_t* out_idx, double* out_val) {
+    if (it->idx >= it->len) return 0;
+    PyObject* item = it->is_tuple
+        ? PyTuple_GET_ITEM(it->seq, it->idx)
+        : PyList_GET_ITEM(it->seq, it->idx);
+    if (!PyFloat_CheckExact(item)) return -1;
+    *out_idx = (int64_t)it->idx;
+    *out_val = PyFloat_AS_DOUBLE(item);
+    it->idx++;
+    return 1;
+}
+static int keel_enum_next_i(KeelIter* it, int64_t* out_idx, int64_t* out_val) {
+    if (it->idx >= it->len) return 0;
+    PyObject* item = it->is_tuple
+        ? PyTuple_GET_ITEM(it->seq, it->idx)
+        : PyList_GET_ITEM(it->seq, it->idx);
+    if (!PyLong_CheckExact(item)) return -1;
+    int overflow = 0;
+    long long value = PyLong_AsLongLongAndOverflow(item, &overflow);
+    if (overflow || (value == -1 && PyErr_Occurred())) { PyErr_Clear(); return -1; }
+    *out_idx = (int64_t)it->idx;
+    *out_val = (int64_t)value;
+    it->idx++;
+    return 1;
+}
+static int keel_enum_next_b(KeelIter* it, int64_t* out_idx, int64_t* out_val) {
+    if (it->idx >= it->len) return 0;
+    PyObject* item = it->is_tuple
+        ? PyTuple_GET_ITEM(it->seq, it->idx)
+        : PyList_GET_ITEM(it->seq, it->idx);
+    if (!PyBool_Check(item)) return -1;
+    *out_idx = (int64_t)it->idx;
+    *out_val = (item == Py_True) ? 1 : 0;
+    it->idx++;
+    return 1;
+}
+
 """
 
 
@@ -210,8 +308,10 @@ def _ctype(type_name: str) -> str:
         return "int64_t"
     if type_name in ("list", "tuple"):
         return "PyObject*"
-    if type_name.startswith("iter<"):
+    if type_name.startswith("iter<") or type_name.startswith("enum<"):
         return "KeelIter"
+    if type_name == "range":
+        return "KeelRange"
     raise BCCompileError(f"unsupported IR type {type_name!r}")
 
 
@@ -291,15 +391,28 @@ def generate_c(ir: Mapping[str, Any]) -> str:
     if not blocks:
         raise BCCompileError("IR has no blocks")
 
+    abi = ABI_V2 if any(
+        block.get("term", {}).get("type") == "tuple" for block in blocks
+    ) else ABI
+
     lines: list[str] = [_PRELUDE]
-    lines.append(f'const char* keel_bc_abi(void) {{ return "{ABI}"; }}')
+    lines.append(f'const char* keel_bc_abi(void) {{ return "{abi}"; }}')
     lines.append("")
-    lines.append(
-        "int keel_bc_call(int64_t nargs, PyObject* a0, PyObject* a1, "
-        "PyObject* a2, PyObject* a3, int64_t* out_tag, double* out_f, int64_t* out_i) {"
-    )
-    lines.append("    (void)a0; (void)a1; (void)a2; (void)a3;")
-    lines.append("    (void)out_tag; (void)out_f; (void)out_i;")
+    if abi == ABI_V2:
+        lines.append(
+            "int keel_bc_call(int64_t nargs, PyObject* a0, PyObject* a1, "
+            "PyObject* a2, PyObject* a3, int64_t* out_n, int64_t* out_tags, "
+            "double* out_fs, int64_t* out_is) {"
+        )
+        lines.append("    (void)a0; (void)a1; (void)a2; (void)a3;")
+        lines.append("    (void)out_n; (void)out_tags; (void)out_fs; (void)out_is;")
+    else:
+        lines.append(
+            "int keel_bc_call(int64_t nargs, PyObject* a0, PyObject* a1, "
+            "PyObject* a2, PyObject* a3, int64_t* out_tag, double* out_f, int64_t* out_i) {"
+        )
+        lines.append("    (void)a0; (void)a1; (void)a2; (void)a3;")
+        lines.append("    (void)out_tag; (void)out_f; (void)out_i;")
 
     # Declare all IR variables as unboxed locals.
     for name, tname in vars_table.items():
@@ -309,11 +422,16 @@ def generate_c(ir: Mapping[str, Any]) -> str:
             lines.append(f"    int64_t {_cname(name)} = 0;")
         elif tname in ("list", "tuple"):
             lines.append(f"    PyObject* {_cname(name)} = NULL;")
-        elif tname.startswith("iter<"):
+        elif tname.startswith("iter<") or tname.startswith("enum<"):
             lines.append(
                 f"    KeelIter {_cname(name)}; {_cname(name)}.seq = NULL; "
                 f"{_cname(name)}.len = 0; {_cname(name)}.idx = 0; "
                 f"{_cname(name)}.is_tuple = 0;"
+            )
+        elif tname == "range":
+            lines.append(
+                f"    KeelRange {_cname(name)}; {_cname(name)}.cur = 0; "
+                f"{_cname(name)}.stop = 0;"
             )
         else:
             raise BCCompileError(f"unsupported variable type {tname!r} for {name!r}")
@@ -328,7 +446,7 @@ def generate_c(ir: Mapping[str, Any]) -> str:
         lines.append(f"{block['label']}: ;")
         for instr in block.get("instrs") or []:
             lines.extend(_gen_instr(instr, vars_table))
-        lines.extend(_gen_term(block, vars_table, index, block_list))
+        lines.extend(_gen_term(block, vars_table, index, block_list, abi))
 
     lines.append("    return 1;")
     lines.append("}")
@@ -345,11 +463,37 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
         src_expr = _expr(src)
         src_type = _operand_type(src, vars_table)
         return [_assign(dst, src_expr, dst_type, src_type)]
-    if op == "iter_init":
+    if op in ("iter_init", "enum_init"):
         dst = _cname(instr["dst"])
         src = _expr(instr["src"])
         return [
             f"    keel_iter_init(&{dst}, {src}, PyTuple_CheckExact({src}) ? 1 : 0);"
+        ]
+    if op == "len":
+        dst = _cname(instr["dst"])
+        src = _expr(instr["src"])
+        return [
+            f"    if (!PyList_CheckExact({src}) && !PyTuple_CheckExact({src})) return 1;",
+            f"    {dst} = keel_len({src});",
+        ]
+    if op == "range_init":
+        dst = _cname(instr["dst"])
+        stop = _expr(instr["stop"])
+        return [f"    keel_range_init(&{dst}, {stop});"]
+    if op == "subscr":
+        dst = _cname(instr["dst"])
+        container = _expr(instr["container"])
+        index = _expr(instr["index"])
+        elem = instr.get("elem")
+        helper = {
+            "float": "keel_subscr_f",
+            "int": "keel_subscr_i",
+            "bool": "keel_subscr_b",
+        }.get(elem)
+        if helper is None:
+            raise BCCompileError(f"unsupported subscript element type {elem!r}")
+        return [
+            f"    if (!{helper}({container}, (int64_t)({index}), &{dst})) return 1;"
         ]
     if op == "binop":
         return _gen_binop(instr, vars_table)
@@ -447,6 +591,7 @@ def _gen_term(
     vars_table: Mapping[str, str],
     index: int,
     blocks: list[Mapping[str, Any]],
+    abi: str = ABI,
 ) -> list[str]:
     term = block.get("term") or {}
     op = term.get("op")
@@ -479,21 +624,94 @@ def _gen_term(
             f"if (_r == 0) goto {term['if_done']}; }}",
             f"    goto {cont};",
         ]
+    if op == "range_next":
+        it = _cname(term["iter"])
+        dst = _cname(term["dst"])
+        cont = term.get("continue")
+        if cont is None:
+            cont = blocks[index + 1]["label"] if index + 1 < len(blocks) else None
+        if cont is None:
+            raise BCCompileError("range_next has no continue target")
+        return [
+            f"    if (!keel_range_next(&{it}, &{dst})) goto {term['if_done']};",
+            f"    goto {cont};",
+        ]
+    if op == "enum_next":
+        elem = term.get("elem")
+        helper = {
+            "float": ("keel_enum_next_f", "double"),
+            "int": ("keel_enum_next_i", "int64_t"),
+            "bool": ("keel_enum_next_b", "int64_t"),
+        }.get(elem)
+        if helper is None:
+            raise BCCompileError(f"unsupported enum element type {elem!r}")
+        fn_name, _ctype_name = helper
+        it = _cname(term["iter"])
+        idx_dst = _cname(term["index"])
+        dst = _cname(term["dst"])
+        cont = term.get("continue")
+        if cont is None:
+            cont = blocks[index + 1]["label"] if index + 1 < len(blocks) else None
+        if cont is None:
+            raise BCCompileError("enum_next has no continue target")
+        return [
+            f"    {{ int _r = {fn_name}(&{it}, &{idx_dst}, &{dst}); "
+            f"if (_r < 0) return 1; if (_r == 0) goto {term['if_done']}; }}",
+            f"    goto {cont};",
+        ]
     if op == "return":
         rtype = term.get("type")
+        if rtype == "tuple":
+            values = list(term.get("values") or [])
+            types = list(term.get("types") or [])
+            if len(values) != len(types) or not (1 <= len(values) <= MAX_OUT):
+                raise BCCompileError("invalid tuple return")
+            if abi != ABI_V2:
+                raise BCCompileError("tuple return requires keel-bc-v2")
+            out_lines: list[str] = []
+            for slot, (value, vtype) in enumerate(zip(values, types)):
+                if vtype == "float":
+                    out_lines.append(
+                        f"    out_tags[{slot}] = 0; out_fs[{slot}] = {_as_double(value, vars_table)};"
+                    )
+                elif vtype == "int":
+                    out_lines.append(
+                        f"    out_tags[{slot}] = 1; out_is[{slot}] = (int64_t)({_expr(value)});"
+                    )
+                elif vtype == "bool":
+                    out_lines.append(
+                        f"    out_tags[{slot}] = 2; out_is[{slot}] = ({_truth(value, vars_table)}) ? 1 : 0;"
+                    )
+                else:
+                    raise BCCompileError(f"unsupported tuple return element type {vtype!r}")
+            out_lines.append(f"    *out_n = {len(values)};")
+            out_lines.append("    return 0;")
+            return out_lines
         value = term["value"]
         expr = _expr(value)
         if rtype == "float":
+            if abi == ABI_V2:
+                return [
+                    "    *out_n = 1; out_tags[0] = 0; out_fs[0] = "
+                    f"{_as_double(value, vars_table)}; return 0;"
+                ]
             return [
                 f"    *out_tag = 0; *out_f = {_as_double(value, vars_table)}; return 0;"
             ]
         if rtype == "int":
+            if abi == ABI_V2:
+                return [
+                    f"    *out_n = 1; out_tags[0] = 1; out_is[0] = (int64_t)({expr}); return 0;"
+                ]
             return [f"    *out_tag = 1; *out_i = (int64_t)({expr}); return 0;"]
         if rtype == "bool":
+            truth = _truth(value, vars_table)
+            if abi == ABI_V2:
+                return [
+                    f"    *out_n = 1; out_tags[0] = 2; out_is[0] = ({truth}) ? 1 : 0; return 0;"
+                ]
             return [
-                "    *out_tag = 2; *out_i = ("
-                + _truth(value, vars_table)
-                + ") ? 1 : 0; return 0;"
+                "    *out_tag = 2; *out_i = (" + truth + ") ? 1 : 0; return 0;"
             ]
         raise BCCompileError(f"unsupported return type {rtype!r}")
     raise BCCompileError(f"unsupported terminator {op!r}")
@@ -580,7 +798,7 @@ def compile_ir(
 
 
 class BytecodeKernel:
-    """Loaded native bytecode kernel (`keel-bc-v1`)."""
+    """Loaded native bytecode kernel (`keel-bc-v1` or `keel-bc-v2`)."""
 
     def __init__(self, path: str | Path):
         import ctypes
@@ -599,24 +817,38 @@ class BytecodeKernel:
         abi_fn.restype = ctypes.c_char_p
         raw = abi_fn()
         self.abi = raw.decode("utf-8") if raw else ""
-        if self.abi != ABI:
+        if self.abi not in (ABI, ABI_V2):
             raise BCCompileError(
-                f"unsupported bytecode kernel ABI {self.abi!r} (expected {ABI!r})"
+                f"unsupported bytecode kernel ABI {self.abi!r} "
+                f"(expected {ABI!r} or {ABI_V2!r})"
             )
         try:
             call = self.lib.keel_bc_call
         except AttributeError as exc:
             raise BCCompileError("bytecode kernel has no keel_bc_call") from exc
-        call.argtypes = [
-            ctypes.c_int64,
-            ctypes.py_object,
-            ctypes.py_object,
-            ctypes.py_object,
-            ctypes.py_object,
-            ctypes.POINTER(ctypes.c_int64),
-            ctypes.POINTER(ctypes.c_double),
-            ctypes.POINTER(ctypes.c_int64),
-        ]
+        if self.abi == ABI_V2:
+            call.argtypes = [
+                ctypes.c_int64,
+                ctypes.py_object,
+                ctypes.py_object,
+                ctypes.py_object,
+                ctypes.py_object,
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_int64),
+            ]
+        else:
+            call.argtypes = [
+                ctypes.c_int64,
+                ctypes.py_object,
+                ctypes.py_object,
+                ctypes.py_object,
+                ctypes.py_object,
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_int64),
+            ]
         call.restype = ctypes.c_int
         self._call = call
         self._ctypes = ctypes
@@ -627,6 +859,43 @@ class BytecodeKernel:
             return False, None
         ctypes = self._ctypes
         padded = list(args) + [None] * (MAX_ARGS - len(args))
+        if self.abi == ABI_V2:
+            out_n = ctypes.c_int64(0)
+            out_tags = (ctypes.c_int64 * MAX_OUT)()
+            out_fs = (ctypes.c_double * MAX_OUT)()
+            out_is = (ctypes.c_int64 * MAX_OUT)()
+            status = self._call(
+                len(args),
+                padded[0],
+                padded[1],
+                padded[2],
+                padded[3],
+                ctypes.byref(out_n),
+                out_tags,
+                out_fs,
+                out_is,
+            )
+            if status != 0:
+                return False, None
+            count = int(out_n.value)
+            if count < 0 or count > MAX_OUT:
+                return False, None
+            values = []
+            for slot in range(count):
+                tag = int(out_tags[slot])
+                if tag == 0:
+                    values.append(float(out_fs[slot]))
+                elif tag == 1:
+                    values.append(int(out_is[slot]))
+                elif tag == 2:
+                    values.append(bool(out_is[slot]))
+                else:
+                    return False, None
+            if count == 0:
+                return True, None
+            if count == 1:
+                return True, values[0]
+            return True, tuple(values)
         tag = ctypes.c_int64(0)
         f_out = ctypes.c_double(0.0)
         i_out = ctypes.c_int64(0)
