@@ -276,3 +276,11 @@
 - 实测：`io_batch` 编译 2.87–3.05x e2e / 内核 4.89–5.19x；8/8 负载编译（100%），热几何 2.90x，mixed_io 1.75–1.76x，group_filter 6.71–7.01x；baseline 真实刷新并 `--check` 通过（退出 0）。
 - 全量回归：346 tests（首次 2 条 baseline 元数据失败已修，最终结果见 `/tmp/keel_m8_s5_tests2.log`）。
 - 文档：PLAN_M8 S5 标记进行中与已完成切片；D051/F043；下一步补 S5 剩余（分组聚合、zip/tuple 条件过滤显式测试）后进入 S6。
+
+
+### M8-S5 完成（收尾：tuple/zip 条件过滤、最大值聚合与分组建议）
+
+- 新增测试：tuple/zip 条件过滤与 `best_price` 差分/mutation/坏输入回退；动态字典分组中文建议（含 before/after 示例）。
+- 实现：`advice.py::_group_aggregation_advice` 识别动态 dict 分组并输出 `group_aggregation` 中文建议，不错误编译。
+- 结果：`tests/test_m8_pipeline.py` 4 条全绿；全量 348 条中 2 条计时敏感用例单独复跑通过（非功能回归）；S5 验收项满足（group_filter 6.71–7.01x、mixed_io 1.75–1.76x、io_batch 2.87–3.05x、8/8 编译、基线 check 通过）。
+- 文档：PLAN_M8 S5 标完成；D052/F044；下一步 S6 AOT 自动发现与冷启动优化（先写 `tests/test_m8_startup_aot.py`）。

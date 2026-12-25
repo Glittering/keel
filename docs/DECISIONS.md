@@ -470,3 +470,14 @@
   4. 守卫不缓存输入列表内容：每次调用直接读取当前 list/tuple 元素，天然满足清空/改值/改长度/替换整行后的立即正确性。
 - **验证**：`tests.test_m8_pipeline` 2 条全绿（构建 prepared/applied + 无 fallback/guard_failed；warm 输出与纯 Python 在空/空白/NaN/Inf/-0/工程记数/下划线/长小数/Unicode 空白/非法行/元组/非 str/列表 mutation 上逐行一致；perf gate；`io_batch` 2.87–3.05x e2e、内核 4.89–5.19x）。8 负载全量基线 8/8 编译（100%，回退率 0%，热几何 2.90–2.91x，mixed_io 1.75–1.76x，group_filter 6.71–7.01x）；`--check` 退出 0 `门禁：通过`。
 - **代价/边界**：批处理快路只覆盖精确 `strip()+if text:+float()+sum` 形状，不覆盖 `float(line)` 直读/自定义分隔/其他文本处理；未实现分组聚合（`dict[key] +=`/max）编译和专门中文建议，S5 仍标记进行中；非 ASCII 行整体回退 Python（安全优先）。不改动任何差分/验证/安全阈值。
+
+
+## D052：M8-S5（收尾）—— 条件过滤/最大值聚合显式差分与动态分组中文建议
+
+- **背景/证据**：S5 剩余要求覆盖 `list[tuple]`/`zip` 条件过滤聚合、分组聚合支持形状与守卫失败、不支持分组写法的中文建议（含改前/改后示例）；探针证实既有字节码引擎已能编译 tuple/zip 条件过滤与 `if row["price"] > best: best = row["price"]` 聚合，但动态字典分组 `out[key] = out.get(...) + ...` 因返回 dict/`BUILD_MAP` 不支持而只会落回通用 unsupported_bytecode 文案，缺少针对性中文建议。
+- **决定**：
+  1. 在 `tests/test_m8_pipeline.py` 增加显式差分测试：`tuple_filter`、`zip_filter`（含不等长 zip、NaN、±0、list/tuple 互换、清空/改行/扩容/整表替换 mutation、坏元素回退）与 `best_price`（dict 行字段修改/替换/缺字段回退）；断言 IR 含条件分支，正常输入必须命中内核且与 Python 同值，坏输入必须 `ok=False` 安全回退。
+  2. 对动态字典分组保持不编译（不伪造加速、不错误编译），在 `advice.py` 新增 `_group_aggregation_advice`：检测函数返回/初始化空 dict 或循环内下标写入，给出 `category="group_aggregation"`、中文原因和可直接照改的 before/after 示例（单累加器/最大值聚合、固定少量分组用标量累加器返回元组、动态 dict 保留 Python 并拆分标量汇总调用）。
+  3. 不修改字节码 ABI（仍只返回标量/固定元组），动态 dict 返回类型支持留待后续有强需求时再评估，避免为特例扩大内核返回协议风险。
+- **验证**：`tests.test_m8_pipeline` 4 条全绿（含 `io_batch` 语义/性能与 `group_aggregation` 建议断言）；`group_filter`/`mixed_io`/`tuple/zip/best` 无回归；全量 `tests` 348 tests，2 条机器负载敏感计时用例（`test_m6_ai` 的 ir-fast/ir-slow 对比、`test_m7_rows` nested_loops 11.13x vs 基线 60% 门槛 11.79x）失败后单独复跑 2.9s 均通过，非功能回归；8 负载基线 `--check` 已通过。
+- **代价/边界**：动态字典分组仍由 Python 执行（输出中文改写建议）；固定分组/最大值等标量聚合可自动编译；tuple/zip 元素类型不匹配或缺失字段仍逐项回退 Python。

@@ -505,3 +505,11 @@
 - **全量 8 负载基线**（`/tmp/keel_m8_s5_full1.json`）：8/8 编译（覆盖率 100%，回退率 0%，缓存写入/命中/失效 8/8/0），热几何 2.90x、冷 0.27x、内核 25.31x；numeric_stats 2.99x、etl_rows 3.59x、text_clean 2.26x、nested_matrix 2.62x、mixed_io 1.76x（≥1.5x）、call_chain 2.30x、group_filter 6.71x、io_batch 2.87x。基线刷新为 `kind=baseline` 后 `--check`（`/tmp/keel_m8_s5_check.log`）退出 0：8/8 编译、热几何 2.91x、内核 27.91x、`门禁：通过`。
 - **回归**：首次全量 346 条中 2 条失败均为刷新的 baseline 缺少 `kind=baseline`（测试元数据要求）；补回 `kind`/沿用 gate 后 `test_m8_workloads` + `test_m7_e2e` 相关 11 条通过；最终全量复跑 `/tmp/keel_m8_s5_tests2.log`：346 tests in 219.408s，OK（skipped=2）。
 - **结论**：S5 批量文本行解析切片完成；S5 剩余分组聚合与 zip/tuple 条件过滤显式覆盖，随后进入 S6。
+
+
+## F044：M8-S5 收尾（tuple/zip 条件过滤、best 聚合与分组建议）
+
+- **tuple/zip 条件过滤**：`tuple_filter`（`if row[0] >= 3: total += row[1] * row[0]`）、`zip_filter`（`for qty, price in zip(qtys, prices): if qty >= 3: total += price * qty`）、`best_price`（`if row["price"] > best: best = row["price"]`）均成功编译并含 branch/jump IR；与纯 Python 在空/单元素/NaN/±0/list↔tuple/不等长 zip/特殊值上同值，正常输入 kernel 命中；tuple 行修改、清空、扩容，zip 单列修改/整表替换，dict 字段修改/整行替换后立即正确；坏元素/缺字段返回 `ok=False` 安全回退。
+- **动态字典分组建议**：`group_sum`（`out={}; out[key]=out.get(key,0.0)+row["price"]`）构建结果为 `not_supported`（未生成 bytecode 内核），`advice.not_accelerated[group_sum]` 输出 `category=group_aggregation`、中文原因含“分组”、建议含 `before`（原始 `out = {}` 函数）与 `after`（可编译 `best_price` 示例）。
+- **回归**：`tests.test_m8_pipeline` 4 条全绿（8.0s）；全量 `tests` 348 条（238.6s）中 2 条计时敏感用例失败：`test_m6_ai::test_multiple_kernel_candidates_pick_fastest`（ir-slow 误选，计时噪声）与 `test_m7_rows::test_other_bench_cases_stay_within_regression_tolerance`（nested_loops 11.1317x vs 门槛 11.79132x），单独复跑两条 2.913s OK；非本次改动功能回归。
+- **结论**：S5 验收项满足，进入 S6 AOT 自动发现与冷启动优化。
