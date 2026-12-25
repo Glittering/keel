@@ -59,32 +59,101 @@ def _make_cpu_limit(soft_seconds: int):
     return _apply
 
 
-def _sample_rss_kb(pid: int) -> int:
-    """Current resident set size in KB, or 0 when the process is already gone.
+def _terminated_by_signal(returncode: int) -> int | None:
+    """Signal number that terminated the process, including wrapper exit codes.
 
-    macOS: sandbox-exec execs Python, so pid is the Python process.
-    TODO(Linux): under bwrap, Python is a child; aggregate RSS by process group
-    before claiming the Linux full path (currently unverified on real Linux).
+    POSIX subprocesses report -signal; wrappers such as bwrap exit with
+    128+signal when their child dies by signal.
     """
+    if returncode < 0:
+        return -returncode
+    if 128 < returncode <= 192:
+        return returncode - 128
+    return None
+
+
+def _parse_ps_cpu_ms(text: str) -> float:
+    """Parse `ps -o time=` output (M:SS.cc, HH:MM:SS, or D-HH:MM:SS) to ms."""
+    text = text.strip()
+    if not text:
+        return 0.0
+    days = 0
+    if "-" in text:
+        day_part, text = text.split("-", 1)
+        try:
+            days = int(day_part)
+        except ValueError:
+            return 0.0
+    try:
+        parts = [float(p) for p in text.split(":")]
+    except ValueError:
+        return 0.0
+    if not parts:
+        return 0.0
+    seconds = 0.0
+    for part in parts:
+        seconds = seconds * 60.0 + part
+    return (days * 86400.0 + seconds) * 1000.0
+
+
+def _sample_group_usage_kb_ms(pid: int) -> tuple[int, float]:
+    """Sum RSS (KB) and CPU time (ms) across process group `pid`."""
+    rss_total = 0
+    cpu_total = 0.0
     try:
         completed = subprocess.run(
-            [_ps_bin(), "-o", "rss=", "-p", str(pid)],
+            [_ps_bin(), "-axo", "rss=,time=,pgid="],
             capture_output=True,
             text=True,
             timeout=1.0,
         )
     except (OSError, subprocess.SubprocessError):
-        return 0
-    if completed.returncode != 0:
-        return 0
-    text = completed.stdout.strip()
-    if not text:
-        return 0
+        completed = None
+    if completed is not None and completed.returncode == 0:
+        for line in completed.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            try:
+                pgid = int(parts[-1])
+                rss = int(parts[0])
+            except ValueError:
+                continue
+            if pgid == pid:
+                rss_total += rss
+                cpu_total += _parse_ps_cpu_ms(" ".join(parts[1:-1]))
+        if rss_total > 0:
+            return rss_total, cpu_total
+    # Fallback for platforms where pgid listing fails: leader only.
     try:
-        return int(text.splitlines()[0].strip())
+        completed = subprocess.run(
+            [_ps_bin(), "-o", "rss=,time=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0, 0.0
+    if completed.returncode != 0:
+        return 0, 0.0
+    line = completed.stdout.strip()
+    if not line:
+        return 0, 0.0
+    parts = line.split(None, 1)
+    try:
+        return int(parts[0]), (_parse_ps_cpu_ms(parts[1]) if len(parts) > 1 else 0.0)
     except ValueError:
-        return 0
+        return 0, 0.0
 
+
+def _sample_rss_kb(pid: int) -> int:
+    """Resident set size (KB) of the process group led by pid, or 0.
+
+    macOS sandbox-exec execs Python so the leader is the process; Linux bwrap
+    forks Python as a child in the same process group.  Summing every group
+    member keeps memory quotas effective on both backends.
+    """
+    return _sample_group_usage_kb_ms(pid)[0]
 
 def _kill_group(pid: int, sig: int = signal.SIGKILL) -> None:
     try:
@@ -134,12 +203,30 @@ def _wait_with_limits(
             break
 
         if now >= next_probe:
-            rss_kb = _sample_rss_kb(proc.pid)
+            rss_kb, cpu_sample_ms = _sample_group_usage_kb_ms(proc.pid)
             if rss_kb > peak_rss_kb:
                 peak_rss_kb = rss_kb
             if rss_kb / 1024.0 > policy.mem_mb:
                 reason = "memory_limit"
                 _kill_group(proc.pid)
+                break
+            # RLIMIT_CPU is the primary mechanism, but sandbox-exec on macOS
+            # and bwrap on Linux may not deliver SIGXCPU reliably; enforce the
+            # same quota from group CPU time as a backstop.
+            if policy.cpu_ms > 0 and cpu_sample_ms >= policy.cpu_ms:
+                reason = "cpu_limit"
+                _kill_group(proc.pid, int(signal.SIGXCPU))
+                cpu_grace_deadline = now + 0.2
+                while time.monotonic() < cpu_grace_deadline:
+                    try:
+                        done_pid, _ = os.waitpid(proc.pid, os.WNOHANG)
+                    except InterruptedError:
+                        continue
+                    if done_pid != 0:
+                        break
+                    time.sleep(0.01)
+                else:
+                    _kill_group(proc.pid)
                 break
             next_probe = now + probe_interval
 
@@ -147,8 +234,8 @@ def _wait_with_limits(
 
     returncode, rusage = _reap(proc.pid)
     proc.returncode = returncode
-    if reason is not None and returncode >= 0:
-        # The process exited on its own between our check and the kill.
+    if reason is not None and returncode == 0:
+        # The process exited cleanly on its own between our check and the kill.
         reason = None
     return returncode, rusage, reason, peak_rss_kb / 1024.0
 
@@ -160,7 +247,7 @@ def _exit_info(returncode: int) -> dict[str, Any]:
         exit_signal: int | None = sig
     else:
         code = returncode
-        exit_signal = None
+        exit_signal = _terminated_by_signal(returncode)
     if returncode == 0:
         status = "ok"
     elif exit_signal is not None:
@@ -317,17 +404,25 @@ def run_script(
 
     # CPU limit shows up as SIGXCPU. If a script ignores SIGXCPU, RLIMIT_CPU's
     # hard limit kills it with SIGKILL one CPU-second later.
-    if reason is None and returncode == -int(signal.SIGXCPU):
+    term_sig = _terminated_by_signal(returncode)
+    if reason is None and term_sig == int(signal.SIGXCPU):
         reason = "cpu_limit"
     elif (
         reason is None
-        and returncode == -int(signal.SIGKILL)
+        and term_sig == int(signal.SIGKILL)
         and cpu_ms >= policy.cpu_ms
     ):
         reason = "cpu_limit"
 
     exit_info = _exit_info(returncode)
     status = exit_info.pop("_status")
+    if reason == "cpu_limit":
+        # Report the CPU-quota signal even when enforcement fell back from
+        # SIGXCPU to SIGKILL (a process may ignore SIGXCPU; wrappers may not
+        # forward it).  The quota classification is authoritative.
+        exit_info["signal"] = int(signal.SIGXCPU)
+        exit_info["code"] = 128 + int(signal.SIGXCPU)
+        status = "cpu_limit"
     if reason is not None:
         exit_info["reason"] = reason
         exit_info["timeout"] = reason == "timeout"

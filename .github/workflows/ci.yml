@@ -30,4 +30,13 @@ jobs:
           python -m unittest discover -s tests
       - name: Benchmark gate
         run: |
-          bash bench/run_ci.sh
+          bash bench/run_ci.sh      - name: Doctor smoke
+        run: |
+          export PYTHONPATH="$PWD/python/src${PYTHONPATH:+:$PYTHONPATH}"
+          python -m keel doctor > /tmp/keel-doctor.json
+          python - <<'PY'
+          import json
+          data = json.load(open('/tmp/keel-doctor.json', encoding='utf-8'))
+          assert data.get("ok") is True, data
+          print("doctor ok:", data.get("status"), len(data.get("checks", [])), "checks")
+          PY
