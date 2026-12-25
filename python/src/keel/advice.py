@@ -529,6 +529,52 @@ def _call_in_loop_advice(node: ast.FunctionDef, source: str, loop: ast.For) -> d
     )
 
 
+def _group_aggregation_advice(node: ast.FunctionDef, source: str) -> dict[str, Any] | None:
+    """Detect dynamic dict grouping shapes and give a concrete Chinese rewrite."""
+    body = _strip_docstring(node.body)
+    if not body:
+        return None
+    # A dict result or a subscript store inside the loop means "group by key
+    # -> dict" grouping, which the scalar bytecode ABI cannot return safely.
+    has_dict_return = False
+    for stmt in body:
+        if isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Dict):
+            has_dict_return = True
+        if isinstance(stmt, ast.Assign) and any(
+            isinstance(target, ast.Name)
+            and isinstance(stmt.value, ast.Dict)
+            and not stmt.value.keys
+            for target in stmt.targets
+        ):
+            has_dict_return = True
+    has_subscript_store = any(
+        isinstance(sub, ast.Subscript)
+        and isinstance(getattr(sub, "ctx", None), ast.Store)
+        for sub in ast.walk(node)
+    )
+    if not (has_dict_return or has_subscript_store):
+        return None
+    before = _source_segment(source, node)
+    after = (
+        "def best_price(rows):\n"
+        "    best = 0.0\n"
+        "    for row in rows:\n"
+        "        if row[\"price\"] > best:\n"
+        "            best = row[\"price\"]\n"
+        "    return best"
+    )
+    return _suggestion(
+        "当前写法用字典做动态分组（`dict[key] += ...` / `.get(...)`），"
+        "字节码内核目前只返回标量（float/int/bool）或固定数量标量元组，不能安全返回新建 dict。"
+        "改法：1) 只需要一个汇总值时，改成单累加器（或 `if row[\"price\"] > best: best = row[\"price\"]` 求最大值），"
+        "就能自动编译；2) 固定少量分组时，为每组用独立标量累加器并 return 元组；"
+        "3) 必须返回动态字典时保留纯 Python，把热点改成各分组上的标量汇总调用。",
+        before=before,
+        after=after,
+        est_gain="中",
+    )
+
+
 def _generic_advice(reason_zh: str) -> dict[str, Any]:
     return {
         "summary": reason_zh,
@@ -616,6 +662,16 @@ def _explain_hotspot(
             + str(internal).strip()
             + "），为保证结果与纯 Python 一致，没有生成特化内核"
         )
+        group_advice = _group_aggregation_advice(node, source)
+        if group_advice is not None:
+            base["category"] = "group_aggregation"
+            base["reason"] = (
+                "函数用字典做动态分组聚合（内部原因："
+                + str(internal).strip()
+                + "）；当前字节码内核只支持标量/固定元组返回值，不能安全返回新建 dict，为保证结果一致未编译"
+            )
+            base["suggestion"] = group_advice
+            return base
         if "not inlinable" in lowered or "不可内联" in lowered:
             suggestion_text = (
                 "辅助函数目前只能自动内联只含参数、常量和算术运算并单一 return 的直线函数；"
