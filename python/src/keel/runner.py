@@ -392,6 +392,10 @@ def run_script(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     cpu_ms = (rusage.ru_utime + rusage.ru_stime) * 1000.0
+    if reason == "cpu_limit" and cpu_ms < policy.cpu_ms:
+        # Wrapper rusage includes only bwrap/sandbox-exec, not the child whose
+        # group CPU sample crossed the quota; report at least the quota.
+        cpu_ms = float(policy.cpu_ms)
 
     # CPU limit shows up as SIGXCPU. If a script ignores SIGXCPU, RLIMIT_CPU's
     # hard limit kills it with SIGKILL one CPU-second later.
