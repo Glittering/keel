@@ -191,6 +191,8 @@ def _optimization_lines(record: dict[str, Any]) -> list[str]:
             f"- **Runtime**: calls {calls}, "
             f"kernel calls `{kernel_calls}/{calls}`, "
             f"fallback calls {runtime.get('fallback_calls', 0)}, "
+            f"bypass calls {runtime.get('bypass_calls', 0)}, "
+            f"bypassed plans {runtime.get('bypass_plans', 0)}, "
             f"guard passed {runtime.get('guard_passed', 0)}, "
             f"guard failed {runtime.get('guard_failed', 0)}"
         )
@@ -357,6 +359,8 @@ def _verbose_summary_lines(record: dict[str, Any]) -> list[str]:
             summary += (
                 f", kernel {runtime.get('kernel_calls', 0)}/{runtime.get('calls', 0)}"
                 f", fallback {runtime.get('fallback_calls', 0)}"
+                f", bypass {runtime.get('bypass_calls', 0)}"
+                f" (plans {runtime.get('bypass_plans', 0)})"
             )
         if optimization.get("reason"):
             summary += f" — {optimization.get('reason')}"

@@ -36,7 +36,9 @@ def sum_sq(xs):
 
 
 if os.environ.get("KEEL_TEST_MODE") == "bad":
-    print(sum_sq([1, 2, 3]))
+    # Must exceed the M7-S3 small-input bypass length (128) so the call goes
+    # through kernel dispatch and exercises the guard-failure fallback path.
+    print(sum_sq([1] * 200))
 else:
     n = 200000
     xs = [float(i % 100) * 0.5 for i in range(n)]
@@ -199,7 +201,7 @@ class BytecodeJitTests(unittest.TestCase):
         out_run = self.tmp / "out-run"
         run = self._run("app.py", out_run, env_extra={"KEEL_TEST_MODE": "bad"})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertEqual(run.stdout.splitlines()[0].strip(), "14.0")
+        self.assertEqual(run.stdout.splitlines()[0].strip(), "200.0")
 
         rec = read_records(out_run)[0]
         opt = rec["optimization"]

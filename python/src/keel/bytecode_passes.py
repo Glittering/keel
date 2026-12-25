@@ -1574,6 +1574,137 @@ def analyze_vector_loops(ir: Mapping[str, Any]) -> list[dict[str, Any]]:
             desc["_loop_blocks"] = sorted(loop_blocks)
             descs.append(desc)
 
+    # Nested `for x in xs: for y in ys: acc += <expr(x, y)>` reductions:
+    # consume the inner loop descriptor and emit one nested descriptor driven
+    # by the outer loop (inner length/float columns hoisted out of the outer
+    # loop; sequential association order preserved bit-exactly).
+    nested_descs: list[dict[str, Any]] = []
+    nested_inner_headers: set[str] = set()
+    for loop in loops:
+        header = loop["header"]
+        block = by_label[header]
+        term = block.get("term") or {}
+        if term.get("op") != "iter_next":
+            continue
+        loop_blocks = set(loop["blocks"])
+        info = _vec_loop_info(term, defs, vars_table, loop_blocks)
+        if info is None or info.get("kind") != "foreach":
+            continue
+        body_label = term.get("continue")
+        if not isinstance(body_label, str) or body_label not in by_label:
+            continue
+        body_block = by_label[body_label]
+        body_term = body_block.get("term") or {}
+        inner_header = body_term.get("target")
+        if (
+            body_term.get("op") != "jump"
+            or not isinstance(inner_header, str)
+            or inner_header not in loop_blocks
+            or inner_header == header
+        ):
+            continue
+        # On optimized IR the outer body only re-initialises the inner
+        # iterator (`move x <- t0` has been copy-propagated away); anything
+        # else means this is not the canonical two-loop reduction.
+        body_instrs = body_block.get("instrs") or []
+        if len(body_instrs) != 1:
+            continue
+        init_instr = body_instrs[0]
+        if (
+            init_instr.get("op") != "iter_init"
+            or init_instr.get("elem") != "float"
+            or not isinstance(init_instr.get("dst"), str)
+            or not isinstance(init_instr.get("src"), str)
+            or vars_table.get(init_instr.get("src")) not in ("list", "tuple")
+        ):
+            continue
+        outer_var = info.get("elem_var")
+        inner_it = init_instr["dst"]
+        inner_src = init_instr["src"]
+        if not isinstance(outer_var, str) or vars_table.get(outer_var) != "float":
+            continue
+        inner_header_block = by_label.get(inner_header)
+        if inner_header_block is None:
+            continue
+        inner_term = inner_header_block.get("term") or {}
+        if inner_term.get("op") != "iter_next" or inner_term.get("iter") != inner_it:
+            continue
+        inner_loop = None
+        for candidate in loops:
+            if candidate["header"] == inner_header and set(candidate["blocks"]) <= loop_blocks:
+                inner_loop = candidate
+                break
+        if inner_loop is None:
+            continue
+        inner_blocks = set(inner_loop["blocks"])
+        inner_body_label = inner_term.get("continue")
+        inner_done = inner_term.get("if_done")
+        if (
+            not isinstance(inner_body_label, str)
+            or inner_body_label not in inner_blocks
+            or not isinstance(inner_done, str)
+        ):
+            continue
+        if inner_blocks != {inner_header, inner_body_label}:
+            continue
+        if loop_blocks != {
+            header,
+            body_label,
+            inner_header,
+            inner_body_label,
+            inner_done,
+        }:
+            continue
+        inner_body = by_label.get(inner_body_label)
+        inner_body_term = (inner_body.get("term") or {}) if inner_body else {}
+        if (
+            inner_body is None
+            or inner_body_term.get("op") != "jump"
+            or inner_body_term.get("target") != inner_header
+        ):
+            continue
+        done_block = by_label.get(inner_done)
+        done_term = (done_block.get("term") or {}) if done_block else {}
+        if (
+            done_block is None
+            or done_block.get("instrs")
+            or done_term.get("op") != "jump"
+            or done_term.get("target") != header
+        ):
+            continue
+        inner_info = _vec_loop_info(inner_term, defs, vars_table, inner_blocks)
+        if inner_info is None or inner_info.get("kind") != "foreach":
+            continue
+        inner_desc = _vec_linear_descriptor(
+            inner_header, inner_term, inner_body, inner_info, vars_table
+        )
+        if inner_desc is None or inner_desc.get("mode") != "sum":
+            continue
+        inner_elem_var = inner_info.get("elem_var")
+        if not isinstance(inner_elem_var, str) or vars_table.get(inner_elem_var) != "float":
+            continue
+        acc_vars = {acc["var"] for acc in inner_desc["accs"]}
+        if not acc_vars or any(vars_table.get(v) != "float" for v in acc_vars):
+            continue
+        nested_descs.append(
+            {
+                "header": header,
+                "done": term.get("if_done"),
+                "mode": "sum",
+                "kind": "nested",
+                "outer_source": info["source"],
+                "inner_source": inner_src,
+                "outer_elem_var": outer_var,
+                "inner_elem_var": inner_elem_var,
+                "inner_header": inner_header,
+                "accs": inner_desc["accs"],
+            }
+        )
+        nested_inner_headers.add(inner_header)
+    if nested_inner_headers:
+        descs = [d for d in descs if d["header"] not in nested_inner_headers]
+    descs.extend(nested_descs)
+
     # Fuse adjacent `for x in xs` sum loops over the same unchanged sequence.
     fused: list[dict[str, Any]] = []
     consumed: set[str] = set()

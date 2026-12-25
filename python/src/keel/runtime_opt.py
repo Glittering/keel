@@ -25,11 +25,21 @@ _BC_TRACED: set = set()
 _MAX_BC_TRACES = 6
 
 
+# Small inputs are faster in pure Python than through the guarded kernel
+# dispatch (ctypes call + arg/shape guards dominate empty/tiny loops). Plans
+# whose observed sequence arguments are all below this length skip the kernel
+# wrapper entirely; larger plans also bypass per-call for small runtime
+# arguments while counting `bypass_calls`.
+SMALL_INPUT_BYPASS_LEN = 128
+
+
 def new_stats() -> dict:
     return {
         "calls": 0,
         "kernel_calls": 0,
         "fallback_calls": 0,
+        "bypass_calls": 0,
+        "bypass_plans": 0,
         "guard_checks": 0,
         "guard_passed": 0,
         "guard_failed": 0,
@@ -149,15 +159,73 @@ def _copy_metadata(wrapper, fn, name: str) -> None:
     wrapper.__wrapped__ = fn
 
 
+def _is_bytecode_plan(plan) -> bool:
+    return isinstance(plan, dict) and (
+        plan.get("plan_kind") == "bytecode"
+        or plan.get("backend") == "bytecode-c"
+    )
+
+
+def _plan_seq_positions(plan) -> list[int]:
+    """Argument positions that are list/tuple sequences in a bytecode plan."""
+    positions: list[int] = []
+    spec = plan.get("arg_spec") if isinstance(plan, dict) else None
+    if not isinstance(spec, list):
+        return positions
+    for index, entry in enumerate(spec):
+        if isinstance(entry, dict) and entry.get("type") in ("list", "tuple"):
+            positions.append(index)
+    return positions
+
+
+def _plan_observed_small(plan) -> bool:
+    """True when a bytecode plan was traced on small sequence inputs only."""
+    positions = _plan_seq_positions(plan)
+    if not positions:
+        return False
+    spec = plan.get("arg_spec") if isinstance(plan, dict) else None
+    if not isinstance(spec, list) or len(spec) != plan.get("nargs", len(spec)):
+        return False
+    for index in positions:
+        expected_len = spec[index].get("len")
+        if not isinstance(expected_len, int) or expected_len >= SMALL_INPUT_BYPASS_LEN:
+            return False
+    return True
+
+
 def wrap_with_kernel(fn, name: str, plans: list, stats: dict):
     """Wrap `fn` with guarded dispatch to zero or more cached kernels."""
-    plan_list = list(plans)
+    plan_list = [p for p in plans if isinstance(p, dict)]
+    if plan_list and all(_is_bytecode_plan(p) for p in plan_list) and all(
+        _plan_observed_small(p) for p in plan_list
+    ):
+        # Hotspot compiled on tiny inputs: keep the original Python callable so
+        # warm calls have zero kernel-dispatch overhead.
+        stats["bypass_plans"] = int(stats.get("bypass_plans", 0)) + len(plan_list)
+        return fn
+
+    single_plan = plan_list[0] if len(plan_list) == 1 and _is_bytecode_plan(plan_list[0]) else None
+    single_positions = _plan_seq_positions(single_plan) if single_plan is not None else []
+    single_nargs = single_plan.get("nargs") if single_plan is not None else None
 
     def wrapper(*args, **kwargs):
         stats["calls"] = int(stats.get("calls", 0)) + 1
         if kwargs:
             _fallback(stats, "keyword arguments are not supported")
             return fn(*args, **kwargs)
+        if single_positions and (single_nargs is None or len(args) == single_nargs):
+            small = True
+            for _pos in single_positions:
+                _arg = args[_pos]
+                if (
+                    type(_arg) is not list
+                    and type(_arg) is not tuple
+                ) or len(_arg) >= SMALL_INPUT_BYPASS_LEN:
+                    small = False
+                    break
+            if small:
+                stats["bypass_calls"] = int(stats.get("bypass_calls", 0)) + 1
+                return fn(*args)
 
         reasons = []
         for plan in plan_list:

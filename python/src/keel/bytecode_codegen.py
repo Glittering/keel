@@ -142,6 +142,7 @@ typedef struct {
     KeelNumCache* nums[KEEL_SHADOW_MAX_COUNT];
     int count;
     int nnums;
+    int num_evict;      /* rotating victim slot when nums[] is full */
 } KeelCtx;
 
 static KeelCtx _keel_global_ctx;
@@ -272,6 +273,7 @@ static void keel_ctx_free(KeelCtx* ctx) {
     }
     ctx->count = 0;
     ctx->nnums = 0;
+    ctx->num_evict = 0;
 }
 
 static KeelShadow* keel_shadow_alloc(int64_t len, int is_dict, int ncols, const int64_t* tags) {
@@ -814,7 +816,11 @@ static KeelNumCache* keel_num_get(KeelCtx* ctx, PyObject* seq, int validate) {
     if (ctx->nnums < KEEL_SHADOW_MAX_COUNT) {
         slot = ctx->nnums++;
     } else {
-        slot = KEEL_SHADOW_MAX_COUNT - 1;
+        /* Rotate the victim so two distinct sequences fetched in one kernel
+           call (nested loops fetch outer + inner columns) never evict the
+           slot just returned earlier in the same call. */
+        slot = ctx->num_evict;
+        ctx->num_evict = (slot + 1) % KEEL_SHADOW_MAX_COUNT;
         keel_num_free(ctx->nums[slot]);
     }
     ctx->nums[slot] = fresh;
@@ -1466,6 +1472,9 @@ def _fast_expr(
         return _fast_float_literal(node["value"])
     if op == "var":
         name = node["name"]
+        override = (ctx.get("var_names") or {}).get(name)
+        if override is not None:
+            return override
         if ctx.get("vars") == "args":
             return f"a->iv_{_cname(name)}"
         if vars_table.get(name) == "float":
@@ -2189,6 +2198,74 @@ def _fast_single_assign(
     return lines
 
 
+def _emit_nested_main(
+    desc: Mapping[str, Any], vars_table: Mapping[str, str]
+) -> list[str]:
+    """Emit bit-exact nested sum-product loops with hoisted inner bounds.
+
+    Both source lists are converted/validated once into contiguous double
+    columns; the inner length and 64-byte-aligned column pointers live outside
+    the outer loop. The inner loop keeps CPython's exact sequential float
+    association order (single accumulator, no multi-lane reassociation, no
+    manual unrolling: clang schedules the plain sequential loop better on
+    Apple M4 and manual 2x/4x/8x unrolling was measured slower with the same
+    pragma/ffp-contract=off); the outer element is used through a local `_x`
+    instead of storing it back into the IR variable every outer iteration.
+    """
+    lines: list[str] = []
+    lines.append("    /* keel nested loop: sum */")
+    lines.append(
+        "    /* keel nested hoist: inner length and float columns outside outer loop */"
+    )
+    lines.append("    {")
+    outer_src = _cname(desc["outer_source"])
+    inner_src = _cname(desc["inner_source"])
+    lines.append(
+        f"        KeelNumCache* _nc0 = keel_num_get(_ctx, {outer_src}, 1);"
+    )
+    lines.append("        if (!_nc0) KEEL_RET(1);")
+    lines.append(
+        f"        KeelNumCache* _nc1 = keel_num_get(_ctx, {inner_src}, 1);"
+    )
+    lines.append("        if (!_nc1) KEEL_RET(1);")
+    lines.append("        const int64_t _nx = _nc0->len;")
+    lines.append("        const int64_t _ny = _nc1->len;")
+    lines.append(
+        "        const double* restrict _xb = (const double*)__builtin_assume_aligned(_nc0->fvals, 64);"
+    )
+    lines.append(
+        "        const double* restrict _yb = (const double*)__builtin_assume_aligned(_nc1->fvals, 64);"
+    )
+    lines.append("        int64_t _i, _j;")
+    accs = list(desc.get("accs") or [])
+    for a_idx, acc in enumerate(accs):
+        lines.append(f"        double _acc{a_idx} = {_cname(acc['var'])};")
+    outer_var = _cname(desc["outer_elem_var"])
+    inner_var = _cname(desc["inner_elem_var"])
+    ctx = {
+        "array": True,
+        "cols": {("elem", None): "_yb"},
+        "vars": "local",
+        "var_names": {desc["outer_elem_var"]: "_x"},
+    }
+    exprs = [
+        _fast_expr(acc["expr"], ctx, "_j", None, vars_table) for acc in accs
+    ]
+    lines.append("        for (_i = 0; _i < _nx; _i++) {")
+    lines.append("            const double _x = _xb[_i];")
+    lines.append("            for (_j = 0; _j < _ny; _j++) {")
+    for a_idx in range(len(accs)):
+        lines.append(f"                _acc{a_idx} += {exprs[a_idx]};")
+    lines.append("            }")
+    lines.append("        }")
+    lines.append(f"        if (_nx > 0) {outer_var} = _xb[_nx - 1];")
+    lines.append(f"        if (_nx > 0 && _ny > 0) {inner_var} = _yb[_ny - 1];")
+    for a_idx, acc in enumerate(accs):
+        lines.append(f"        {_cname(acc['var'])} = _acc{a_idx};")
+    lines.append("    }")
+    return lines
+
+
 def _emit_fast_main(
     desc: Mapping[str, Any],
     fid: int,
@@ -2556,6 +2633,8 @@ def generate_c(
         for fid, desc in enumerate(fast_descs, 1):
             desc["_fid"] = fid
             fast_by_header[desc["header"]] = desc
+            if desc.get("kind") == "nested":
+                continue
             fast_specs[desc["header"]] = _fast_spec(desc, vars_table)
             if desc.get("fused_headers"):
                 lines.append(
@@ -2631,15 +2710,18 @@ def generate_c(
                     + " + ".join(fast_desc["fused_headers"])
                     + " */"
                 )
-            lines.extend(
-                _emit_fast_main(
-                    fast_desc,
-                    fid,
-                    fast_specs[block["label"]],
-                    vars_table,
-                    parallel,
+            if fast_desc.get("kind") == "nested":
+                lines.extend(_emit_nested_main(fast_desc, vars_table))
+            else:
+                lines.extend(
+                    _emit_fast_main(
+                        fast_desc,
+                        fid,
+                        fast_specs[block["label"]],
+                        vars_table,
+                        parallel,
+                    )
                 )
-            )
             target = fast_desc.get("fused_done") or fast_desc["done"]
             lines.append(f"    goto {target};")
             continue
@@ -3179,16 +3261,80 @@ class BytecodeKernel:
         import threading
 
         self._tls = threading.local()
+        if self.abi == ABI_V2:
+            # Bind a lean per-instance entry point for the common v2 ABI:
+            # avoids repeated attribute dispatch and ctypes.byref allocation
+            # on every kernel invocation (measured ~0.3-0.5us/call on M4).
+            self.call = self._call_v2_fast
+
+    def _call_v2_fast(self, *args: Any) -> tuple[bool, Any]:
+        nargs = len(args)
+        if nargs == 2:
+            a0, a1 = args
+            a2 = a3 = None
+        elif nargs == 1:
+            a0 = args[0]
+            a1 = a2 = a3 = None
+        elif nargs == 3:
+            a0, a1, a2 = args
+            a3 = None
+        elif nargs == 4:
+            a0, a1, a2, a3 = args
+        elif nargs == 0:
+            a0 = a1 = a2 = a3 = None
+        elif nargs > MAX_ARGS:
+            return False, None
+        else:  # pragma: no cover
+            padded = list(args) + [None] * (MAX_ARGS - nargs)
+            a0, a1, a2, a3 = padded[0], padded[1], padded[2], padded[3]
+        try:
+            out_n, out_tags, out_fs, out_is, out_n_ref = self._tls.scratch
+        except AttributeError:
+            scratch = self._scratch()
+            self._tls.scratch = scratch
+            out_n, out_tags, out_fs, out_is, out_n_ref = scratch
+        status = self._call(
+            nargs, a0, a1, a2, a3, out_n_ref, out_tags, out_fs, out_is
+        )
+        if status != 0:
+            return False, None
+        count = out_n.value
+        if count == 1:
+            tag = out_tags[0]
+            if tag == 0:
+                return True, out_fs[0]
+            if tag == 1:
+                return True, out_is[0]
+            if tag == 2:
+                return True, bool(out_is[0])
+            return False, None
+        if count == 0:
+            return True, None
+        if count < 0 or count > MAX_OUT:
+            return False, None
+        values = []
+        for slot in range(count):
+            tag = out_tags[slot]
+            if tag == 0:
+                values.append(out_fs[slot])
+            elif tag == 1:
+                values.append(out_is[slot])
+            elif tag == 2:
+                values.append(bool(out_is[slot]))
+            else:
+                return False, None
+        return True, tuple(values)
 
     def _scratch(self):
         ctypes = self._ctypes
         if self.abi == ABI_V2:
+            out_n = ctypes.c_int64(0)
             return (
-                ctypes.c_int64(0),
+                out_n,
                 (ctypes.c_int64 * MAX_OUT)(),
                 (ctypes.c_double * MAX_OUT)(),
                 (ctypes.c_int64 * MAX_OUT)(),
-                None,
+                ctypes.byref(out_n),
             )
         return (
             ctypes.c_int64(0),
@@ -3222,14 +3368,14 @@ class BytecodeKernel:
             scratch = self._scratch()
             self._tls.scratch = scratch
         if self.abi == ABI_V2:
-            out_n, out_tags, out_fs, out_is, _ = scratch
+            out_n, out_tags, out_fs, out_is, out_n_ref = scratch
             status = self._call(
                 nargs,
                 a0,
                 a1,
                 a2,
                 a3,
-                ctypes.byref(out_n),
+                out_n_ref,
                 out_tags,
                 out_fs,
                 out_is,

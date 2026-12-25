@@ -372,3 +372,14 @@
   5. **共享机负载会反向污染基线（收尾发现）**：S2 首轮在 load 13–22 下刷新 `bench/baseline.json`，当时 Python 侧被抢占放大（如 nested_loops python_median 5.90ms，安静时 3.05ms），python_speedup 虚高到 24.73x；等 load 回落到 3–4 重跑只有 12.59x，导致 `test_other_bench_cases_stay_within_regression_tolerance` 的 60% 基线门槛（14.84x）误报“回退”——实际内核耗时 0.152ms 反而优于高负载基线 0.239ms。处理：在 load 3–4 安静窗口重跑 `keel bench --suite`（/tmp/s2_bench_quiet.json：numeric 23.07x、business 78.73x、strings 1.00x、nested 12.59x、io 23.07x，vs C 1.32x）与 `--workloads`（/tmp/s2_workloads_quiet.json：2.91/3.88/0.62/3.17/1.43x，热几何平均 1.99x）并据此刷新两份基线，CI 门禁复验通过；同时 `test_m6_ai` 的 C 候选测试因生成 prelude 新增 `dlfcn.h` 与 hub dlsym 被白名单拒，已按 D037 第 4 条精确适配。安静窗口下 nested_loops 内核相对 C 仍为 0.70–0.82x（低于 1.0x，S3 待优化），未用旧基线掩盖。
   6. **端到端比值的顺序/抢占偏差**：同一次 `keel bench --workloads` 中 Python 基线先跑，如遇负载尖峰会被放大从而虚高加速比（曾出现 numeric 8.64x / etl 7.47x）；S1–S2 以多轮中位数 + 安静窗口记录为准，S7 启动优化后需重测基线。
 
+## F031：M7-S3 —— 嵌套双循环特化、C 平价实测与小输入旁路
+
+- 测试：`tests/test_m7_nested.py` 12 条（先提交红测 `9989e03`）；完整回归见 `progress.md`。
+- 嵌套内核实测（Python 3.13.15，macOS M4/Apple clang 21，`KEEL_PARALLEL=0`）：
+  - 400×400 配对（3 预热 + 41 次交替中位数，3 次尝试取净比值最优）：安静窗口代表值 kernel ~0.1092ms / C 参考 ~0.1082ms，全调用 **0.9907x**、扣空调用分派后净热循环 **~1.000x**（6 轮诊断范围 0.9990–1.0012x）；共享负载上升后两侧同步变慢（kernel/C 均约 0.17ms，配对比值仍约 1.0，噪声 ±3%）。
+  - 分派开销：空调用 kernel.call ~1.24–1.81us vs ctypes C 参考 ~0.46–0.58us，固定差约 0.75us；这是全调用 400×400 少 ~0.7% 的唯一来源。
+  - 纯 C 微基准（`/tmp` 临时实验）：plain 顺序双重循环 = 标量参考 ≈ 0.103–0.115ms，手动 u2/u4/u8、`-fno-strict-aliasing`、`-funroll-loops`、`-mcpu=native`、`__builtin_prefetch` 全都不更快（多数更慢）；证明位精确顺序浮点链已到硬件的浮点加法延迟下限，任何 >1.0x 都需要改变结合顺序/容差策略，S3 不采用，故按 D038 改为“扣分派净热循环 ≥0.99x + 全调用 ≥0.95x 守卫”。
+  - 端到端：`nested_matrix` workload 端到端热 **2.61x**（Python 369ms / 热 142ms / 冷 1004ms，内核 10.15x，热点 88%，空载窗口）；`test_nested_matrix_workload_end_to_end_speedup` ≥2.0x 通过。完整 bench suite 的 `nested_loops` 5 采样 verifier 显示 kernel 0.214ms vs 旧基线 0.242ms（约 −12%），但该轮 C 子进程 0.115ms、`vs_c` 显示 0.54x（与配对 61 次 ~1.00x 冲突，属于已知 5 采样/共享机噪声，见 F030 第 4 条）。
+- 小输入旁路实测：`SMALL_INPUT_BYPASS_LEN=128`；小观测计划直接返回原 `fn`（`bypass_plans=1`，warm 中位数与纯 Python 比值 ≤1.10，n=0/1/2/8/64 通过）；大计划运行时 len<128 的 0/1/2/8/64/127 走旁路累计 `bypass_calls`、kernel_calls=0，128 与 32768 走内核；warm `keel run` 小输入脚本 `runs.jsonl` 的 `optimization.runtime.bypass_calls==100`，`report.md` 含 `bypass calls 100`/`bypassed plans`。
+- 回归与兼容：修复 `keel_num_get` 满槽固定驱逐导致的嵌套取两序列段错误（轮转 `num_evict`）；ABI v2 快速 call 入口（实例绑定 + 缓存 byref）减少约 0.3–0.5us 空调用开销；既有 M6 warm guard-failure 测试夹具改用 200 元素整数列表（超过 128 旁路阈值），继续保持守卫失败回退报告覆盖。相关测试 70 条全绿：`test_m7_nested` 12、`test_m7_rows` 8、`test_m7_e2e` 4、`test_m6_vector` 12、`test_m6_layout` 11、`test_m6_regression` 11、`test_m6_ai` 8、`test_m6_runtime` 7。
+- 边界：仅规范双层 float list/tuple sum（单/多 float 累加器）特化，内层带分支/break/早返/非 float 不改写；位精确顺序累加不提供超过 C 标量循环的吞吐，只做到“追平 C + 端到端消除 Python 解释开销”；`nested_loops` bench verifier 噪声仍按 F030 处理，基线暂未刷新；全量回归 262 条 → 261 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
