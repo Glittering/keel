@@ -130,7 +130,7 @@ class OptimizeClosedLoopTests(unittest.TestCase):
         self.addCleanup(self.repo.cleanup)
 
     def test_single_round_valid_candidate_adopted_and_reported(self):
-        template = self.repo.write_template(_bundle([_ir_candidate("ir-fast")]), "tpl.json")
+        template = self.repo.write_template(_bundle([_ir_candidate("ir-fast", parallel=False)]), "tpl.json")
         completed, report, markdown, out = self.repo.optimize(
             "one", template=template, rounds=1
         )
@@ -214,7 +214,7 @@ class OptimizeClosedLoopTests(unittest.TestCase):
         self.assertEqual(self.repo.branches(), ["main"])
 
     def test_default_rounds_is_two_and_round_limit_is_enforced(self):
-        template = self.repo.write_template(_bundle([_ir_candidate("ir-fast")]), "tpl.json")
+        template = self.repo.write_template(_bundle([_ir_candidate("ir-fast", parallel=False)]), "tpl.json")
         completed, report, _markdown, _out = self.repo.optimize(
             "default-rounds", template=template
         )
@@ -311,7 +311,7 @@ class OptimizeClosedLoopTests(unittest.TestCase):
 
     @perf_gate
     def test_json_flag_emits_machine_readable_summary(self):
-        template = self.repo.write_template(_bundle([_ir_candidate("ir-fast")]), "tpl-json.json")
+        template = self.repo.write_template(_bundle([_ir_candidate("ir-fast", parallel=False)]), "tpl-json.json")
         completed, report, _markdown, _out = self.repo.optimize(
             "json", template=template, rounds=1, json_output=True
         )

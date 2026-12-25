@@ -244,8 +244,22 @@ def _run_workload(
         python_rc = python_rc or rc
         python_walls.append(wall)
 
+    # The benchmark harness adds full profiling/verification around the
+    # workload; keep the user-facing safety defaults untouched but give the
+    # harness enough CPU/wall budget on slow shared CI runners.
+    quota_args = ["--cpu-ms", "120000", "--wall-ms", "240000"]
     cold_rc, cold_wall = _run_proc(
-        [sys.executable, "-B", "-m", "keel", "build", str(script), "--out", str(cold_out)],
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "keel",
+            "build",
+            str(script),
+            "--out",
+            str(cold_out),
+            *quota_args,
+        ],
         env,
         timeout=240.0,
     )
@@ -256,7 +270,17 @@ def _run_workload(
     hot_rc = 0
     for _ in range(reps):
         rc, wall = _run_proc(
-            [sys.executable, "-B", "-m", "keel", "run", str(script), "--out", str(hot_out)],
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "keel",
+                "run",
+                str(script),
+                "--out",
+                str(hot_out),
+                *quota_args,
+            ],
             env,
             timeout=180.0,
         )

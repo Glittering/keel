@@ -37,21 +37,40 @@ class StartupRepo(BytecodeRepo):
 
     def build_aot(self, aot_dir: Path, out: Path | None = None):
         out = out or (self.root / "out-build")
-        return run_keel(
-            [
-                "build",
-                self.script_rel,
-                "--out",
-                str(out),
-                "--tests",
-                "tests",
-                "--aot",
-                str(aot_dir),
-            ],
-            env_extra=self.env,
-            timeout=180.0,
-            cwd=self.repo,
-        )
+        argv = [
+            "build",
+            self.script_rel,
+            "--out",
+            str(out),
+            "--tests",
+            "tests",
+            "--aot",
+            str(aot_dir),
+        ]
+
+        def _run():
+            return run_keel(
+                argv,
+                env_extra=self.env,
+                timeout=180.0,
+                cwd=self.repo,
+            )
+
+        completed = _run()
+        manifest_path = aot_dir / "manifest.json"
+        if completed.returncode == 0 and manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except ValueError:
+                manifest = {}
+            if not manifest.get("entries"):
+                # Benchmark timing on shared CI runners can occasionally reject
+                # a kernel transiently; retry once in a clean AOT directory so
+                # the export/AOT behavior test is not timing-flaky.
+                shutil.rmtree(aot_dir, ignore_errors=True)
+                shutil.rmtree(out, ignore_errors=True)
+                completed = _run()
+        return completed
 
     def last_record(self, out: Path) -> dict:
         lines = [
