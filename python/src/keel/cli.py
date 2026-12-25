@@ -21,9 +21,6 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .policy import Policy
-from .report import render_build_summary
-from .runner import run_script
 
 STAGE = "M7-P2 (platform doctor, AOT, CI matrix) — complete (v0.15.0)"
 INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
@@ -78,7 +75,9 @@ def cmd_plan(_: argparse.Namespace) -> int:
     return 0
 
 
-def _policy_from_args(args: argparse.Namespace) -> Policy:
+def _policy_from_args(args: argparse.Namespace):
+    from .policy import Policy
+
     return Policy().with_quota(
         wall_ms=args.wall_ms,
         cpu_ms=args.cpu_ms,
@@ -92,12 +91,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"keel run: invalid policy: {exc}", file=sys.stderr)
         return 2
+    from .runner import run_script
+
     try:
         result = run_script(
             args.script,
             policy=policy,
             out_dir=args.out,
             aot_dir=getattr(args, "aot", None),
+            no_aot=bool(getattr(args, "no_aot", False)),
             profile_startup=bool(getattr(args, "profile_startup", False)),
         )
     except FileNotFoundError:
@@ -134,6 +136,9 @@ def cmd_build(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"keel build: invalid policy: {exc}", file=sys.stderr)
         return 2
+    from .report import render_build_summary
+    from .runner import run_script
+
     try:
         result = run_script(args.script, policy=policy, out_dir=args.out, force_profile=True)
     except FileNotFoundError:
@@ -549,6 +554,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--aot",
         help="directory containing an exported keel.m7.aot.v1 kernel cache (or KEEL_AOT_DIR)",
+    )
+    p_run.add_argument(
+        "--no-aot",
+        action="store_true",
+        help="disable automatic discovery of .keel-aot/ or keel.aot/ (explicit --aot/KEEL_AOT_DIR still applies)",
     )
     p_run.add_argument(
         "--profile-startup",

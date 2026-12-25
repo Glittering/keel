@@ -22,7 +22,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -36,13 +35,22 @@ from .sandbox import build_sandbox
 _PS_BIN: str | None = None
 
 
-@dataclass
 class RunResult:
-    record: dict[str, Any]
-    exit_code: int
-    report_markdown: str
-    summary: str
-    verbose_summary: str = ""
+    __slots__ = ("record", "exit_code", "report_markdown", "summary", "verbose_summary")
+
+    def __init__(
+        self,
+        record: dict[str, Any],
+        exit_code: int,
+        report_markdown: str,
+        summary: str,
+        verbose_summary: str = "",
+    ) -> None:
+        self.record = record
+        self.exit_code = exit_code
+        self.report_markdown = report_markdown
+        self.summary = summary
+        self.verbose_summary = verbose_summary
 
 
 def _ps_bin() -> str:
@@ -221,7 +229,9 @@ def _wait_with_limits(
                 break
             next_probe = now + probe_interval
 
-        time.sleep(0.01)
+        # Short poll interval keeps hot runs snappy while still checking
+        # wall/CPU/memory quotas promptly; RSS probes stay at 100ms cadence.
+        time.sleep(0.002)
 
     returncode, rusage = _reap(proc.pid)
     proc.returncode = returncode
@@ -262,6 +272,28 @@ def _rusage_peak_mem_mb(rusage: Any) -> float:
     return rusage.ru_maxrss / 1024.0
 
 
+def _discover_aot_dir(workspace: Path, entry_abs: Path) -> Path | None:
+    """Auto-discover `.keel-aot/manifest.json` or `keel.aot/manifest.json`.
+
+    Search order: script's directory first (nearest to the entry script), then
+    the workspace root.  Explicit `--aot` / `KEEL_AOT_DIR` always bypass this.
+    """
+    roots: list[Path] = []
+    for root in (entry_abs.parent, workspace):
+        try:
+            resolved = root.resolve()
+        except OSError:
+            resolved = root
+        if resolved not in roots:
+            roots.append(resolved)
+    for root in roots:
+        for name in (".keel-aot", "keel.aot"):
+            candidate = root / name
+            if (candidate / "manifest.json").is_file():
+                return candidate
+    return None
+
+
 def run_script(
     entry: str | Path,
     *,
@@ -270,6 +302,7 @@ def run_script(
     force_profile: bool = False,
     quiet: bool = False,
     aot_dir: str | Path | None = None,
+    no_aot: bool = False,
     profile_startup: bool = False,
 ) -> RunResult:
     policy = policy or Policy()
@@ -288,7 +321,13 @@ def run_script(
     hardware, platform_info = optflow.environment()
     t_plans0 = time.monotonic()
     aot_info: dict[str, Any] | None = None
-    aot_raw = aot_dir if aot_dir is not None else os.environ.get("KEEL_AOT_DIR")
+    explicit_aot = aot_dir if aot_dir is not None else os.environ.get("KEEL_AOT_DIR")
+    if explicit_aot:
+        aot_raw: str | Path | None = explicit_aot
+    elif no_aot:
+        aot_raw = None
+    else:
+        aot_raw = _discover_aot_dir(workspace, entry_abs)
     aot_plans: list[dict[str, Any]] = []
     if aot_raw:
         try:

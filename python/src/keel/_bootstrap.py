@@ -19,8 +19,6 @@ _T_MODULE0 = time.monotonic()
 import json
 import os
 import sys
-import traceback
-from pathlib import Path
 
 _BOOTSTRAP_FILE = os.path.abspath(__file__)
 _KEEL_PKG_DIR = os.path.dirname(_BOOTSTRAP_FILE)
@@ -65,9 +63,8 @@ def _write_profile(path: str | None, payload: dict) -> None:
     if not path:
         return
     try:
-        Path(path).write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
     except OSError:
         # Profiling output is best-effort; never turn it into a script failure.
         pass
@@ -176,7 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import ast
 
-        source = Path(script).read_text(encoding="utf-8")
+        with open(script, "r", encoding="utf-8") as handle:
+            source = handle.read()
         tree = ast.parse(source, filename=script)
         if warm_mode:
             config: dict = {}
@@ -225,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
             print(code, file=sys.stderr)
             exit_code = 1
     except BaseException as exc:  # noqa: BLE001 - bootstrap must report every failure
+        import traceback
+
         exit_code = 1
         trace = traceback.format_exc()
         print(trace, file=sys.stderr, end="" if trace.endswith("\n") else "\n")

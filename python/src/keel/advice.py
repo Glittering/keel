@@ -29,8 +29,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .optimizer import UnsupportedPattern, extract_pattern, row_is_function_def
-
 SCHEMA = "keel.m5.advice.v1"
 DEFAULT_TOP_N = 5
 
@@ -131,6 +129,8 @@ def select_hotspots(
     for row in top:
         if not isinstance(row, dict):
             continue
+        from .optimizer import row_is_function_def
+
         if not row_is_function_def(row, ws):
             continue
         resolved = _resolve(row.get("file"), ws)
@@ -725,6 +725,8 @@ def _explain_hotspot(
             "再跑一次 keel build 就能继续优化。"
         )
         return base
+
+    from .optimizer import UnsupportedPattern, extract_pattern
 
     try:
         extract_pattern(node)

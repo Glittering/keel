@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import platform
-import secrets
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -23,7 +22,7 @@ def sha256_file(path: Path) -> str:
 
 def new_run_id(now: _dt.datetime | None = None) -> str:
     now = now or _dt.datetime.now(_dt.timezone.utc)
-    return f"r_{now.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
+    return f"r_{now.strftime('%Y%m%d_%H%M%S')}_{os.urandom(3).hex()}"
 
 
 def utc_now_iso() -> str:

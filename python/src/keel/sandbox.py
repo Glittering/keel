@@ -13,17 +13,27 @@ from __future__ import annotations
 
 import shutil
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 
-@dataclass(frozen=True)
 class SandboxPlan:
-    strength: str  # "full" | "partial" | "none"
-    kind: str  # "macos-sandbox-exec" | "linux-bwrap" | "none"
-    argv: tuple[str, ...]
-    warn: str | None = None
+    __slots__ = ("strength", "kind", "argv", "warn")
+
+    def __init__(
+        self,
+        strength: str,
+        kind: str,
+        argv: tuple[str, ...],
+        warn: str | None = None,
+    ) -> None:
+        object.__setattr__(self, "strength", strength)
+        object.__setattr__(self, "kind", kind)
+        object.__setattr__(self, "argv", argv)
+        object.__setattr__(self, "warn", warn)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("SandboxPlan is immutable")
 
 
 def _sbpl_quote(value: str) -> str:
