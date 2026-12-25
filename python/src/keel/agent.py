@@ -468,7 +468,7 @@ def _check_local_annotation(before: str, after: str) -> tuple[bool, str]:
         )
     if _local_annotation_count(after_tree) <= _local_annotation_count(before_tree):
         return False, "local-annotation did not add any local variable annotation"
-    return True, "only local variable annotations were added"
+    return True, "local-annotation: only local variable annotations were added"
 
 
 def _is_specialize_marker(line: str) -> bool:
@@ -481,7 +481,7 @@ def _check_specialize_marker(before: str, after: str) -> tuple[bool, str]:
     old_markers = sum(1 for line in before_lines if _is_specialize_marker(line))
     new_marker_count = sum(1 for line in after_lines if _is_specialize_marker(line))
     if new_marker_count <= old_markers:
-        return False, "no new `# keel: specialize` marker was added"
+        return False, "pure-specialization-marker added no new `# keel: specialize` marker"
     stripped = [
         line for line in after_lines if not _is_specialize_marker(line)
     ]
@@ -495,16 +495,19 @@ def _check_specialize_marker(before: str, after: str) -> tuple[bool, str]:
         if not _is_specialize_marker(line):
             continue
         if index + 1 >= len(after_lines):
-            return False, "specialize marker must be directly above a top-level def"
+            return (
+                False,
+                "pure-specialization-marker must be directly above a top-level def",
+            )
         next_line = after_lines[index + 1]
         if not next_line.startswith("def "):
             return (
                 False,
-                "specialize marker must be directly above a top-level `def`",
+                "pure-specialization-marker must be directly above a top-level `def`",
             )
     ast.parse(after)
     ast.parse(before)
-    return True, "only specialize marker lines were added above top-level functions"
+    return True, "pure-specialization-marker: marker lines added above top-level functions"
 
 
 def _is_hoistable_expr(expr: ast.AST) -> bool:
@@ -634,14 +637,17 @@ def _check_loop_hoist(before: str, after: str) -> tuple[bool, str]:
     normalized_after = copy.deepcopy(after_tree)
     after_hoists = _undo_hoists(normalized_after)
     if after_hoists <= before_hoists:
-        return False, "loop-invariant-hoist did not add a hoisted invariant assignment"
+        return (
+            False,
+            "loop-invariant-hoist did not add a hoisted invariant assignment",
+        )
     if ast.dump(normalized_after) != ast.dump(normalized_before):
         return (
             False,
             "loop-invariant-hoist is not equivalent to the original loop "
             "(only pure invariant subexpressions may be hoisted)",
         )
-    return True, "loop-invariant expression was hoisted without semantic change"
+    return True, "loop-invariant-hoist: hoisted invariant expression without semantic change"
 
 
 def check_whitelist(transform: str, before: str, after: str) -> tuple[bool, str]:
@@ -1310,7 +1316,10 @@ def run_agent(
 
         if mode == "auto":
             if not whitelist["eligible"]:
-                reason = f"auto-merge whitelist rejected: {whitelist['reason']}"
+                reason = (
+                    "auto-merge fallback: whitelist rejected: "
+                    f"{whitelist['reason']}"
+                )
                 reasons.append(reason)
                 audit.record("auto_fallback", reason=reason, branch=branch)
                 status = "fallback_pr"

@@ -163,6 +163,13 @@
 - 结果：5/5 通过（约 4.6s）。
 - 下一步：S3 auto 白名单合并/越界回退 PR/证据失败阻断测试先行。
 
+### S3 auto 白名单合并、回滚、越界回退 PR 与证据阻断（完成）
+
+- 测试先行提交 `6e6bb4d`：`tests/test_agent_auto.py`（4 条：auto 对 local-annotation 白名单通过→真实 merge commit、工作区干净、记录 rollback 命令并实测 `git revert -m 1` 恢复；pure-specialization-marker 白名单 auto 合并；标签声称 loop-invariant-hoist 但实际不是 → 白名单校验失败回退 `fallback_pr`、不合并、保留 PR 分支与证据；语义错误候选 → 测试通过但差分失败 → `blocked`、不保留分支、无 PR、审计记录）。
+- 实现修正：白名单原因字符串带上变换名，auto 越界原因明确带 `auto-merge fallback` / `whitelist rejected`；其余 auto 合入/回退/rollback 流程沿用 S2 worktree 实现。
+- 结果：`test_agent_core` + `test_agent_workspace` + `test_agent_auto` 共 **22/22 通过**（约 9.5s）。
+- 下一步：S4 CLI 边界/错误码、Skill 文件测试先行与文档收尾。
+
 ### M3 完成与收尾（2026-12-25）
 
 - 记录决策 D018（证据核心与沙箱评估子进程、确定性 bundle/verdict 规则、哈希清单测试保护、双通道基准误差校验、CLI 接口与退出码）；记录 F012：端到端实测 pass（speedup 111.67x vs 手动 116.80x，误差 4.39% ≤15%，CLI wall 约 0.50s）、伪造内核 42.0 被差分 3/3 与 fuzz 12/12 捕获判 fail、削弱测试被保护 `rejected` 判 fail、空测试 insufficient_evidence、补丁候选 pass/fail。
