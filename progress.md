@@ -194,3 +194,9 @@
 - 文档更新：README、docs/ARCHITECTURE.md（2.3 证据层、3.2 EvidenceBundle/测试清单实际 schema、4.1 evidence 时序、仓库结构）、docs/PLAN.md（M3 验收勾选与局限、M2 #5 证据说明）、docs/DECISIONS.md（D018、D019）、task_plan.md（M3 切片与阶段状态）、findings.md（F012、F013）。
 - 版本：`keel-runtime` 0.2.0 → **0.3.0**（`python/pyproject.toml`、`keel.__version__`）；CLI STAGE 更新为 M3 完成；`keel status` 增加 evidence/manifest 用法提示。
 - 全量回归：**73/73 通过**，连续 4 轮通过（共享机器负载下约 25s/轮；轻载时约 16s）；提交后工作树干净。M3 四条验收全部满足；下一步 M4（Agent 闭环）。
+
+### 发布 v0.4.0（D022/F016，2026-12-25）
+
+- 用户确认：GitHub `Glittering/keel`（公开）、GitHub Release + PyPI、PyPI 发行名 `keel-runtime-py`、MIT 许可证。
+- 完成：根目录 `LICENSE`（MIT）与 `python/LICENSE`；`python/pyproject.toml` 元数据与 URL/classifiers；README/PLAN/ARCHITECTURE/task_plan 发布说明；`python -m build python` 产出 wheel（66 KB，23 文件含 agent/evidence）+ sdist（59 KB，31 文件含 LICENSE）；`twine check` PASSED；隔离 Python 3.13 venv 安装 wheel 冒烟通过（`keel --version` 0.4.0、`keel status` M4、`infinite_loop` 超时配额生效、`keel agent --help`）；全量 **102/102 通过**（39.164s）。
+- 已记录 F016、D022。

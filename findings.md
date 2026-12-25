@@ -171,3 +171,14 @@
 - 修正（D021，见 DECISIONS）：产品 `_evidence_child._benchmark` 主通道与手动通道按轮交错（谁先测按轮次奇偶交替，通道内 base/kernel 顺序仍交替，数组/批量/样本数独立）；`tests/test_m2_integration.py` 验收 #5 改为 7 对交替顺序采样并断言配对 CPU 差中位数 ≤0；`tests/test_evidence_flow.py` 与 `tests/test_evidence_evaluation.py` 使用 11/13 reps；`test_good_kernel...` 额外独立复测改为 15 次采样、整对最多重试 3 次且仍要求某次有效窗口误差 ≤15%（产品 manual 每次都严格断言）；`test_cli_manifest...` 只断言交错后的产品 manual 检查。
 - 验证：目标 3 个计时测试连续 **8/8 轮通过**（load avg ~3.7，约 9.2s/轮）；全量 **102/102 通过** 连续 2 轮（46.8s、62.5s，load avg 3.1–3.7）。未放宽产品 15% 手动误差、1.2x 阈值或 M2 warm ≤ baseline 语义。
 - 局限：共享机器 load avg >5 的持续突发下，跨进程独立计时仍可能落到不同负载窗口（有界重试后概率已低）；测试环境应避免与长时间满载任务并行跑计时验收；默认采样数仍为 7/9（未改）。
+
+### F016 发布 v0.4.0：PyPI 包名冲突、构建产物与隔离安装冒烟（D022，2026-12-25）
+
+- 目标：按用户确认发布 `Glittering/keel`（公开）、GitHub Release `v0.4.0` 与 PyPI 发行 `/MIT`；发布前完成原 M0 待办 LICENSE 与包名核验。
+- 包名核验（PyPI JSON API）：`keel-runtime` → HTTP 200（无关项目 0.3.0，“Guardrails for AI agents…”）；`keel` → HTTP 200（无关项目 0.1）；候选 `keel-runtime-py`、`keel-runtime-lib`、`keel-opt`、`pykeel`、`keel-sandbox`、`keel-native`、`keel-exec`、`keel-runtime-ai` → 404；`keel-python` → 200（已占用）。GitHub `Glittering/keel` 与 `Glittering/keel-runtime` 均不存在；`gh` 已登录 `Glittering`（repo/workflow scope）。
+- 变更：`LICENSE`（MIT，`Copyright (c) 2026 Glittering`）；`python/pyproject.toml` 发行名 `keel-runtime-py`、license MIT、Homepage/Repository/Issues、classifiers；`python/LICENSE` 为同一份 MIT 文本（setuptools 构建时自动纳入 wheel 的 `dist-info/licenses/LICENSE` 与 sdist 根目录）；README License/发布段；PLAN/ARCHITECTURE/task_plan/D022。
+- 构建与校验：`.venv/bin/python -m build python` → `keel_runtime_py-0.4.0-py3-none-any.whl`（66 KB，23 个文件，含 `keel/agent.py`、`keel/evidence.py` 等）与 `keel_runtime_py-0.4.0.tar.gz`（59 KB，31 个文件，含 LICENSE）；`.venv/bin/python -m twine check python/dist/*` 均 **PASSED**。元数据：`Name: keel-runtime-py`、`Version: 0.4.0`、`License: MIT`、`Requires-Python: >=3.10`。
+- 冒烟（隔离 Python 3.13.15 venv，`pip install --no-index` 安装本地产 wheel）：`keel --version` → `keel 0.4.0`；`keel status` 显示 M4 完成；`keel run infinite_loop.py --wall-ms 500` 被配额超时终止（记录 `status=timeout, exit.timeout=true, reason=timeout`，退出码 137）；`keel agent --help` 正常输出子命令。说明：安装后的 `keel status` 指向包安装目录下的 `docs/`（不随 wheel 分发，显示 4 项 `[ ]`），仅提示信息，不影响运行。
+- 回归：发布改动后全量 **102/102 通过**（`.venv/bin/python -m unittest discover -s tests`，39.164s）。
+- 发布动作：提交并打 tag `v0.4.0`；创建公开仓库 `Glittering/keel` 并推送 `main` 与 tag；`gh release create v0.4.0` 附 wheel/sdist；PyPI 上传需用户提供 API token（不写入仓库/日志）后执行 `twine upload python/dist/*`（`__token__`）。
+- 局限：发行名 `keel-runtime-py` 与导入名/仓库名 `keel` 不同，安装命令按 README；`python/LICENSE` 与根 `LICENSE` 需保持同步；PyPI 发布后不可覆盖同版本文件，后续版本需升版本号再发布。

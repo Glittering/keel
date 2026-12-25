@@ -3,13 +3,33 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "keel-runtime"
+name = "keel-runtime-py"
 version = "0.4.0"
 description = "Keel: default-safe execution, adaptive native acceleration, and evidence-based acceptance for ordinary Python."
 readme = { text = "Keel: default-safe execution, adaptive native acceleration, and evidence-based acceptance for ordinary Python.", content-type = "text/markdown" }
 requires-python = ">=3.10"
-license = { text = "TBD" }
+license = { text = "MIT" }
+authors = [{ name = "Glittering" }]
+keywords = ["python", "sandbox", "optimization", "native-kernel", "evidence", "agent"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Glittering/keel"
+Repository = "https://github.com/Glittering/keel"
+Issues = "https://github.com/Glittering/keel/issues"
 
 [project.optional-dependencies]
 # Core runner stays stdlib-only. The M2 optimizer/verifier and the numeric

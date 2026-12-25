@@ -5,7 +5,7 @@
 
 ## 当前目标
 
-**M4 已完成（2026-12-25）**；`docs/PLAN.md` 规划内 M0–M4 全部完成，后续为发布准备与可选扩展（LICENSE/PyPI 包名、Linux bwrap 与 pytest 实机验证、可选托管 PR 集成）。
+**M4 已完成（2026-12-25），并发布 v0.4.0（D022/F016）**：GitHub `Glittering/keel` 公开、GitHub Release + PyPI `keel-runtime-py`、MIT；`docs/PLAN.md` 规划内 M0–M4 全部完成，后续可选 Linux bwrap 与 pytest 实机验证、可选托管 PR 集成。
 
 M4 验收结果（docs/PLAN.md，全部通过；证据见 findings F014、D020）：
 1. [x] `keel run` → Agent 可读诊断 + 带证据包 PR：`diagnosis.md` 含热点/优化/回退/证据/代码片段；`pr.json`/`pr.md` 引用 `evidence.json`（`pass`，bundle `e_1490e5effe2b`）；`tests/test_agent_core.py`、`tests/test_agent_workspace.py`。
@@ -56,11 +56,11 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 
 ## 阶段状态
 
-- M0：完成（发布前 LICENSE/PyPI 名待办）
+- M0：完成（2026-12-25 发布准备：MIT、`Glittering/keel`、PyPI `keel-runtime-py`，D022/F016）
 - M1：**完成**（26/26 测试；五条验收通过）
 - M2：**完成**（49/49 测试；五条验收通过；版本 0.2.0）
 - M3：**完成**（73/73 测试；四条验收通过；版本 0.3.0；D018/F012）
-- M4：**完成**（102/102 测试；五条验收通过；版本 0.4.0；D020/F014；计时稳定修正 D021/F015）
+- M4：**完成并发布 v0.4.0**（102/102 测试；五条验收通过；D020/F014；计时稳定修正 D021/F015；MIT、`keel-runtime-py`、`Glittering/keel`，D022/F016）
 
 ## M4 切片（完成）
 

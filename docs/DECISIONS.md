@@ -179,3 +179,15 @@
   3. **M3 测试**：`test_evidence_flow` 用 `--bench-reps 11 --manual-reps 13`、`test_evidence_evaluation` 配置 11/13；`test_good_kernel...` 的额外跨进程独立检查（产品自身 manual 仍每次严格断言 `within_tolerance`）在偏差 >15% 时**整对重测**最多 3 次，仍要求某次有效窗口内误差 ≤15%；独立计时自身从 9 次增至 15 次。`test_cli_manifest_and_passing_kernel_evidence` 不再存在跨阶段比较，直接断言产品的交错手动检查。
 - **代价/边界**：单次 `_benchmark` 采样仍为 O(reps) 次 Python 循环（每 rep 主/手动各一次基线 ~13ms + 内核 ~0.1ms），默认 7/9 不变；重载机器上测试耗时增加（有界重试最多 3 次，独立计时 15 次）；极端 load avg >5 时仍可能因持续漂移触发重测，但产品误判率已显著降低；本决定不改变报告格式、阈值或验收标准。
 - **验证**：新增 `test_benchmark_interleaves_main_and_manual_channels_under_load_drift` 先红（旧顺序实现 108x vs 128x，15.625% fail）后绿；三个计时测试连续 8/8 轮通过（load avg ~3.7，约 9.2s/轮）；全量 **102/102 通过** 连续 2 轮（46.8s、62.5s，load avg 3.1–3.7）；此前 101 条全量在 load avg 4.1–5.2 下 3 轮中 2 轮计时失败，修复后未再出现。
+
+## D022：公开发布——GitHub `Glittering/keel`（公开）、PyPI 发行名 `keel-runtime-py`、MIT 许可证、v0.4.0
+
+- **背景**：M0–M4 完成并通过 102 条测试后，用户要求“发布，并且提交 GitHub”。发布前待办（M0 清单）：补齐 LICENSE、确认 PyPI 包名；原规划名 `keel-runtime` 经查询 PyPI 已被一个无关的 AI Agent 安全护栏项目占用（`keel-runtime` 0.3.0），`keel` 也已被占用（0.1），不能再作为 PyPI 发行名。
+- **证据**（F016）：PyPI JSON API 查询 `keel-runtime` / `keel` 返回 HTTP 200（已占用）；候选 `keel-runtime-py`、`keel-runtime-lib`、`keel-opt`、`pykeel`、`keel-sandbox`、`keel-native`、`keel-exec`、`keel-runtime-ai` 返回 404（可用），`keel-python` 返回 200（已占用）。GitHub `Glittering/keel-runtime`、`Glittering/keel` 均不存在（可创建）；`gh` 已登录 `Glittering`（repo/workflow scope）。
+- **决定**（用户确认）：
+  1. GitHub 仓库：`Glittering/keel`，公开；默认分支 `main`；版本 tag `v0.4.0`，创建 GitHub Release 并附 wheel/sdist；
+  2. PyPI 发行名（distribution name）：`keel-runtime-py`；导入包与 CLI 仍为 `keel`，`keel.__version__` 与 `pyproject.toml` 保持 `0.4.0`；`pyproject.toml` 增加 Homepage/Repository/Issues URL、classifiers、MIT license 元数据；
+  3. 许可证：MIT，根目录新增 `LICENSE`（`Copyright (c) 2026 Glittering`）；README 增加 License 与“发布”段落说明 GitHub/PyPI 名称差异；
+  4. 发布方式：在 `python/` 用 `python -m build` 产出 wheel 与 sdist，`twine check` 校验元数据；GitHub 用 `gh release create v0.4.0`（附构建产物）；PyPI 用 `twine upload` 上传（需要用户提供 PyPI API token，不写入仓库/日志）；发布后用干净临时 venv 从 wheel 安装并冒烟测试 `keel --version`/`keel status`/`keel run examples/infinite_loop.py`。
+- **代价/边界**：发行名与仓库名不同（`keel-runtime-py` vs `keel`），文档与 `pip install` 命令必须写清；`keel-runtime` 名称不可用；用户需为 PyPI 提供 API token 或自行上传；后续版本发布需先改版本号、重新构建、打新 tag。
+- **证据/验证**：F016（构建产物、`twine check`、102 条测试回归、wheel 安装冒烟、GitHub Release 与 PyPI 页面）。
