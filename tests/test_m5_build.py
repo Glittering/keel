@@ -20,7 +20,12 @@ def total_prices(rows):
     return s
 
 
-rows = [{"price": i * 0.5, "qty": i % 7 + 1} for i in range(1, 300000)]
+# Mixed field shape (float/int) is deliberate: S7 rejects this container
+# layout with a clear reason, so the M5 advice/rewrite path stays observable.
+rows = [
+    {"price": 1.5 if i % 2 == 0 else 2, "qty": i % 7 + 1}
+    for i in range(1, 300000)
+]
 print(total_prices(rows))
 '''
 

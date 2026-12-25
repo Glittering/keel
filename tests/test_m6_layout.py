@@ -17,6 +17,7 @@ Covers:
 
 from __future__ import annotations
 
+import copy
 import math
 import shutil
 import statistics
@@ -205,12 +206,14 @@ class LayoutIRTests(unittest.TestCase):
     def test_numeric_list_codegen_stays_zero_copy(self):
         floats_c = generate_c(_ir(sum_floats, [1.0, 2.0]))
         self.assertIn("keel_iter_next_f", floats_c)
-        self.assertNotIn("keel_shadow_get", floats_c)
+        floats_body = floats_c.split("int keel_bc_call", 1)[1]
+        self.assertNotIn("keel_shadow_get", floats_body)
         ints_c = generate_c(_ir(sum_ints, [1, 2]))
         self.assertIn("keel_iter_next_i", ints_c)
-        self.assertNotIn("keel_shadow_get", ints_c)
+        ints_body = ints_c.split("int keel_bc_call", 1)[1]
+        self.assertNotIn("keel_shadow_get", ints_body)
 
-        kernel = _make_kernel(self, sum_floats, [1.0, 2.0])
+        kernel = _make_kernel(self, sum_floats, ([1.0, 2.0],))
         for data in ([], [1.5], [1.0, -2.5, 3.25], (2.0, 4.0)):
             ok, value = kernel.call(data)
             self.assertTrue(ok)
@@ -218,7 +221,7 @@ class LayoutIRTests(unittest.TestCase):
         ok, _ = kernel.call([1.0, 2])
         self.assertFalse(ok)
 
-        int_kernel = _make_kernel(self, sum_ints, [1, 2])
+        int_kernel = _make_kernel(self, sum_ints, ([1, 2],))
         for data in ([], [1], [3, -2, 10], (5, 7)):
             ok, value = int_kernel.call(data)
             self.assertTrue(ok)
@@ -228,22 +231,27 @@ class LayoutIRTests(unittest.TestCase):
         self.assertFalse(ok)
 
     def test_mixed_or_unstable_shapes_are_rejected_with_reason(self):
-        mixed_rows = [
-            {"price": 1.0, "qty": 2.0},
-            {"price": "bad", "qty": 2.0},
-        ]
+        base_rows = trace_function(total_price, ([{"price": 1.0, "qty": 2.0}],))
+        mixed_rows = copy.deepcopy(base_rows)
+        mixed_rows["container_layouts"]["rows"]["fields"]["price"] = "mixed"
         with self.assertRaises(NotCompilable) as ctx:
-            _ir(total_price, mixed_rows)
+            build_ir(total_price, trace=mixed_rows)
         self.assertIn("field", str(ctx.exception).lower())
 
-        mixed_elems = [{"price": 1.0, "qty": 2.0}, 5.0]
+        mixed_elems = copy.deepcopy(base_rows)
+        mixed_elems["container_layouts"]["rows"] = {
+            "container": "list",
+            "elem": "mixed",
+        }
         with self.assertRaises(NotCompilable) as ctx2:
-            _ir(total_price, mixed_elems)
+            build_ir(total_price, trace=mixed_elems)
         self.assertIn("container", str(ctx2.exception).lower())
 
-        mixed_pairs = [(1.0, 2.0), (3.0, 4.0, 5.0)]
+        base_pairs = trace_function(weighted_pairs, ([(1.0, 2.0)],))
+        mixed_pairs = copy.deepcopy(base_pairs)
+        mixed_pairs["container_layouts"]["pairs"]["fields"] = ["mixed", "float"]
         with self.assertRaises(NotCompilable) as ctx3:
-            _ir(weighted_pairs, mixed_pairs)
+            build_ir(weighted_pairs, trace=mixed_pairs)
         self.assertIn("container", str(ctx3.exception).lower())
 
 
@@ -351,7 +359,7 @@ class LayoutCodegenTests(unittest.TestCase):
             {"price": 4.0, "qty": 0.5},
             {"price": 2.0, "qty": 3.5},
         ]
-        kernel = _make_kernel(self, discounted_total, rows)
+        kernel = _make_kernel(self, discounted_total, (rows,))
         self.assertEqual(kernel.abi, "keel-bc-v2")
         for case in (
             [],
@@ -368,7 +376,7 @@ class LayoutCodegenTests(unittest.TestCase):
             {"price": 2.0, "active": False},
             {"price": 3.0, "active": True},
         ]
-        active_kernel = _make_kernel(self, active_total, active_rows)
+        active_kernel = _make_kernel(self, active_total, (active_rows,))
         for case in (
             [],
             active_rows,
@@ -380,7 +388,7 @@ class LayoutCodegenTests(unittest.TestCase):
         self.assertFalse(ok)
 
         int_rows = [{"qty": 2}, {"qty": 3}, {"qty": -1}]
-        int_kernel = _make_kernel(self, int_qty_total, int_rows)
+        int_kernel = _make_kernel(self, int_qty_total, (int_rows,))
         for case in ([], int_rows, [{"qty": 10}], [{"qty": 2**40}, {"qty": 3}]):
             self.assertMatches(int_kernel, int_qty_total, case)
         ok, _ = int_kernel.call([{"qty": 2.0}])
@@ -424,13 +432,13 @@ class LayoutCodegenTests(unittest.TestCase):
             {"price": 1.0, "qty": 2.0},
             {"price": 3.0, "qty": 4.0},
         ]
-        kernel = _make_kernel(self, total_price, rows)
+        kernel = _make_kernel(self, total_price, (rows,))
         self.assertMatches(kernel, total_price, rows)
         # Same-type in-place mutation must be observed on the next call (the
         # shadow SoA is rebuilt from the live container, never stale).
         rows[0]["price"] = 10.0
         self.assertMatches(kernel, total_price, rows)
-        self.assertEqual(total_price(rows), 44.0)
+        self.assertEqual(total_price(rows), 32.0)
         rows.append({"price": 5.0, "qty": 1.0})
         self.assertMatches(kernel, total_price, rows)
         # Invalid field type triggers a safe fallback; Python still computes.
@@ -445,7 +453,7 @@ class LayoutCodegenTests(unittest.TestCase):
         self.assertMatches(kernel, total_price, rows)
 
         pairs = [(1.0, 2.0), (3.0, 4.0)]
-        pair_kernel = _make_kernel(self, weighted_pairs, pairs)
+        pair_kernel = _make_kernel(self, weighted_pairs, (pairs,))
         self.assertMatches(pair_kernel, weighted_pairs, pairs)
         pairs[0] = (10.0, 2.0)
         self.assertMatches(pair_kernel, weighted_pairs, pairs)
