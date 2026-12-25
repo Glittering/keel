@@ -606,6 +606,7 @@ def _explain_hotspot(
             "enumerate() expects",
             "unsupported generator expression",
             "unsupported constant type code",
+            "unsupported string method",
             "zip() expects",
         )
     ):
@@ -619,6 +620,12 @@ def _explain_hotspot(
             suggestion_text = (
                 "把生成器表达式 `(x for x in xs)` 改写成列表推导 `[x for x in xs]` "
                 "或普通 for 循环（当前支持直接消费的结果循环），再跑一次 keel build。"
+            )
+        elif "unsupported string method" in lowered:
+            suggestion_text = (
+                "字符串方法（如 split/replace）目前不进入内核；把需要的逐字符判断改写成 "
+                "`for ch in text:` 里的比较（支持单字符常量 ==/!=/</<=/>/>= 与 len(text)、text[i]），"
+                "或先把字符串方法的结果移到循环外/预处理后再跑 keel build。"
             )
         elif "unsupported call" in lowered:
             suggestion_text = (

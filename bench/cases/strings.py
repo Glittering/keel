@@ -1,4 +1,4 @@
-"""Benchmark case: string scan (expected to stay interpreted by design)."""
+"""Benchmark case: string scan (compiled by S5 string loops)."""
 
 WORDS = 30000
 PARTS = ("alpha", "beta", "gamma", "delta", "epsilon")

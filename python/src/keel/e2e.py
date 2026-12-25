@@ -49,7 +49,7 @@ WORKLOADS: list[dict[str, Any]] = [
         "category": "strings",
         "script": "text_clean.py",
         "function": "word_score",
-        "description": "文本清洗逐字符扫描（S1 基线预期不编译）",
+        "description": "文本清洗逐字符扫描（S5 字符串循环：ASCII 快路径 + 通用码点回退）",
     },
     {
         "id": "nested_matrix",

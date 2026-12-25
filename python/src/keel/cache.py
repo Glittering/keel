@@ -138,6 +138,11 @@ def _valid_arg_spec(value: Any) -> bool:
         if not isinstance(spec, dict):
             return False
         kind = spec.get("type")
+        if kind == "str":
+            length = spec.get("len")
+            if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+                return False
+            continue
         if kind in ("list", "tuple"):
             elem = spec.get("elem")
             length = spec.get("len")

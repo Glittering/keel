@@ -139,8 +139,8 @@ class BenchReportTests(unittest.TestCase):
         self.assertEqual(set(cases), {"numeric_sum", "strings"})
         self.assertEqual([item["id"] for item in report["cases"]], ["numeric_sum", "strings"])
         self.assertEqual(summary["cases"], 2)
-        self.assertEqual(summary["compiled_cases"], 1)
-        self.assertAlmostEqual(summary["compile_coverage"], 0.5)
+        self.assertEqual(summary["compiled_cases"], 2)
+        self.assertAlmostEqual(summary["compile_coverage"], 1.0)
 
         numeric = cases["numeric_sum"]
         self.assertTrue(numeric["compiled"])
@@ -160,16 +160,16 @@ class BenchReportTests(unittest.TestCase):
         self.assertGreater(numeric["vs_c"], 0.0)
 
         strings = cases["strings"]
-        self.assertFalse(strings["compiled"])
+        self.assertTrue(strings["compiled"])
         self.assertEqual(strings["status"], "ok")
-        self.assertIsNone(strings["kernel_median_ms"])
+        self.assertIsNotNone(strings["kernel_median_ms"])
         self.assertGreater(strings["python_median_ms"], 0.0)
-        self.assertTrue(strings.get("reason"))
+        self.assertFalse(strings.get("reason"))
+        self.assertGreater(strings["python_speedup"], 2.0)
+        self.assertTrue(strings["verification_equal"])
         self.assertIsNotNone(strings["c_median_ms"])
         self.assertGreater(strings["c_median_ms"], 0.0)
-        # Uncompiled case compares its Python baseline against the C reference.
         self.assertGreater(strings["vs_c"], 0.0)
-        self.assertLess(strings["vs_c"], 1.0)
         self.assertGreater(summary["geomean_python_speedup"], 1.2)
         self.assertGreater(summary["geomean_vs_c_all"], 0.0)
         self.assertEqual(summary["fallback_rate"], 0.0)

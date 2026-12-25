@@ -13,8 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import cache, codegen, _verify
-from . import optimizer as _optimizer
+from . import cache
 from . import record as _record
 
 DEFAULT_THRESHOLD = 1.2
@@ -224,6 +223,7 @@ def cold_optimization(
                 "unsupported generator expression",
                 "unsupported constant type code",
                 "unsupported call",
+                "unsupported string method",
                 "zip() expects",
             )
         ):
@@ -240,6 +240,9 @@ def _cold_numeric_optimization(
     platform_info: dict[str, str],
     entry_abs: Path,
 ) -> dict[str, Any]:
+    from . import codegen, _verify
+    from . import optimizer as _optimizer
+
     analysis = _optimizer.analyze_record(record, workspace=Path(record["workspace"]))
     status = analysis.get("status")
     if status != "specializable":

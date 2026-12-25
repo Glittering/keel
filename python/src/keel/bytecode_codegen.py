@@ -228,6 +228,10 @@ typedef struct {
     Py_ssize_t len;
     Py_ssize_t idx;
     int is_tuple;
+    int is_str;
+    int str_ascii;
+    int str_kind;
+    const void* str_data;
     const KeelShadow* shadow;
 } KeelIter;
 
@@ -1007,6 +1011,7 @@ static void keel_iter_init(KeelIter* it, PyObject* seq, int is_tuple) {
     it->is_tuple = is_tuple;
     it->idx = 0;
     it->len = is_tuple ? PyTuple_GET_SIZE(seq) : PyList_GET_SIZE(seq);
+    it->is_str = 0;
     it->shadow = NULL;
 }
 
@@ -1015,6 +1020,7 @@ static void keel_iter_init_record(KeelIter* it, const KeelShadow* sh) {
     it->is_tuple = 0;
     it->idx = 0;
     it->len = (Py_ssize_t)sh->len;
+    it->is_str = 0;
     it->shadow = sh;
 }
 
@@ -1044,6 +1050,56 @@ static int keel_record_get_b(const KeelRecord* r, int64_t slot, int64_t* out) {
     if (!r || !r->shadow || r->row < 0 || r->row >= r->shadow->len ||
         slot < 0 || slot >= r->shadow->ncols || r->shadow->tags[slot] != 2) return 0;
     *out = r->shadow->icols[slot][r->row];
+    return 1;
+}
+
+static void keel_str_iter_init(KeelIter* it, PyObject* seq) {
+    it->seq = seq;
+    it->is_tuple = 0;
+    it->is_str = 1;
+    it->idx = 0;
+    if (PyUnicode_CheckExact(seq)) {
+        it->len = PyUnicode_GET_LENGTH(seq);
+        it->str_ascii = PyUnicode_IS_ASCII(seq) ? 1 : 0;
+        it->str_kind = PyUnicode_KIND(seq);
+        it->str_data = PyUnicode_DATA(seq);
+    } else {
+        it->len = 0;
+        it->str_ascii = 0;
+        it->str_kind = 0;
+        it->str_data = NULL;
+    }
+    it->shadow = NULL;
+}
+
+static inline int keel_str_iter_next(KeelIter* it, int32_t* out) {
+    Py_ssize_t i = it->idx;
+    if (i >= it->len) return 0;
+    it->idx = i + 1;
+    if (it->str_ascii) {
+        *out = (int32_t)((const uint8_t*)it->str_data)[i];
+    } else {
+        *out = (int32_t)PyUnicode_READ(it->str_kind, it->str_data, i);
+    }
+    return 1;
+}
+
+static int keel_str_len(PyObject* seq, int64_t* out) {
+    if (!PyUnicode_CheckExact(seq)) return 0;
+    *out = (int64_t)PyUnicode_GET_LENGTH(seq);
+    return 1;
+}
+
+static int keel_str_char(PyObject* seq, int64_t idx, int32_t* out) {
+    if (!PyUnicode_CheckExact(seq)) return 0;
+    Py_ssize_t len = PyUnicode_GET_LENGTH(seq);
+    if (idx < 0) idx += len;
+    if (idx < 0 || idx >= len) return 0;
+    if (PyUnicode_IS_ASCII(seq)) {
+        *out = (int32_t)PyUnicode_1BYTE_DATA(seq)[idx];
+    } else {
+        *out = (int32_t)PyUnicode_READ(PyUnicode_KIND(seq), PyUnicode_DATA(seq), idx);
+    }
     return 1;
 }
 
@@ -1377,8 +1433,12 @@ def _ctype(type_name: str) -> str:
         return "double"
     if type_name in ("int", "bool"):
         return "int64_t"
-    if type_name in ("list", "tuple"):
+    if type_name == "char":
+        return "int32_t"
+    if type_name in ("list", "tuple", "str"):
         return "PyObject*"
+    if type_name == "str_iter":
+        return "KeelIter"
     if type_name.startswith("record<"):
         return "KeelRecord"
     if type_name.startswith("iter<") or type_name.startswith("enum<"):
@@ -1447,6 +1507,11 @@ def _gen_guard(index: int, arg_obj: str, name: str, type_name: str) -> list[str]
         return [
             f"    if (!PyBool_Check({arg_obj})) KEEL_RET(1);",
             f"    {var} = ({arg_obj} == Py_True) ? 1 : 0;",
+        ]
+    if type_name == "str":
+        return [
+            f"    if (!PyUnicode_CheckExact({arg_obj})) KEEL_RET(1);",
+            f"    {var} = {arg_obj};",
         ]
     raise BCCompileError(f"unsupported argument type {type_name!r} for {name}")
 
@@ -2629,6 +2694,174 @@ def _emit_fast_loop_defs(
     return _emit_fast_shard_def(desc, fid, spec, vars_table)
 
 
+_STR_COUNT_INVERT = {
+    "==": "!=",
+    "!=": "==",
+    "<": ">=",
+    "<=": ">",
+    ">": "<=",
+    ">=": "<",
+}
+
+
+def _detect_str_ascii_count(
+    ir: Mapping[str, Any], vars_table: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Recognize `acc = 0.0; for ch in text: if ch <op> C: acc += 1.0; return acc`.
+
+    Only this exact shape (one string loop, one char/constant predicate, one
+    float accumulator initialized to 0.0 and incremented by 1.0) is eligible.
+    The fast path counts matching ASCII bytes as an integer and converts once:
+    repeated `0.0 + 1.0` is bit-exact equal to float(count) while count <= 2**53
+    (a string that large cannot exist in memory), and non-ASCII strings fall
+    through to the generic code-point loop.
+    """
+    blocks = list(ir.get("blocks") or [])
+    if len(blocks) != 6:
+        return None
+    by_label = {block.get("label"): block for block in blocks}
+    entry = by_label.get(ir.get("entry"))
+    if not isinstance(entry, dict):
+        return None
+    init_it = None
+    acc = None
+    for instr in entry.get("instrs") or []:
+        op = instr.get("op")
+        if op == "str_iter_init":
+            init_it = instr
+        elif op == "move" and isinstance(instr.get("src"), Mapping):
+            src = instr["src"]
+            if (
+                instr.get("type") == "float"
+                and src.get("const") == 0.0
+                and not isinstance(src.get("const"), bool)
+                and isinstance(instr.get("dst"), str)
+            ):
+                acc = instr["dst"]
+            else:
+                return None
+        else:
+            return None
+    if init_it is None or acc is None or len(entry.get("instrs") or []) != 2:
+        return None
+    src = init_it.get("src")
+    it = init_it.get("dst")
+    if not isinstance(src, str) or not isinstance(it, str) or vars_table.get(src) != "str":
+        return None
+    entry_term = entry.get("term") or {}
+    if entry_term.get("op") != "jump":
+        return None
+    header_label = entry_term.get("target")
+    header = by_label.get(header_label)
+    if not isinstance(header, dict) or header.get("instrs"):
+        return None
+    header_term = header.get("term") or {}
+    if header_term.get("op") != "str_iter_next" or header_term.get("iter") != it:
+        return None
+    step_var = header_term.get("dst")
+    cmp_label = header_term.get("continue")
+    done_label = header_term.get("if_done")
+    cmp_block = by_label.get(cmp_label)
+    done_block = by_label.get(done_label)
+    if not isinstance(step_var, str) or not isinstance(cmp_block, dict) or not isinstance(done_block, dict):
+        return None
+    # Predicate block: optional `ch = t` move + char/const cmp.
+    char_var = step_var
+    cmp_instr = None
+    for instr in cmp_block.get("instrs") or []:
+        op = instr.get("op")
+        if op == "move" and instr.get("src") == step_var and instr.get("type") == "char":
+            char_var = instr.get("dst")
+        elif op == "cmp" and cmp_instr is None:
+            cmp_instr = instr
+        else:
+            return None
+    if cmp_instr is None or len(cmp_block.get("instrs") or []) > 2:
+        return None
+    kind = cmp_instr.get("kind")
+    if kind not in _STR_COUNT_INVERT:
+        return None
+    left = cmp_instr.get("left")
+    right = cmp_instr.get("right")
+    if left == char_var and isinstance(right, Mapping) and "const" in right:
+        code = right["const"]
+    elif right == char_var and isinstance(left, Mapping) and "const" in left:
+        code = left["const"]
+    else:
+        return None
+    if isinstance(code, bool) or not isinstance(code, int) or not (0 <= code <= 127):
+        return None
+    cmp_term = cmp_block.get("term") or {}
+    if cmp_term.get("op") != "branch" or cmp_term.get("cond") != cmp_instr.get("dst"):
+        return None
+    true_label = cmp_term.get("if_true")
+    false_label = cmp_term.get("if_false")
+    if true_label not in by_label or false_label not in by_label:
+        return None
+    # One side skips straight back to the header, the other increments acc by 1.
+    def is_skip(label: str) -> bool:
+        block = by_label[label]
+        term = block.get("term") or {}
+        return (
+            not (block.get("instrs") or [])
+            and term.get("op") == "jump"
+            and term.get("target") == header_label
+        )
+
+    def is_inc(label: str) -> bool:
+        block = by_label[label]
+        instrs = block.get("instrs") or []
+        term = block.get("term") or {}
+        if term.get("op") != "jump" or term.get("target") != header_label or len(instrs) != 2:
+            return False
+        binop, move = instrs
+        if binop.get("op") != "binop" or binop.get("kind") != "add" or binop.get("type") != "float":
+            return False
+        left_op, right_op = binop.get("left"), binop.get("right")
+        one = lambda x: isinstance(x, Mapping) and "const" in x and x["const"] == 1.0 and not isinstance(x["const"], bool)
+        if not ((left_op == acc and one(right_op)) or (right_op == acc and one(left_op))):
+            return False
+        return (
+            move.get("op") == "move"
+            and move.get("dst") == acc
+            and move.get("src") == binop.get("dst")
+            and move.get("type") == "float"
+        )
+
+    if is_skip(true_label) and is_inc(false_label):
+        eff_kind = _STR_COUNT_INVERT[kind]
+    elif is_inc(true_label) and is_skip(false_label):
+        eff_kind = kind
+    else:
+        return None
+    if extra := set(by_label) - {ir.get("entry"), header_label, cmp_label, true_label, false_label, done_label}:
+        return None
+    done_term = done_block.get("term") or {}
+    if done_block.get("instrs") or done_term.get("op") != "return":
+        return None
+    if done_term.get("value") != acc or done_term.get("type") != "float":
+        return None
+    return {"src": src, "acc": acc, "op": eff_kind, "const": code}
+
+
+def _emit_str_ascii_count_fast(desc: Mapping[str, Any]) -> list[str]:
+    src = _cname(desc["src"])
+    acc = _cname(desc["acc"])
+    return [
+        "    /* keel fast path: ASCII string count (bit-exact float count) */",
+        f"    if (PyUnicode_CheckExact({src}) && PyUnicode_IS_ASCII({src})) {{",
+        f"        const uint8_t* _sd = (const uint8_t*)PyUnicode_1BYTE_DATA({src});",
+        f"        Py_ssize_t _sn = PyUnicode_GET_LENGTH({src});",
+        f"        Py_ssize_t _sc = 0;",
+        f"        for (Py_ssize_t _si = 0; _si < _sn; _si++) {{",
+        f"            _sc += (_sd[_si] {desc['op']} {int(desc['const'])}) ? 1 : 0;",
+        "        }",
+        f"        {acc} = (double)_sc;",
+        f"        *out_tag = 0; *out_f = {acc}; KEEL_RET(0);",
+        "    }",
+    ]
+
+
 def generate_c(
     ir: Mapping[str, Any],
     *,
@@ -2716,18 +2949,22 @@ def generate_c(
             lines.append(f"    double {_cname(name)} = 0.0;")
         elif tname in ("int", "bool"):
             lines.append(f"    int64_t {_cname(name)} = 0;")
-        elif tname in ("list", "tuple"):
+        elif tname == "char":
+            lines.append(f"    int32_t {_cname(name)} = 0;")
+        elif tname in ("list", "tuple", "str"):
             lines.append(f"    PyObject* {_cname(name)} = NULL;")
         elif tname.startswith("record<"):
             lines.append(
                 f"    KeelRecord {_cname(name)}; memset(&{_cname(name)}, 0, "
                 f"sizeof({_cname(name)})); {_cname(name)}.row = -1;"
             )
-        elif tname.startswith("iter<") or tname.startswith("enum<"):
+        elif tname == "str_iter" or tname.startswith("iter<") or tname.startswith("enum<"):
             lines.append(
                 f"    KeelIter {_cname(name)}; {_cname(name)}.seq = NULL; "
                 f"{_cname(name)}.len = 0; {_cname(name)}.idx = 0; "
-                f"{_cname(name)}.is_tuple = 0;"
+                f"{_cname(name)}.is_tuple = 0; {_cname(name)}.is_str = 0; "
+                f"{_cname(name)}.str_ascii = 0; {_cname(name)}.str_kind = 0; "
+                f"{_cname(name)}.str_data = NULL;"
             )
         elif tname.startswith("zip<"):
             lines.append(
@@ -2745,6 +2982,10 @@ def generate_c(
     lines.append(f"    if (nargs != {len(arg_names)}) KEEL_RET(1);")
     for index, (name, tname) in enumerate(zip(arg_names, arg_types)):
         lines.extend(_gen_guard(index, f"a{index}", name, tname))
+    if abi == ABI:
+        str_count = _detect_str_ascii_count(ir, vars_table)
+        if str_count is not None:
+            lines.extend(_emit_str_ascii_count_fast(str_count))
     lines.append(f"    goto {ir.get('entry', 'b0')};")
 
     block_list = blocks
@@ -2793,6 +3034,26 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
         src_expr = _expr(src)
         src_type = _operand_type(src, vars_table)
         return [_assign(dst, src_expr, dst_type, src_type)]
+    if op == "str_iter_init":
+        dst = _cname(instr["dst"])
+        src = _expr(instr["src"])
+        return [
+            f"    if (!PyUnicode_CheckExact({src})) KEEL_RET(1);",
+            f"    keel_str_iter_init(&{dst}, {src});",
+        ]
+    if op == "str_len":
+        dst = _cname(instr["dst"])
+        src = _expr(instr["src"])
+        return [
+            f"    if (!keel_str_len({src}, &{dst})) KEEL_RET(1);",
+        ]
+    if op == "str_char":
+        dst = _cname(instr["dst"])
+        src = _expr(instr["container"])
+        index = _expr(instr["index"])
+        return [
+            f"    if (!keel_str_char({src}, (int64_t)({index}), &{dst})) KEEL_RET(1);",
+        ]
     if op == "iter_init":
         dst = _cname(instr["dst"])
         src = _expr(instr["src"])
@@ -2996,6 +3257,19 @@ def _gen_term(
         cond = _truth(term["cond"], vars_table)
         return [
             f"    if ({cond}) goto {term['if_true']}; else goto {term['if_false']};"
+        ]
+    if op == "str_iter_next":
+        it = _cname(term["iter"])
+        dst = _cname(term["dst"])
+        cont = term.get("continue")
+        if cont is None:
+            cont = blocks[index + 1]["label"] if index + 1 < len(blocks) else None
+        if cont is None:
+            raise BCCompileError("str_iter_next has no continue target")
+        return [
+            "    { int _r = " + f"keel_str_iter_next(&{it}, &{dst}); " + "if (_r < 0) KEEL_RET(1); "
+            f"if (_r == 0) goto {term['if_done']}; }}",
+            f"    goto {cont};",
         ]
     if op == "iter_next":
         elem = term.get("elem")

@@ -27,6 +27,7 @@ from ._verify import _load_function, _same_output, _timed_ms
 
 _VERIFY_TIMEOUT_S = 25.0
 _SUPPORTED_KINDS = ("float", "int", "bool")
+_SUPPORTED_ARG_KINDS = ("float", "int", "bool", "str")
 
 
 def _gen_value(rng: random.Random, kind: str):
@@ -102,11 +103,43 @@ def _scalar_for_case(spec: dict, case_index: int):
     return values[case_index % len(values)]
 
 
+_BENCH_STR_PATTERN = "alpha beta gamma delta epsilon 0123456789\t\n"
+
+
+def _gen_str(length: int, case_index: int, *, bench: bool) -> str:
+    length = max(0, int(length))
+    if bench:
+        if length == 0:
+            return ""
+        return (_BENCH_STR_PATTERN * (length // len(_BENCH_STR_PATTERN) + 1))[:length]
+    pools = [
+        "",
+        "a",
+        "a b\tc\nd ",
+        "中文测试 😀 e\u0301 é 中",
+        "alpha beta gamma delta epsilon ",
+    ]
+    base = pools[case_index % len(pools)]
+    if not base:
+        return ""
+    if case_index == 4:
+        target = min(max(length, 1), 512)
+        return (base * (target // len(base) + 1))[:target]
+    return base
+
+
 def _make_args(arg_spec: list[dict], case_index: int, seed: int, *, bench: bool = False):
     rng = random.Random(seed + case_index * 17)
     args = []
     for spec in arg_spec:
         kind = spec.get("type")
+        if kind == "str":
+            observed_len = int(spec.get("len", 0))
+            if bench:
+                args.append(_gen_str(observed_len, case_index, bench=True))
+            else:
+                args.append(_gen_str(observed_len, case_index, bench=False))
+            continue
         if kind in ("list", "tuple"):
             elem = spec.get("elem")
             observed_len = int(spec.get("len", 0))
@@ -191,7 +224,7 @@ def _verify_child(config: dict) -> dict:
                     "benchmark": None,
                     "fallback_cases": 0,
                 }
-        elif kind not in _SUPPORTED_KINDS:
+        elif kind not in _SUPPORTED_ARG_KINDS:
             return {
                 "accepted": False,
                 "kind": "unsupported_input",

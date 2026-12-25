@@ -109,6 +109,8 @@ def describe_args(args: tuple) -> list[dict[str, Any]]:
             specs.append(_container_spec(value, tname))
         elif tname in _SCALAR_KINDS:
             specs.append({"type": tname, "value": value})
+        elif tname == "str":
+            specs.append({"type": "str", "len": len(value)})
         else:
             specs.append({"type": tname})
     return specs
@@ -329,6 +331,8 @@ def _arg_spec_issue(arg_spec: list[dict[str, Any]]) -> str | None:
                     return f"arg{index}: {kind}[tuple] unstable/unsupported fields"
                 continue
             return f"arg{index}: {kind}[{elem}]"
+        elif kind == "str":
+            continue
         elif kind not in _SCALAR_KINDS:
             return f"arg{index}: {kind}"
     return None
@@ -391,7 +395,7 @@ def cold_optimization(
     # "unstable type" for a mixed list).
     for index, spec in enumerate(arg_spec):
         kind = spec.get("type") if isinstance(spec, dict) else None
-        if kind not in ("list", "tuple") and kind not in _SCALAR_KINDS:
+        if kind not in ("list", "tuple", "str") and kind not in _SCALAR_KINDS:
             return {
                 "attempted": True,
                 "optimization": _opt(

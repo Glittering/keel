@@ -132,6 +132,7 @@ def _is_iter_type(type_name: Any) -> bool:
         or type_name == "range"
         or (type_name.startswith("enum<") and type_name.endswith(">"))
         or (type_name.startswith("zip<") and type_name.endswith(">"))
+        or type_name == "str_iter"
     )
 
 
@@ -712,6 +713,8 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
             vtype = value.get("type")
             if isinstance(vtype, str) and vtype.startswith("record<"):
                 tname = vtype
+            elif vtype == "char":
+                tname = "char"
             else:
                 if vtype == "str" or vtype == "dict":
                     raise NotCompilable(
@@ -851,21 +854,38 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                 else:
                     arg = args[0]
                     if builtin == "len":
-                        if arg.get("type") not in ("list", "tuple") or "values" in arg:
-                            raise NotCompilable(
-                                f"len() expects list/tuple at offset {offset}: {arg.get('type')!r}"
+                        if arg.get("type") == "str":
+                            if "values" in arg or "builtin" in arg:
+                                raise NotCompilable(
+                                    f"len() expects a string variable at offset {offset}"
+                                )
+                            dst = new_temp("t", "int")
+                            instrs_out.append(
+                                {
+                                    "op": "str_len",
+                                    "dst": dst,
+                                    "src": operand(arg, offset),
+                                    "container": "str",
+                                    "type": "int",
+                                }
                             )
-                        dst = new_temp("t", "int")
-                        instrs_out.append(
-                            {
-                                "op": "len",
-                                "dst": dst,
-                                "src": operand(arg, offset),
-                                "container": arg["type"],
-                                "type": "int",
-                            }
-                        )
-                        stack.append({"name": dst, "type": "int"})
+                            stack.append({"name": dst, "type": "int"})
+                        elif arg.get("type") in ("list", "tuple") and "values" not in arg:
+                            dst = new_temp("t", "int")
+                            instrs_out.append(
+                                {
+                                    "op": "len",
+                                    "dst": dst,
+                                    "src": operand(arg, offset),
+                                    "container": arg["type"],
+                                    "type": "int",
+                                }
+                            )
+                            stack.append({"name": dst, "type": "int"})
+                        else:
+                            raise NotCompilable(
+                                f"len() expects list/tuple/str at offset {offset}: {arg.get('type')!r}"
+                            )
                     elif builtin == "range":
                         if arg.get("type") not in ("int", "bool") or "values" in arg or "builtin" in arg:
                             raise NotCompilable(
@@ -960,7 +980,32 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                     )
                 right = pop(offset)
                 left = pop(offset)
-                if left["type"] not in NUMERIC_TYPES or right["type"] not in NUMERIC_TYPES:
+                left_op = operand(left, offset)
+                right_op = operand(right, offset)
+                ltype = left["type"]
+                rtype = right["type"]
+                if ltype == "char" and rtype == "str":
+                    const = right.get("const")
+                    if "const" not in right or not isinstance(const, str) or len(const) != 1:
+                        raise NotCompilable(
+                            f"string comparison requires single-character constant at "
+                            f"offset {offset}: {const!r}"
+                        )
+                    right_op = {"const": ord(const)}
+                    rtype = "char"
+                elif rtype == "char" and ltype == "str":
+                    const = left.get("const")
+                    if "const" not in left or not isinstance(const, str) or len(const) != 1:
+                        raise NotCompilable(
+                            f"string comparison requires single-character constant at "
+                            f"offset {offset}: {const!r}"
+                        )
+                    left_op = {"const": ord(const)}
+                    ltype = "char"
+                if not (
+                    (ltype in NUMERIC_TYPES and rtype in NUMERIC_TYPES)
+                    or (ltype == "char" and rtype == "char")
+                ):
                     raise NotCompilable(
                         f"non-numeric comparison at offset {offset}: "
                         f"{left['type']}, {right['type']}"
@@ -971,8 +1016,8 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                         "op": "cmp",
                         "dst": dst,
                         "kind": kind,
-                        "left": operand(left, offset),
-                        "right": operand(right, offset),
+                        "left": left_op,
+                        "right": right_op,
                         "type": "bool",
                     }
                 )
@@ -1030,6 +1075,22 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                 ctype = container.get("type")
                 if _is_iter_type(ctype):
                     stack.append(container)
+                elif ctype == "str":
+                    if idx + 1 >= len(instructions) or instructions[idx + 1].opname != "FOR_ITER":
+                        raise NotCompilable(
+                            f"unsupported loop shape after GET_ITER at offset {offset}"
+                        )
+                    it_name = new_temp("it", "str_iter")
+                    instrs_out.append(
+                        {
+                            "op": "str_iter_init",
+                            "dst": it_name,
+                            "src": operand(container, offset),
+                            "container": "str",
+                            "type": "str_iter",
+                        }
+                    )
+                    stack.append({"name": it_name, "type": "str_iter"})
                 elif ctype in ("list", "tuple"):
                     # Look ahead: FOR_ITER followed by STORE_FAST <loop var>
                     # (or UNPACK_SEQUENCE for `for a, b in rows`).
@@ -1102,7 +1163,20 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                 target = ins.argval
                 if not isinstance(target, int) or next_offset is None:
                     raise NotCompilable(f"invalid FOR_ITER target at offset {offset}")
-                if isinstance(itype, str) and itype.startswith("iter<") and itype.endswith(">"):
+                if itype == "str_iter":
+                    dst = new_temp("t", "char")
+                    term = {
+                        "op": "str_iter_next",
+                        "dst": dst,
+                        "iter": iterator["name"],
+                        "if_done": label(target),
+                        "continue": label(next_offset),
+                        "elem": "char",
+                    }
+                    elem_value = {"name": dst, "type": "char"}
+                    enqueue(target, list(stack))
+                    enqueue(next_offset, list(stack) + [dict(iterator), elem_value])
+                elif isinstance(itype, str) and itype.startswith("iter<") and itype.endswith(">"):
                     elem = itype[5:-1]
                     dst = new_temp("t", elem)
                     term = {
@@ -1303,6 +1377,14 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                         f"unexpected values left on stack at return offset {offset}"
                     )
                 break
+            elif op in ("LOAD_ATTR", "LOAD_METHOD"):
+                attr_name = ins.argval if isinstance(ins.argval, str) else ins.argrepr
+                if stack and stack[-1].get("type") == "str":
+                    raise NotCompilable(
+                        f"unsupported string method {attr_name}() "
+                        f"({op}) at offset {offset}"
+                    )
+                raise NotCompilable(f"unsupported opcode {op} at offset {offset}")
             else:
                 raise NotCompilable(f"unsupported opcode {op} at offset {offset}")
 
@@ -1391,7 +1473,24 @@ def _lower_subscr(
         return
 
     if "values" in container or "builtin" in container or "name" not in container:
-        raise NotCompilable(f"subscript requires a list/tuple variable at offset {offset}")
+        raise NotCompilable(f"subscript requires a list/tuple/str variable at offset {offset}")
+    if container.get("type") == "str":
+        if "values" in index or "builtin" in index or index.get("type") not in ("int", "bool"):
+            raise NotCompilable(
+                f"string subscript index must be int, got {index.get('type')!r} at offset {offset}"
+            )
+        dst = new_temp("t", "char")
+        instrs_out.append(
+            {
+                "op": "str_char",
+                "dst": dst,
+                "container": container["name"],
+                "index": _operand(index),
+                "type": "char",
+            }
+        )
+        stack.append({"name": dst, "type": "char"})
+        return
     if container.get("type") not in ("list", "tuple"):
         raise NotCompilable(
             f"subscript requires list/tuple, got {container.get('type')!r} at offset {offset}"

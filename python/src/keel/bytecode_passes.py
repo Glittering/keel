@@ -51,6 +51,9 @@ _OPERAND_FIELDS = {
     "cmp": ("left", "right"),
     "unary": ("src",),
     "len": ("src",),
+    "str_len": ("src",),
+    "str_char": ("container", "index"),
+    "str_iter_init": ("src",),
     "subscr": ("container", "index"),
     "iter_init": ("src",),
     "field_get": ("src",),
@@ -99,14 +102,14 @@ def _term_successors(term: Mapping[str, Any]) -> list[str]:
         return [term["target"]]
     if op == "branch":
         return [term["if_true"], term["if_false"]]
-    if op in ("iter_next", "range_next", "enum_next", "zip_next"):
+    if op in ("iter_next", "range_next", "enum_next", "zip_next", "str_iter_next"):
         return [term["if_done"], term["continue"]]
     return []
 
 
 def _term_defs(term: Mapping[str, Any]) -> set[str]:
     op = term.get("op")
-    if op in ("iter_next", "range_next"):
+    if op in ("iter_next", "range_next", "str_iter_next"):
         return {term["dst"]}
     if op == "enum_next":
         return {term["index"], term["dst"]}
@@ -130,7 +133,7 @@ def _term_uses(term: Mapping[str, Any]) -> set[str]:
         value = term.get("value")
         if isinstance(value, str):
             uses.add(value)
-    elif op in ("iter_next", "range_next", "enum_next", "zip_next"):
+    elif op in ("iter_next", "range_next", "enum_next", "zip_next", "str_iter_next"):
         if isinstance(term.get("iter"), str):
             uses.add(term["iter"])
     return uses

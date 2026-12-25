@@ -20,14 +20,15 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from . import agent as agent_layer
-from . import evidence
 from .policy import Policy
 from .report import render_build_summary
 from .runner import run_script
 
 STAGE = "M6-P3 (bytecode JIT) — complete (v0.12.0)"
 INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
+# Mirrors evidence.SPEEDUP_THRESHOLD (kept local so `keel run/build` do not
+# import the heavy internal evidence/agent stack at startup).
+_SPEEDUP_THRESHOLD = 1.2
 
 DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "PLAN_M5.md", "PLAN_M6.md", "PLAN_M7.md", "DECISIONS.md"]
 
@@ -220,6 +221,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def _cmd_manifest(args: argparse.Namespace) -> int:
+    from . import evidence
+
     try:
         manifest = evidence.write_test_manifest(args.tests, args.out)
     except (ValueError, OSError) as exc:
@@ -238,6 +241,8 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 
 
 def cmd_agent(args: argparse.Namespace) -> int:
+    from . import agent as agent_layer
+
     try:
         result = agent_layer.run_agent(
             args.script,
@@ -264,6 +269,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
 
 
 def cmd_evidence(args: argparse.Namespace) -> int:
+    from . import evidence
+
     shapes = None
     if args.shapes is not None:
         try:
@@ -412,7 +419,7 @@ def _add_evidence_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentPa
         "--manual-reps", type=int, default=9, help="independent manual benchmark repetitions"
     )
     p.add_argument(
-        "--threshold", type=float, default=evidence.SPEEDUP_THRESHOLD, help="required speedup"
+        "--threshold", type=float, default=_SPEEDUP_THRESHOLD, help="required speedup"
     )
     p.add_argument("--seed", type=int, default=7, help="deterministic input seed")
     p.set_defaults(func=cmd_evidence)

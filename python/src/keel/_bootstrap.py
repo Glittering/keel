@@ -12,11 +12,8 @@ M2 adds two in-memory AST hooks (the user's source file is never rewritten):
 
 from __future__ import annotations
 
-import cProfile
 import json
 import os
-import pstats
-import runpy
 import sys
 import traceback
 from pathlib import Path
@@ -25,7 +22,9 @@ _BOOTSTRAP_FILE = os.path.abspath(__file__)
 _KEEL_PKG_DIR = os.path.dirname(_BOOTSTRAP_FILE)
 
 
-def _hotspots(profiler: cProfile.Profile, top_n: int) -> tuple[float, list[dict]]:
+def _hotspots(profiler, top_n: int) -> tuple[float, list[dict]]:
+    import pstats
+
     stats = pstats.Stats(profiler)
     rows: list[dict] = []
     for (filename, lineno, func), (cc, nc, tt, ct, _callers) in stats.stats.items():
@@ -191,7 +190,12 @@ def main(argv: list[str] | None = None) -> int:
         changed = False
 
     skip_profile = os.environ.get("KEEL_PROFILE_SKIP") == "1"
-    profiler = None if skip_profile else cProfile.Profile()
+    if skip_profile:
+        profiler = None
+    else:
+        import cProfile
+
+        profiler = cProfile.Profile()
     exit_code = 0
     exception = None
 
@@ -201,6 +205,8 @@ def main(argv: list[str] | None = None) -> int:
         if changed and tree is not None:
             _exec_tree(script, tree)
         else:
+            import runpy
+
             runpy.run_path(script, run_name="__main__")
     except SystemExit as exc:
         code = exc.code

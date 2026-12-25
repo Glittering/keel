@@ -58,7 +58,7 @@ CASES: list[dict[str, Any]] = [
         "script": "cases/strings.py",
         "function": "word_score",
         "c_reference": "strings",
-        "description": "字符串逐字符扫描（设计上不编译，用于度量未覆盖缺口）",
+        "description": "字符串逐字符扫描（S5 字符串循环：ASCII 快路径 + 通用码点回退）",
     },
     {
         "id": "nested_loops",

@@ -438,20 +438,18 @@ class UnsupportedAdviceTests(unittest.TestCase):
 
 
 class WorkloadCoverageTests(unittest.TestCase):
-    def test_workload_baseline_exempts_only_text_clean_before_s5(self):
+    def test_workload_baseline_compiles_all_five_after_s5(self):
         baseline = json.loads(
             (REPO / "bench" / "workloads" / "baseline.json").read_text(encoding="utf-8")
         )
         cases = baseline.get("cases") or []
         self.assertGreaterEqual(len(cases), 5, cases)
         uncompiled = [c.get("id") for c in cases if not c.get("compiled")]
-        self.assertEqual(uncompiled, ["text_clean"], cases)
-        eligible = [c for c in cases if c.get("id") != "text_clean"]
-        self.assertTrue(all(c.get("compiled") and c.get("status") == "ok" for c in eligible))
-        eligible_coverage = len(eligible) / len(eligible)
-        self.assertGreaterEqual(eligible_coverage, 0.90)
+        self.assertEqual(uncompiled, [], cases)
+        self.assertTrue(all(c.get("status") == "ok" for c in cases))
         overall_coverage = sum(1 for c in cases if c.get("compiled")) / len(cases)
-        self.assertAlmostEqual(overall_coverage, 0.8, places=6)
+        self.assertAlmostEqual(overall_coverage, 1.0, places=6)
+        self.assertTrue(all(c.get("hot_cache_hit") for c in cases), cases)
 
 
 if __name__ == "__main__":

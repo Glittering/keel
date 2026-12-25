@@ -113,6 +113,9 @@ def _wait_with_limits(
     reason: str | None = None
     peak_rss_kb = 0
     next_probe = 0.0
+    # Sampling spawns `ps`; default-quota runs should not pay for 5 probes in a
+    # short hot run. Tight memory budgets keep the 20ms probe cadence.
+    probe_interval = 0.02 if policy.mem_mb <= 256 else 0.1
 
     while True:
         try:
@@ -138,7 +141,7 @@ def _wait_with_limits(
                 reason = "memory_limit"
                 _kill_group(proc.pid)
                 break
-            next_probe = now + 0.02
+            next_probe = now + probe_interval
 
         time.sleep(0.01)
 

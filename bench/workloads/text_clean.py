@@ -1,4 +1,4 @@
-"""M7 workload: text cleanup scoring over words (currently stays interpreted)."""
+"""M7 workload: text cleanup scoring over words (S5 string loops compiled)."""
 
 WORDS = 30000
 CALLS = 100
