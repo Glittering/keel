@@ -208,6 +208,9 @@ def run_script(
     profile_dest = out_path / "profile.json"
     if profile_dest.exists():
         profile_dest.unlink()
+    traces_dest = out_path / "bytecode_traces.json"
+    if traces_dest.exists():
+        traces_dest.unlink()
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="keel-run-")).resolve()
     try:
@@ -315,10 +318,23 @@ def run_script(
             profile_dest.write_bytes(raw_profile)
             trace_digest = _record.sha256_bytes(raw_profile)
 
+    if payload_data is not None:
+        bytecode_traces_payload = payload_data.get("bytecode_traces")
+        if isinstance(bytecode_traces_payload, list) and bytecode_traces_payload:
+            try:
+                traces_dest.write_text(
+                    json.dumps(bytecode_traces_payload, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
     peak_mem_mb = max(_rusage_peak_mem_mb(rusage), sampled_peak_mb)
     artifacts = [str(report_path)]
     if profile_dest.exists():
         artifacts.append(str(profile_dest))
+    if traces_dest.exists():
+        artifacts.append(str(traces_dest))
 
     rec: dict[str, Any] = {
         "run_id": _record.new_run_id(),

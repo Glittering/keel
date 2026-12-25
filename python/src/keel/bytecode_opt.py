@@ -484,6 +484,13 @@ def cold_optimization(
             "hardware": hardware,
             "platform": platform_info,
             "created_at": _utc_now(),
+            # M6-S9: keep the compact trace + optimized IR in cache metadata so
+            # warm builds can still pack trace/IR data into the AI prompt.
+            "ai_context": {
+                "trace": trace,
+                "ir": ir,
+                "arg_spec": arg_spec,
+            },
         }
         entry = cache.store_entry(
             cache_dir,

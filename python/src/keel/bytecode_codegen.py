@@ -2875,6 +2875,20 @@ def compile_ir(
     source_text = generate_c(
         ir, optimize=optimize, vectorize=vectorize, parallel=parallel
     )
+    return compile_c_source(source_text, out_dir, cc=cc)
+
+
+def compile_c_source(
+    source_text: str,
+    out_dir: str | Path,
+    *,
+    cc: str | None = None,
+) -> Path:
+    """Compile an existing `keel-bc-*` ABI C kernel source and return its path.
+
+    Used by the M6-S9 AI candidate loop for `c-kernel` candidates. The caller
+    is responsible for running the static safety whitelist before this step.
+    """
     compiler = cc if cc is not None else _compiler()
     if os.path.sep in compiler and not os.path.isfile(compiler):
         raise BCCompileError(f"C compiler not found: {compiler}")

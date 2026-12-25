@@ -23,7 +23,7 @@ from .record import utc_now_iso
 SCHEMA = "keel.m5.fix.v1"
 PROPOSAL_SCHEMA = "keel.m4.proposal.v1"
 DEFAULT_TIMEOUT = 600
-ACCEPTED_STATUSES = ("pr_ready", "merged", "fallback_pr")
+ACCEPTED_STATUSES = ("pr_ready", "merged", "fallback_pr", "adopted")
 REJECTED_STATUSES = ("rejected", "blocked", "proposal_rejected")
 
 PROPOSAL_EXAMPLE = """{
@@ -291,11 +291,26 @@ def run_fix(
     agent_out = out_root / "agent"
     agent_out.mkdir(parents=True, exist_ok=True)
     prompt_path = agent_out / "prompt.md"
-    prompt_path.write_text(
-        render_prompt(record, script=script_rel, report_path=report_path, workspace=workspace),
-        encoding="utf-8",
-    )
     skill = find_skill(workspace)
+
+    from . import bytecode_ai
+
+    bc_context = None
+    try:
+        bc_context = bytecode_ai.prepare_context(
+            record, script=script_path, report_path=report_path, workspace=workspace
+        )
+    except Exception:
+        bc_context = None
+    if bc_context is not None:
+        prompt_text = bytecode_ai.render_prompt(
+            bc_context, workspace=workspace, skill=skill
+        )
+    else:
+        prompt_text = render_prompt(
+            record, script=script_rel, report_path=report_path, workspace=workspace
+        )
+    prompt_path.write_text(prompt_text, encoding="utf-8")
     fix = _base_fix(
         script_rel=script_rel,
         workspace=workspace,
@@ -304,6 +319,10 @@ def run_fix(
         skill=skill,
         agent_cmd=agent_cmd,
     )
+    if bc_context is not None:
+        fix["bytecode_mode"] = True
+        fix["mode"] = "bytecode"
+        fix["hotspot"] = bytecode_ai.hotspot_summary(bc_context)
 
     if not agent_cmd:
         fix["reasons"] = [
@@ -382,6 +401,46 @@ def run_fix(
         return fix
     fix["proposal"] = str(proposal_path)
 
+    if bc_context is not None:
+        if isinstance(proposal, Mapping):
+            try:
+                (agent_out / "candidates.json").write_text(
+                    json.dumps(proposal, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                fix["candidates_file"] = str(agent_out / "candidates.json")
+            except OSError:
+                pass
+        if proposal.get("schema") == PROPOSAL_SCHEMA:
+            candidate = {
+                "id": "src-1",
+                "kind": "source",
+                "summary": proposal.get("summary") or "legacy source proposal",
+            }
+            for key in ("transform", "changes", "diagnosis", "evaluation"):
+                if key in proposal:
+                    candidate[key] = proposal[key]
+            bundle: Mapping[str, Any] = {
+                "schema": bytecode_ai.SCHEMA,
+                "summary": proposal.get("summary") or "legacy source proposal",
+                "candidates": [candidate],
+            }
+        else:
+            bundle = proposal
+        bc_result = bytecode_ai.run_bundle(
+            bundle,
+            bc_context,
+            agent_out=agent_out,
+            auto=auto,
+            tests=tests,
+        )
+        bc_result.pop("schema", None)
+        fix.update(bc_result)
+        fix["bytecode_mode"] = True
+        fix["hotspot"] = bytecode_ai.hotspot_summary(bc_context)
+        fix["exit_code"] = 0 if is_accepted(fix) else 1
+        return fix
+
     agent_result = agent_layer.run_agent(
         script_rel,
         mode="auto" if auto else "pr",
@@ -434,6 +493,14 @@ def render_fix_summary(fix: Mapping[str, Any]) -> str:
             f"文件 {', '.join(fix.get('changed_files') or []) or '（无）'}",
             f"  证据：verdict {evidence.get('verdict', 'pass')}，bundle {evidence.get('bundle_id', '?')}",
         ]
+        selected = fix.get("selected") if isinstance(fix.get("selected"), dict) else None
+        if fix.get("bytecode_mode") and selected:
+            lines.append(f"  候选：{selected.get('id')}（{selected.get('kind')}）")
+            bench = selected.get("benchmark") if isinstance(selected.get("benchmark"), dict) else {}
+            if bench.get("speedup") is not None:
+                lines.append(f"  加速比：{bench.get('speedup')}x")
+            if selected.get("cache_path"):
+                lines.append(f"  缓存条目：{selected.get('cache_path')}")
         pr = fix.get("pr") if isinstance(fix.get("pr"), dict) else {}
         if fix.get("branch"):
             lines.append(f"  分支：{fix.get('branch')}")
@@ -485,6 +552,14 @@ def append_report_section(report_path: str | Path, fix: Mapping[str, Any]) -> No
             f"- 改动类型：`{fix.get('transform')}`；改动文件：{', '.join(fix.get('changed_files') or []) or '（无）'}",
             f"- 证据：verdict `{evidence.get('verdict', 'pass')}`；bundle `{evidence.get('bundle_id', '?')}`",
         ]
+        selected = fix.get("selected") if isinstance(fix.get("selected"), dict) else None
+        if fix.get("bytecode_mode") and selected:
+            lines.append(f"- 候选：`{selected.get('id')}`（`{selected.get('kind')}`）")
+            bench = selected.get("benchmark") if isinstance(selected.get("benchmark"), dict) else {}
+            if bench.get("speedup") is not None:
+                lines.append(f"- 实测加速比：`{bench.get('speedup')}x`")
+            if selected.get("cache_path"):
+                lines.append(f"- 缓存条目：`{selected.get('cache_path')}`")
         if fix.get("branch"):
             lines.append(f"- 分支：`{fix.get('branch')}`")
         if fix.get("merge_commit"):

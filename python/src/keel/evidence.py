@@ -665,6 +665,7 @@ def build_evidence(
     function: str | None = None,
     line: int | None = None,
     shapes: list[list[int]] | None = None,
+    arg_spec: list[Mapping[str, Any]] | None = None,
     cache_dir: str | Path | None = None,
     workspace: str | Path | None = None,
     baseline_entry: str | None = None,
@@ -743,6 +744,18 @@ def build_evidence(
     resolved_function = function
     resolved_line = line
     resolved_shapes = _normalize_shapes(shapes) if shapes is not None else None
+    resolved_arg_spec: list[dict[str, Any]] | None = None
+    if arg_spec is not None:
+        if not isinstance(arg_spec, list) or not arg_spec:
+            raise ValueError("arg_spec must be a non-empty list")
+        cleaned_specs: list[dict[str, Any]] = []
+        for spec in arg_spec:
+            if not isinstance(spec, Mapping):
+                raise ValueError("each arg_spec entry must be an object")
+            if spec.get("type") not in ("float", "int", "bool", "list", "tuple"):
+                raise ValueError(f"arg_spec has unsupported type: {spec.get('type')!r}")
+            cleaned_specs.append(dict(spec))
+        resolved_arg_spec = cleaned_specs
     resolved_kernel: Path | None = None
     resolved_candidate: Path | None = None
 
@@ -786,8 +799,8 @@ def build_evidence(
             raise ValueError(f"candidate not found: {candidate_path}")
         if not resolved_function:
             raise ValueError("--function is required for a patch candidate")
-        if resolved_shapes is None:
-            raise ValueError("--shapes is required for a patch candidate")
+        if resolved_shapes is None and resolved_arg_spec is None:
+            raise ValueError("--shapes or arg_spec is required for a patch candidate")
 
     # ---- checks: existing tests ------------------------------------------
     tests_result = run_test_suite(
@@ -821,6 +834,7 @@ def build_evidence(
             "function": resolved_function,
             "line": int(resolved_line) if resolved_line is not None else None,
             "shapes": resolved_shapes,
+            "arg_spec": resolved_arg_spec,
             "workspace": str(workspace_path),
             "seed": int(seed),
             "threshold": float(threshold),
@@ -863,6 +877,8 @@ def build_evidence(
             "line": int(resolved_line) if resolved_line is not None else None,
             "shapes": resolved_shapes,
         }
+        if resolved_arg_spec is not None:
+            candidate["arg_spec"] = resolved_arg_spec
     baseline = {
         "entry": baseline_entry if baseline_entry is not None else script_text,
         "code_hash": code_hash,
@@ -980,6 +996,25 @@ def compute_verdict(checks: Mapping[str, Any], candidate_kind: str = "kernel") -
                     f"benchmark failed: speedup {bench.get('speedup')}x below threshold "
                     f"{bench.get('threshold', SPEEDUP_THRESHOLD)}x"
                 )
+    elif candidate_kind == "bytecode":
+        if bench_status == "fail" or bench.get("accepted") is False:
+            speedup = bench.get("speedup")
+            threshold = bench.get("threshold", SPEEDUP_THRESHOLD)
+            detail = (
+                f"speedup {speedup}x below threshold {threshold}x"
+                if speedup is not None
+                else (bench.get("detail") or bench.get("reason") or "benchmark failed")
+            )
+            failures.append(f"benchmark failed: {detail}")
+        elif bench_status == "error" or bench_status not in ("pass",):
+            missing.append(
+                "benchmark evidence missing or failed to run"
+                + (
+                    f": {_text(bench.get('detail') or bench.get('reason'))}"
+                    if bench.get("detail") or bench.get("reason")
+                    else ""
+                )
+            )
 
     if failures:
         return "fail", failures
@@ -1022,6 +1057,12 @@ def _candidate_line(candidate: Mapping[str, Any]) -> str:
     location = f"`{function}`" + (f" (line {line})" if line is not None else "")
     if kind == "patch":
         artifact = f"candidate `{_fmt(candidate.get('candidate_path'))}` — `{_fmt(candidate.get('patch_sha'))}`"
+    elif kind == "bytecode":
+        artifact = (
+            f"bytecode candidate `{_fmt(candidate.get('candidate_id'))}` "
+            f"({_fmt(candidate.get('candidate_kind'))}) — "
+            f"`{_fmt(candidate.get('kernel_path'))}` — `{_fmt(candidate.get('kernel_sha'))}`"
+        )
     else:
         artifact = f"kernel `{_fmt(candidate.get('kernel_path'))}` — `{_fmt(candidate.get('kernel_sha'))}`"
     return f"{kind} {location} — {artifact}"

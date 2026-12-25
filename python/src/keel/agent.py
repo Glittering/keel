@@ -407,6 +407,10 @@ def validate_proposal(
             if not isinstance(evaluation["shapes"], list):
                 raise ProposalRejected("proposal evaluation.shapes must be a list")
             clean_eval["shapes"] = evaluation["shapes"]
+        if "arg_spec" in evaluation:
+            if not isinstance(evaluation["arg_spec"], list):
+                raise ProposalRejected("proposal evaluation.arg_spec must be a list")
+            clean_eval["arg_spec"] = evaluation["arg_spec"]
         result["evaluation"] = clean_eval
     return result
 
@@ -740,8 +744,14 @@ def _derive_evaluation(
     function = explicit.get("function")
     line = explicit.get("line")
     shapes = explicit.get("shapes")
-    if function and line is not None and shapes is not None:
-        return {"function": function, "line": int(line), "shapes": shapes}
+    arg_spec = explicit.get("arg_spec")
+    if function and line is not None and (shapes is not None or arg_spec is not None):
+        result: dict[str, Any] = {"function": function, "line": int(line)}
+        if shapes is not None:
+            result["shapes"] = shapes
+        if arg_spec is not None:
+            result["arg_spec"] = arg_spec
+        return result
 
     code_hash = sha256_file(baseline_path)
     cache_dir = optflow.cache_dir_for(workspace)
@@ -758,13 +768,46 @@ def _derive_evaluation(
             line = plan.get("line")
         if shapes is None:
             shapes = plan.get("shapes")
-        break
-    if not function or line is None or shapes is None:
+        if arg_spec is None and isinstance(plan.get("arg_spec"), list):
+            # M6-S9: bytecode plans describe the concrete call signature via
+            # `arg_spec` (plain list/tuple/dict/scalar inputs), which the
+            # patch evidence child can replay directly without numpy.
+            arg_spec = plan["arg_spec"]
+        if shapes is None and isinstance(plan.get("arg_spec"), list):
+            # Also keep 1-D shapes for compatibility with older tooling.
+            derived: list[list[int]] = []
+            for spec in plan["arg_spec"]:
+                if not isinstance(spec, Mapping):
+                    derived = []
+                    break
+                kind = spec.get("type")
+                length = spec.get("len")
+                if (
+                    kind in ("list", "tuple")
+                    and isinstance(length, int)
+                    and not isinstance(length, bool)
+                    and length >= 0
+                ):
+                    derived.append([max(1, int(length))])
+                else:
+                    derived = []
+                    break
+            if derived:
+                shapes = derived
+        if function is not None and (shapes is not None or arg_spec is not None):
+            break
+    if not function or line is None or (shapes is None and arg_spec is None):
         raise ProposalRejected(
-            "cannot evaluate patch evidence: missing function/line/shapes; "
-            "run `keel run` first to prepare a cached plan or add proposal.evaluation"
+            "cannot evaluate patch evidence: missing function/line/inputs; "
+            "run `keel run` first to prepare a cached plan or add proposal.evaluation "
+            "(bytecode plans carry arg_spec for plain Python inputs)"
         )
-    return {"function": str(function), "line": int(line), "shapes": shapes}
+    result = {"function": str(function), "line": int(line)}
+    if shapes is not None:
+        result["shapes"] = shapes
+    if arg_spec is not None:
+        result["arg_spec"] = arg_spec
+    return result
 
 
 def _check_auto_whitelist(
@@ -1218,7 +1261,8 @@ def run_agent(
                 candidate_path=str(worktree / script_rel),
                 function=evaluation["function"],
                 line=evaluation["line"],
-                shapes=evaluation["shapes"],
+                shapes=evaluation.get("shapes"),
+                arg_spec=evaluation.get("arg_spec"),
                 tests_dir=str(worktree_tests),
                 test_manifest=manifest,
                 workspace=str(worktree),

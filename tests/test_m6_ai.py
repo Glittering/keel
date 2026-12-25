@@ -45,7 +45,7 @@ def sum_list(xs):
 
 def main():
     xs = [float(i % 10 - 3) for i in range(60000)]
-    for _ in range(3):
+    for _ in range(8):
         print(f"{sum_list(xs):.6f}")
 
 
@@ -501,6 +501,66 @@ class BytecodeAiClosedLoopTests(unittest.TestCase):
         self.assertIn("evidence_built", nested_events)
         self.assertIn("auto_merged", nested_events)
         self.assertIn("## AI 建议（已通过证据）", report)
+
+
+
+class PatchEvidenceArgSpecTests(unittest.TestCase):
+    """Patch evidence can run on plain Python inputs without numpy."""
+
+    SCRIPT = """def sum_list(xs):
+    total = 0.0
+    for x in xs:
+        total += x
+    return total
+
+
+def sum_pair(xs):
+    total = 0.0
+    for x in xs:
+        total += x
+    return (total, len(xs))
+"""
+
+    def _evaluate(self, candidate_text: str, function: str, line: int) -> dict:
+        from unittest import mock
+
+        from keel import _evidence_child
+
+        root = Path(tempfile.mkdtemp(prefix="keel-ai-argspec-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "script.py").write_text(self.SCRIPT, encoding="utf-8")
+        (root / "candidate.py").write_text(candidate_text, encoding="utf-8")
+        config = {
+            "script": str(root / "script.py"),
+            "candidate": str(root / "candidate.py"),
+            "function": function,
+            "line": line,
+            "arg_spec": [{"type": "list", "len": 7, "elem": "float"}],
+            "seed": 7,
+        }
+        with mock.patch.dict(sys.modules, {"numpy": None}):
+            return _evidence_child._evaluate_patch(config)
+
+    def test_patch_evidence_uses_arg_spec_without_numpy(self):
+        candidate = self.SCRIPT.replace(
+            "    total = 0.0\n", "    total: float = 0.0\n"
+        )
+        result = self._evaluate(candidate, "sum_list", 1)
+        self.assertEqual(result["differential"]["status"], "pass")
+        self.assertGreaterEqual(result["differential"]["cases"], 3)
+        self.assertEqual(result["fuzz"]["status"], "pass")
+        self.assertEqual(result["fuzz"]["mismatches"], 0)
+        self.assertEqual(result["fuzz"]["crashes"], 0)
+
+        pair_line = self.SCRIPT.splitlines().index("def sum_pair(xs):") + 1
+        pair_result = self._evaluate(candidate, "sum_pair", pair_line)
+        self.assertEqual(pair_result["differential"]["status"], "pass")
+        self.assertEqual(pair_result["fuzz"]["status"], "pass")
+
+        broken = self.SCRIPT.replace("        total += x\n", "        total += x + 1\n")
+        broken_result = self._evaluate(broken, "sum_list", 1)
+        self.assertEqual(broken_result["differential"]["status"], "fail")
+        self.assertTrue(broken_result["differential"]["details"])
 
 
 if __name__ == "__main__":

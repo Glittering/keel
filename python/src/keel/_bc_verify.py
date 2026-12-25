@@ -260,6 +260,17 @@ def _verify_child(config: dict) -> dict:
                 "fallback_cases": fallback_cases,
             }
 
+    if not config.get("bench", True):
+        return {
+            "accepted": True,
+            "kind": "verified",
+            "outputs_equal": True,
+            "cases": case_count,
+            "reason": None,
+            "benchmark": None,
+            "fallback_cases": fallback_cases,
+        }
+
     bench_args = _make_args(arg_spec, 0, seed, bench=True)
     kernel_ok, kernel_value = kernel.call(*bench_args)
     if not kernel_ok:

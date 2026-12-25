@@ -25,6 +25,10 @@ from pathlib import Path
 
 
 def _same_output(left, right) -> bool:
+    if isinstance(left, (tuple, list)) or isinstance(right, (tuple, list)):
+        if type(left) is not type(right) or len(left) != len(right):
+            return False
+        return all(_same_output(a, b) for a, b in zip(left, right))
     try:
         a = float(left)
         b = float(right)
@@ -33,6 +37,149 @@ def _same_output(left, right) -> bool:
     if math.isnan(a) and math.isnan(b):
         return True
     return a == b
+
+
+def _shape_of(args) -> list[list[int]]:
+    shapes: list[list[int]] = []
+    for arg in args:
+        shape = getattr(arg, "shape", None)
+        if shape is not None:
+            shapes.append([int(dim) for dim in shape])
+        elif isinstance(arg, (list, tuple)):
+            shapes.append([len(arg)])
+        else:
+            shapes.append([])
+    return shapes
+
+
+def _py_scalar(kind: str, rng, pattern: float | None = None):
+    if pattern is not None:
+        if kind == "bool":
+            return bool(int(pattern) % 2)
+        if kind == "int":
+            return int(pattern)
+        return float(pattern)
+    if kind == "bool":
+        return bool(rng.getrandbits(1))
+    if kind == "int":
+        return rng.randint(-3, 3)
+    return rng.uniform(-10.0, 10.0)
+
+
+def _py_value(spec: dict, rng, *, length: int | None = None, pattern=None):
+    kind = spec.get("type")
+    if kind in ("float", "int", "bool"):
+        return _py_scalar(kind, rng, pattern(0, 0) if pattern else None)
+    if kind not in ("list", "tuple"):
+        raise ValueError(f"arg_spec: unsupported argument type {kind!r}")
+    elem = spec.get("elem")
+    n = int(spec.get("len", 0)) if length is None else int(length)
+    values = []
+    if elem in ("float", "int", "bool"):
+        for index in range(n):
+            values.append(
+                _py_scalar(elem, rng, pattern(index, 0) if pattern else None)
+            )
+    elif elem == "dict":
+        fields = spec.get("fields") or {}
+        keys = sorted(fields)
+        for index in range(n):
+            values.append(
+                {
+                    name: _py_scalar(
+                        fields[name],
+                        rng,
+                        pattern(index, position) if pattern else None,
+                    )
+                    for position, name in enumerate(keys)
+                }
+            )
+    elif elem == "tuple":
+        fields = list(spec.get("fields") or [])
+        for index in range(n):
+            values.append(
+                tuple(
+                    _py_scalar(
+                        field_type,
+                        rng,
+                        pattern(index, position) if pattern else None,
+                    )
+                    for position, field_type in enumerate(fields)
+                )
+            )
+    else:
+        raise ValueError(f"arg_spec: unsupported container elem {elem!r}")
+    return values if kind == "list" else tuple(values)
+
+
+def _py_arg_spec_cases(arg_spec: list, seed: int):
+    import random
+
+    def make_args(rng, *, length=None, pattern=None):
+        args = []
+        for spec in arg_spec:
+            if spec.get("type") in ("list", "tuple"):
+                args.append(_py_value(spec, rng, length=length, pattern=pattern))
+            else:
+                args.append(
+                    _py_scalar(
+                        spec.get("type"),
+                        rng,
+                        pattern(0, 0) if pattern else None,
+                    )
+                )
+        return args
+
+    diff_cases = []
+    ranges = ((-2.0, 2.0), (-6.0, 6.0), (-1.0, 1.0))
+    for offset, (low, high) in enumerate(ranges):
+        rng = random.Random(seed + offset)
+
+        def bounded(index, position, low=low, high=high):
+            # Deterministic in-range values scaled by element/field position.
+            return low + ((index * 7 + position * 3) % 11) / 10.0 * (high - low)
+
+        diff_cases.append(make_args(rng, pattern=bounded))
+
+    fuzz_cases = []
+    for index, length in enumerate((0, 1, 2, 3, 7, 31)):
+        rng = random.Random(seed + 100 + index)
+        fuzz_cases.append(make_args(rng, length=length))
+    patterns = (
+        lambda i, p: 0.0,
+        lambda i, p: 1.0,
+        lambda i, p: -1.0,
+        lambda i, p: 1.0 if i % 2 == 0 else -1.0,
+        lambda i, p: 0.5 * (i + 1) + 0.25 * p,
+        lambda i, p: 1e6,
+    )
+    for position, pattern in enumerate(patterns):
+        rng = random.Random(seed + 200 + position)
+        fuzz_cases.append(make_args(rng, length=5, pattern=pattern))
+    return diff_cases, fuzz_cases
+
+
+def _arg_spec_usable(arg_spec) -> bool:
+    if not isinstance(arg_spec, list) or not arg_spec:
+        return False
+    for spec in arg_spec:
+        if not isinstance(spec, dict):
+            return False
+        kind = spec.get("type")
+        if kind in ("float", "int", "bool"):
+            continue
+        if kind not in ("list", "tuple"):
+            return False
+        if spec.get("elem") in ("float", "int", "bool"):
+            continue
+        if spec.get("elem") == "dict" and isinstance(spec.get("fields"), dict) and spec["fields"]:
+            if all(v in ("float", "int", "bool") for v in spec["fields"].values()):
+                continue
+        if spec.get("elem") == "tuple" and isinstance(spec.get("fields"), list) and spec["fields"]:
+            if all(v in ("float", "int", "bool") for v in spec["fields"]):
+                continue
+        return False
+    return True
 
 
 def _load_function(
@@ -511,9 +658,18 @@ def _evaluate_patch(config: dict) -> dict:
     candidate = str(config["candidate"])
     function = str(config["function"])
     line = config.get("line")
-    shapes = [[int(dim) for dim in shape] for shape in config["shapes"]]
+    arg_spec = config.get("arg_spec")
+    shapes = (
+        [[int(dim) for dim in shape] for shape in config.get("shapes") or []]
+        or None
+    )
     seed = int(config.get("seed", 7))
     threshold = float(config.get("threshold", 1.2))
+    use_arg_spec = _arg_spec_usable(arg_spec)
+    if not use_arg_spec and shapes is None:
+        raise ValueError(
+            "patch evidence requires either a supported arg_spec or shapes"
+        )
 
     baseline_fn = _load_function(script, function, line, "keel_evidence_baseline")
     candidate_fn = _load_function(candidate, function, None, "keel_evidence_candidate")
@@ -521,16 +677,19 @@ def _evaluate_patch(config: dict) -> dict:
     def candidate_call(arrays):
         return candidate_fn(*arrays)
 
-    diff_cases = _differential_cases(shapes, seed)
+    if use_arg_spec:
+        diff_cases, fuzz_cases = _py_arg_spec_cases(arg_spec, seed)
+    else:
+        diff_cases = _differential_cases(shapes, seed)
+        fuzz_cases = _fuzz_cases(shapes, seed)
+
     diff_mismatches, diff_crashes, diff_details = _run_cases(
         baseline_fn,
         candidate_call,
         diff_cases,
         suite="differential",
         right_label="candidate",
-        shape_of=lambda arrays: [
-            [int(dim) for dim in arr.shape] for arr in arrays
-        ],
+        shape_of=_shape_of,
     )
     diff_mismatches += diff_crashes
     differential = {
@@ -541,16 +700,13 @@ def _evaluate_patch(config: dict) -> dict:
         "details": diff_details,
     }
 
-    fuzz_cases = _fuzz_cases(shapes, seed)
     fuzz_mismatches, fuzz_crashes, fuzz_details = _run_cases(
         baseline_fn,
         candidate_call,
         fuzz_cases,
         suite="fuzz",
         right_label="candidate",
-        shape_of=lambda arrays: [
-            [int(dim) for dim in arr.shape] for arr in arrays
-        ],
+        shape_of=_shape_of,
     )
     fuzz_ok = fuzz_mismatches == 0 and fuzz_crashes == 0
     fuzz = {
