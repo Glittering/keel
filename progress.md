@@ -247,3 +247,7 @@
 - 红测 `5324a04`：拒绝解析器、组 RSS/CPU 兜底、启动同机标定、CI doctor 步骤；实现 `ca0bb39`。
 - 本地：`test_m8_ci_portability` 8/8、`test_quotas` 4/4、`test_isolation` 3/3、`StartupPerformanceTests` 通过；`keel doctor` `ok=true`。
 - 发现并处理：SQLite? 无。Python 3.14 PEP709 列表推导导致 BytecodeRepo 热点选中 `main` 且 IR 报 LOAD_FAST_AND_CLEAR；fixture 改等价常量列表，生产仍如实拒绝不支持 opcode。
+
+## M8-S2 后续 CI（2026-12-25，未完成）
+- run `51815838708`：3.13 仅 vector benchmark（0.904）；3.14 evidence manual 误差 16.97%；3.12 16 failures 多为未编译。
+- 追加修复：CPU kill 去 waitpid 竞态 + quota_used cpu_ms 下限 + Linux `-march=native`（`8ca3553`/`7eb9725`）；下一步从 `/tmp/keel_ci_s2b_3.12.log` 定位 3.12 未编译根因。

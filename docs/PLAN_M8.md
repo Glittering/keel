@@ -42,6 +42,8 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 ### S1 Linux/GCC/OpenMP 编译兼容修复（`bytecode_codegen.py`/`codegen.py`/`platform_support.py`；`tests/test_m8_platform_compile.py`）
 
+- **状态：完成（2026-12-25）** —— 最终方案：4-lane 循环使用 canonical 谓词 `_i < end - 3` / `_j < _len - 3` 并保留 `#pragma omp simd`；Ubuntu CI run `51814097058` 无 `error:`，GNU 真编译用例通过；D045/D047/F037。
+
 - **状态：实现完成，待远端 CI 实机确认（2026-12-25）** —— 红测后实现 canonical 循环修复（sum/fused/vector/prelude），`tests/test_m8_platform_compile.py` 本机 3 通过 + 1 GNU gcc skip；全量 309 条 → 307 通过 + 1 skip + 2 已知/高负载计时失败；D045/F037。
 
 - **先写测试**（测试文件先于实现提交，确认失败）：
@@ -54,7 +56,7 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 ### S2 CI 矩阵测试可移植性与同机基准口径（`tests/test_isolation.py`/`tests/test_quotas.py`/`tests/test_m7_startup.py`/`runner.py`/`sandbox.py`；`tests/test_m8_ci_portability.py`）
 
-- **状态：实现完成，待远端 CI 六矩阵验证（2026-12-25）** —— 红测 `5324a04`（`tests/test_m8_ci_portability.py`、helpers 解析器、isolation 接入、启动标定、fixture 去 PEP709 推导）；实现 `ca0bb39`（runner 组 RSS/CPU 兜底+包装信号、ci doctor 步骤）；本地相关 15 条通过；D046/F038。
+- **状态：部分实现，CI 仍未六矩阵全绿（2026-12-25）** —— 已完成：拒绝解析器、组 RSS/CPU 配额兜底、启动同机标定、CI doctor 步骤、Python 3.14 fixture 去 PEP709 推导、Linux `-march=native`；红测 `5324a04`，实现 `ca0bb39`/`8ca3553`/`7eb9725`；本地相关 18 条通过（1 GNU skip）。未完成：run `51815838708` 仍有 3.13 vector benchmark vs C 门禁、3.12 多例字节码未编译（16 failures）、3.14 evidence manual 15% 容差偶发；D046/D047/F038/F039。
 
 - **先写测试**：
   1. 沙箱拒绝断言平台化：新增 `test_m8_ci_portability.py` 验证拒绝输出解析器接受 macOS `*_DENIED:PermissionError` 与 Linux bwrap `*_DENIED:OSError:30`/`*_DENIED:ConnectionRefusedError`（仅当 sandbox strength 为 `partial/full` 且无 `*_ALLOWED`/无文件创建/无连接接受），继续严格拒绝 `ALLOWED` 或成功创建文件；更新 `tests/test_isolation.py` 用该解析器，不删除拒绝验证。
