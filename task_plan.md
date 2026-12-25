@@ -88,4 +88,4 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 
 - 目标：字节码特化引擎（Bytecode JIT）——字节码追踪/类型反馈 → 类型化 IR → 无装箱 C 内核 → 守卫回退 → IR 优化/容器布局/向量化并行 → AI 优化闭环。
 - 纪律：每步测试先行；严格按计划，调整须有强证据并记录。
-- 步骤状态：S1 完成（`bytecode_trace.py`，8 测试）；S2 完成（`bytecode_ir.py`，10 测试）；S3 完成（`bytecode_codegen.py`，11 测试）；S4 待实施（下一步）。
+- 步骤状态：S1 完成（`bytecode_trace.py`，8 测试）；S2 完成（`bytecode_ir.py`，10 测试）；S3 完成（`bytecode_codegen.py`，11 测试）；S4 完成（`bytecode_opt.py`/`_bc_verify.py` + 运行时/缓存/建议/报告接入，`tests/test_m6_runtime.py` 7 测试，含实测 13.4x 与热启动命中缓存）；S5 待实施（下一步）。

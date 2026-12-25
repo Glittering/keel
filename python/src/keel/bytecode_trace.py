@@ -152,6 +152,24 @@ def trace_function(
     than `max_events` opcode events would be recorded, recording stops and
     `truncated` is set; execution continues to completion.
     """
+    _result, trace = trace_call(
+        fn, args, kwargs, max_events=max_events
+    )
+    return trace
+
+
+def trace_call(
+    fn: Callable,
+    args: tuple = (),
+    kwargs: Mapping[str, Any] | None = None,
+    *,
+    max_events: int = DEFAULT_MAX_EVENTS,
+) -> tuple[Any, dict[str, Any]]:
+    """Like `trace_function`, but also return the traced call's return value.
+
+    Used by the cold-run runtime observer so a function is executed exactly once
+    while its bytecode/type feedback is recorded.
+    """
     code = getattr(fn, "__code__", None)
     if code is None:
         raise ValueError("trace_function expects a Python function with __code__")
@@ -271,12 +289,12 @@ def trace_function(
     previous = sys.gettrace()
     sys.settrace(global_trace)
     try:
-        fn(*args, **kwargs)
+        result = fn(*args, **kwargs)
     finally:
         sys.settrace(previous)
 
     loop = _detect_loop(events, instrs)
-    return {
+    trace = {
         "schema": SCHEMA,
         "function": getattr(fn, "__qualname__", getattr(fn, "__name__", "<unknown>")),
         "module": getattr(fn, "__module__", None),
@@ -293,3 +311,4 @@ def trace_function(
         "unsupported_ops": unsupported,
         "truncated": bool(state["truncated"]),
     }
+    return result, trace

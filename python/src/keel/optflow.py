@@ -70,13 +70,14 @@ def _base(
     benchmark: dict[str, Any] | None = None,
     verification: dict[str, Any] | None = None,
     runtime: dict[str, Any] | None = None,
+    backend: str | None = None,
 ) -> dict[str, Any]:
     analysis = analysis or {}
     return {
         "status": status,
         "function": analysis.get("function"),
         "line": analysis.get("line"),
-        "backend": cache.BACKEND,
+        "backend": backend or cache.BACKEND,
         "reason": reason,
         "pattern": analysis.get("pattern"),
         "cache": cache_info or {"hit": False, "key": None, "path": None},
@@ -115,6 +116,7 @@ def warm_optimization(
 ) -> dict[str, Any]:
     primary = plans[0]
     key = primary.get("key")
+    backend = primary.get("backend") or cache.BACKEND
     analysis = {
         "function": primary.get("function"),
         "line": primary.get("line"),
@@ -139,6 +141,7 @@ def warm_optimization(
             benchmark=benchmark,
             verification=verification,
             runtime=runtime if isinstance(runtime, dict) else None,
+            backend=backend,
         )
 
     calls = int(runtime.get("calls", 0))
@@ -159,6 +162,7 @@ def warm_optimization(
             benchmark=benchmark,
             verification=verification,
             runtime=runtime,
+            backend=backend,
         )
 
     reason = None
@@ -174,10 +178,53 @@ def warm_optimization(
         benchmark=benchmark,
         verification=verification,
         runtime=runtime,
+        backend=backend,
     )
 
 
 def cold_optimization(
+    record: dict[str, Any],
+    observation: dict[str, Any] | None,
+    cache_dir: Path,
+    hardware: str,
+    platform_info: dict[str, str],
+    entry_abs: Path,
+    bytecode_traces: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    numeric = _cold_numeric_optimization(
+        record, observation, cache_dir, hardware, platform_info, entry_abs
+    )
+    if numeric.get("status") == "prepared":
+        return numeric
+    from . import bytecode_opt
+
+    bytecode = bytecode_opt.cold_optimization(
+        record, bytecode_traces, cache_dir, hardware, platform_info, entry_abs
+    )
+    if isinstance(bytecode, dict) and bytecode.get("attempted"):
+        bc_opt = bytecode["optimization"]
+        if bc_opt.get("status") == "prepared":
+            return bc_opt
+        if numeric.get("pattern") is not None:
+            # Numeric reduction pattern matched. If the numeric failure is
+            # about numpy dtype/shape eligibility, keep the numeric advice
+            # (e.g. int accumulator / dtype fix); otherwise this hotspot is a
+            # plain Python container loop and the bytecode backend is primary.
+            numeric_reason = str(numeric.get("reason") or "").lower()
+            if "dtype" in numeric_reason or "shape" in numeric_reason:
+                return numeric
+            return bc_opt
+        reason_text = str(bc_opt.get("reason") or "").lower()
+        if any(
+            marker in reason_text
+            for marker in ("unstable type", "truncated", "unsupported opcode")
+        ):
+            return bc_opt
+        return numeric
+    return numeric
+
+
+def _cold_numeric_optimization(
     record: dict[str, Any],
     observation: dict[str, Any] | None,
     cache_dir: Path,

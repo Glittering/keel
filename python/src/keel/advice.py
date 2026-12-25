@@ -593,6 +593,44 @@ def _explain_hotspot(
     source = path.read_text(encoding="utf-8")
     before = _source_segment(source, node)
 
+    lowered = (internal or "").lower()
+    if "unsupported opcode" in lowered:
+        base["category"] = "unsupported_bytecode"
+        base["reason"] = (
+            "函数里有字节码后端目前不支持的操作（内部原因："
+            + str(internal).strip()
+            + "），为保证结果与纯 Python 一致，没有生成特化内核"
+        )
+        base["suggestion"] = _generic_advice(
+            "把热点循环里不支持的调用/属性访问/容器操作移到循环外，或先用纯 Python 保留这段；"
+            "支持范围会随版本扩大。"
+        )
+        return base
+    if "unstable type" in lowered:
+        base["category"] = "unstable_type"
+        base["reason"] = (
+            "同一个变量在运行中被观测到多种类型（内部原因："
+            + str(internal).strip()
+            + "），为了保证结果完全一致，没有生成特化内核"
+        )
+        base["suggestion"] = _generic_advice(
+            "统一输入元素和局部变量的类型（例如列表里全部用 float，不要 int/float 混用），"
+            "再跑一次 keel build 就能生成字节码内核。"
+        )
+        return base
+    if "truncated" in lowered:
+        base["category"] = "trace_truncated"
+        base["reason"] = (
+            "函数太大或循环事件超过追踪预算（内部原因："
+            + str(internal).strip()
+            + "），没有拿到完整的类型反馈，为保证安全未加速"
+        )
+        base["suggestion"] = _generic_advice(
+            "把热点函数拆小（一个函数只做一件事），或把最内层循环单独提成函数，"
+            "再跑一次 keel build 就能继续优化。"
+        )
+        return base
+
     try:
         extract_pattern(node)
         compilable = True
@@ -902,12 +940,21 @@ def _explain_against_optimization(
         )
         entry["internal_reason"] = detail or internal
         before = entry.get("suggestion", {}).get("before", "") if isinstance(entry.get("suggestion"), dict) else ""
-        entry["suggestion"] = _suggestion(
-            "保持输入类型与内核要求一致、且为 numpy 一维连续数组（浮点：np.ascontiguousarray(a, dtype=np.float64)；整数：dtype=np.int64），就能继续命中 C 内核。",
-            before=before,
-            after=before,
-            est_gain="高",
-        )
+        if opt.get("backend") == "bytecode-c":
+            entry["suggestion"] = _suggestion(
+                "保持传入的容器和元素类型与第一次运行一致（例如列表里全部是 float，"
+                "不要把 int/字符串混进来），就能继续命中字节码内核。",
+                before=before,
+                after=before,
+                est_gain="高",
+            )
+        else:
+            entry["suggestion"] = _suggestion(
+                "保持输入类型与内核要求一致、且为 numpy 一维连续数组（浮点：np.ascontiguousarray(a, dtype=np.float64)；整数：dtype=np.int64），就能继续命中 C 内核。",
+                before=before,
+                after=before,
+                est_gain="高",
+            )
         return entry
 
     if status == "discarded":

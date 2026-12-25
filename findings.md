@@ -214,3 +214,13 @@
 - `sum_sq`（float list 循环，200000 元素）原生内核 vs CPython：Python 3.7ms / 2.8ms，内核 0.8ms / 0.3ms（约 4.6x–10.2x，仅冒烟两次，正式对比由 S4 基准给出；未做类型提升/向量化，内核当前仍是标量 C 循环 + 每元素类型守卫）。
 - 正确性：`tests/test_m6_codegen.py` 11 条全通过——空列表、负数、NaN、tuple 容器、错误参数类型回退、错误元素类型回退、int64 加法溢出回退（Python 回退得到精确大整数）、整数负数 `//` `%`、浮点 `//` `%`（CPython fmod 符号修正算法）、除零回退、提前 `return True/False`（3.13 `RETURN_CONST`）。
 - 边界：单次调用最多 4 个位置参数；参数只支持 exact list/tuple/float/int/bool；容器迭代逐元素类型检查（元素不是精确类型即整次回退，不返回部分结果）；整数 `**` 运行时回退；complex 结果（负底数非整数次幂）回退；无 numpy 依赖。
+
+## F021：M6-S4 —— 字节码 JIT 端到端首跑（list 循环自动加速 + 热启动）
+
+- 样例（`sum_sq(xs)`：float list 200000 元素，`total = 0.0; for x in xs: total += x * x`），Python 3.13.15，本机 macOS：
+  - 冷 `keel build app.py`：`已加速 1 个：sum_sq（app.py:1） 加速 13.4x，缓存已写入`；基准 `baseline_median_ms=2.399625`、`kernel_median_ms=0.179125`、`speedup=13.3964`（阈值 1.2）；差分验证 5 组用例 `outputs_equal=true`；整次 build（含追踪+编译+沙箱差分/基准）`quota_used.wall_ms≈199.1ms`。
+  - 热 `keel run app.py`（同一缓存）：首行输出一致 `164175000.0`；`optimization.status=applied`、`backend=bytecode-c`、`cache.hit=true`、`runtime={calls:1,kernel_calls:1,fallback_calls:0,guard_checks:1,guard_passed:1,guard_failed:0,kernel_errors:0}`、`profile.skipped=true`；`wall_ms≈60.56ms`（含解释器启动）；缓存 meta 字节与 mtime 未变、profile payload 无 `bytecode_traces`（未重新追踪/编译）。
+  - 守卫回退：同一脚本同一 code_hash，经环境变量改为传入 `[1, 2, 3]`（int 元素）：脚本仍输出正确 `14.0`，热运行记录 `optimization.status=fallback`、`fallback_calls=1`、`kernel_calls=0`，报告/建议显示“已被守卫拒绝，已退回纯 Python”并给出保持输入类型一致的建议。
+  - 不加速三类新原因（build 端到端）：`total_bits`（循环里 `x.bit_length()`）→ `unsupported opcode LOAD_ATTR` / 类别 `unsupported_bytecode`；`acc([1, 2.5])` 混合元素 → `unstable type` / 类别 `unstable_type`；6000 句直线函数（>20000 事件无循环）→ `trace truncated ... before a complete loop was observed` / 类别 `trace_truncated`。
+- 边界（与 S4 计划一致）：单函数最多 4 个位置参数；只接受 exact list/tuple 元素为 exact float/int/bool（逐元素守卫失败即整次回退）；kwargs/默认值/*args/生成器类函数不做字节码追踪；每次冷运行最多追踪 6 个顶层函数；循环体单次执行超过 20000 事件仍会被判 trace_truncated；一次 build 仍只编译耗时最高的一个热点；未做向量化/并行/IR 优化（S6–S8 范围）。
+- 测试：`tests/test_m6_runtime.py` 7 条全绿；全量 **167 条 → 166 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。

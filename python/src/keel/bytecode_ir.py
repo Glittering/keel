@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dis
 import heapq
+import types
 from typing import Any, Callable, Mapping
 
 SCHEMA = "keel.m6.ir.v1"
@@ -114,11 +115,21 @@ def _var_types_from_trace(trace: Mapping[str, Any] | None) -> dict[str, str]:
     return var_types
 
 
-def build_ir(fn: Callable, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Lower `fn`'s bytecode into `keel.m6.ir.v1` using S1 type feedback."""
-    code = getattr(fn, "__code__", None)
-    if code is None:
-        raise ValueError("build_ir expects a Python function with __code__")
+def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Lower `fn`'s bytecode into `keel.m6.ir.v1` using S1 type feedback.
+
+    `fn` may be a Python function or a bare code object (the parent optimizer
+    compiles the entry source and extracts the code object without executing
+    user code).
+    """
+    if isinstance(fn, types.CodeType):
+        code = fn
+        display_name = getattr(code, "co_qualname", code.co_name)
+    else:
+        code = getattr(fn, "__code__", None)
+        if code is None:
+            raise ValueError("build_ir expects a Python function or code object")
+        display_name = getattr(fn, "__qualname__", getattr(fn, "__name__", "<unknown>"))
 
     var_types = _var_types_from_trace(trace)
     arg_names = list(code.co_varnames[: code.co_argcount])
@@ -452,7 +463,7 @@ def build_ir(fn: Callable, trace: Mapping[str, Any] | None = None) -> dict[str, 
     ordered_blocks = [blocks[offset] for offset in sorted(blocks)]
     return {
         "schema": SCHEMA,
-        "function": getattr(fn, "__qualname__", getattr(fn, "__name__", "<unknown>")),
+        "function": display_name,
         "file": code.co_filename,
         "firstlineno": code.co_firstlineno,
         "arg_names": arg_names,

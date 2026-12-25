@@ -28,6 +28,9 @@ from typing import Any
 
 SCHEMA = "keel.m2.cache.v1"
 BACKEND = "clang-llvm"
+# M6: bytecode specialization kernels (Python list/tuple/scalar loops).
+BYTECODE_SCHEMA = "keel.m6.cache.v1"
+BYTECODE_BACKEND = "bytecode-c"
 
 
 def _canonical(payload: Any) -> bytes:
@@ -127,6 +130,24 @@ def _valid_shapes(value: Any) -> bool:
     return True
 
 
+def _valid_arg_spec(value: Any) -> bool:
+    if not isinstance(value, list):
+        return False
+    for spec in value:
+        if not isinstance(spec, dict):
+            return False
+        kind = spec.get("type")
+        if kind in ("list", "tuple"):
+            if spec.get("elem") not in ("float", "int", "bool"):
+                return False
+            length = spec.get("len")
+            if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+                return False
+        elif kind not in ("float", "int", "bool"):
+            return False
+    return True
+
+
 def _plan_from_entry(entry: Path) -> dict[str, Any] | None:
     meta_path = entry / "meta.json"
     if not meta_path.is_file():
@@ -137,7 +158,11 @@ def _plan_from_entry(entry: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(meta, dict):
         return None
-    if meta.get("schema") != SCHEMA or meta.get("backend") != BACKEND:
+    schema = meta.get("schema")
+    backend = meta.get("backend")
+    is_numeric = schema == SCHEMA and backend == BACKEND
+    is_bytecode = schema == BYTECODE_SCHEMA and backend == BYTECODE_BACKEND
+    if not (is_numeric or is_bytecode):
         return None
     if meta.get("status") != "verified":
         return None
@@ -149,27 +174,57 @@ def _plan_from_entry(entry: Path) -> dict[str, Any] | None:
     line = meta.get("line")
     hardware = meta.get("hardware")
     platform = meta.get("platform")
-    shapes = meta.get("shapes")
     kernel_file = meta.get("kernel_file")
     if not all(isinstance(item, str) and item for item in (key, code_hash, hardware, function)):
         return None
     if isinstance(line, bool) or not isinstance(line, int):
         return None
-    if not isinstance(platform, dict) or not _valid_shapes(shapes):
+    if not isinstance(platform, dict):
         return None
     if not isinstance(kernel_file, str) or Path(kernel_file).name != kernel_file:
         return None
     kernel_path = entry / kernel_file
     if not kernel_path.is_file():
         return None
+    if is_numeric:
+        shapes = meta.get("shapes")
+        if not _valid_shapes(shapes):
+            return None
+        return {
+            "key": key,
+            "code_hash": code_hash,
+            "function": function,
+            "line": line,
+            "backend": BACKEND,
+            "plan_kind": "numeric",
+            "pattern": meta.get("pattern"),
+            "shapes": shapes,
+            "nargs": len(shapes),
+            "hardware": hardware,
+            "platform": platform,
+            "kernel_path": str(kernel_path),
+            "benchmark": meta.get("benchmark"),
+            "verification": meta.get("verification"),
+            "cache_dir": str(entry),
+        }
+    arg_spec = meta.get("arg_spec")
+    if not _valid_arg_spec(arg_spec):
+        return None
+    trace_signature = meta.get("trace_signature")
+    if not isinstance(trace_signature, str) or not trace_signature:
+        return None
     return {
         "key": key,
         "code_hash": code_hash,
         "function": function,
         "line": line,
+        "backend": BYTECODE_BACKEND,
+        "plan_kind": "bytecode",
         "pattern": meta.get("pattern"),
-        "shapes": shapes,
-        "nargs": len(shapes),
+        "shapes": None,
+        "arg_spec": arg_spec,
+        "trace_signature": trace_signature,
+        "nargs": len(arg_spec),
         "hardware": hardware,
         "platform": platform,
         "kernel_path": str(kernel_path),

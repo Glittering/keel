@@ -71,28 +71,22 @@ def _write_profile(path: str | None, payload: dict) -> None:
 
 
 def _inject_observe(tree, source: str, script: str):
-    """Wrap entry-script numeric reduction candidates with `observe`."""
+    """Wrap every entry-script top-level `def` with `observe`.
+
+    `observe` records the first-call input signature (used by the numeric
+    optimizer) and, on cold runs (`KEEL_BC_TRACE=1`), one bounded bytecode trace
+    (used by the bytecode JIT).
+    """
     import ast
-
-    try:
-        from keel.optimizer import find_candidate_functions
-
-        candidates = {
-            node.name for node, _pattern in find_candidate_functions(source, filename=script)
-        }
-    except Exception:
-        return tree, False
-    if not candidates:
-        return tree, False
 
     new_body = []
     changed = False
     for statement in tree.body:
         new_body.append(statement)
-        if isinstance(statement, ast.FunctionDef) and statement.name in candidates:
+        if isinstance(statement, ast.FunctionDef):
             call = (
                 f'{statement.name} = __import__("keel.runtime_opt", fromlist=["_"])'
-                f".observe({statement.name}, {statement.name!r})"
+                f".observe({statement.name}, {statement.name!r}, {statement.lineno})"
             )
             injected = ast.parse(call).body[0]
             ast.increment_lineno(injected, statement.end_lineno - 1)
@@ -260,6 +254,11 @@ def main(argv: list[str] | None = None) -> int:
             observation = runtime_module.get_observation()
             if observation:
                 payload["observation"] = observation
+            traces_fn = getattr(runtime_module, "get_bytecode_traces", None)
+            if callable(traces_fn):
+                traces = traces_fn()
+                if traces:
+                    payload["bytecode_traces"] = traces
         except Exception:
             pass
     _write_profile(profile_out, payload)

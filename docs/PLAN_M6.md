@@ -1,6 +1,6 @@
 # M6：字节码特化引擎（Bytecode Specialization JIT）
 
-> 状态：**计划已敲定（2026-12-25）；S1、S2、S3 完成，S4 待实施**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 勾选记录**；除记录在案的强证据调整外，严格按本计划推进，不扩范围、不跳步。
+> 状态：**计划已敲定（2026-12-25）；S1、S2、S3、S4 完成，S5 待实施**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 勾选记录**；除记录在案的强证据调整外，严格按本计划推进，不扩范围、不跳步。
 
 ## 0. 一句话目标
 
@@ -61,7 +61,7 @@
 - **验收标准**：三个样例的 C 内核差分通过；回退路径覆盖到每类守卫；生成 C 在 `-O3` 下无警告编译。
 
 ### S4 运行时接入与缓存（`bytecode_opt.py` + `runtime_opt/runner/optflow/cache/advice/report`；`tests/test_m6_runtime.py`）
-- **状态：待实施（下一步）**
+- **状态：完成（2026-12-25）** —— 7 条测试全绿
 - **先写测试**：端到端 `keel build` 一个无 numpy 的 list 脚本 → 报告出现「已加速」；`keel run` 热启动命中缓存内核且结果一致；换不同输入类型触发回退并计入 `fallback_calls`；缓存 key 包含 `code_sha + trace 类型签名 + hardware`；`keel build` 仍出人话报告；旧 131 条测试不回归。
 - **实现**：冷运行时在沙箱子进程里对非数值热点做一次有界追踪（`KEEL_BC_TRACE=1`），父进程 `build_ir` → `codegen` → 沙箱差分/基准验证 → 写缓存计划（`backend: "bytecode-c"`）；热运行 `runtime_opt.instrument` 支持新计划类型，守卫 + 回退计数；`advice`/`report` 识别新 backend（新增不加速类别：类型不稳定/含不支持字节码/追踪被截断）。
 - **验收标准**：端到端测试全绿；冷 build 加速比 ≥3x（样例脚本实测写入 `findings.md`）；热启动不重新追踪/不重新编译；守卫失败回退率/原因在报告中可见。
@@ -107,6 +107,7 @@
 ## 6. 计划修订记录
 
 - 2026-12-25：初版敲定（M6-P0..P3，S1–S10）。
+- 2026-12-25（S4 实施中，D028）：**截断的 trace 不再一律拒绝**。强证据：真实 20 万元素 `sum_sq` 循环在 20000 事件预算下必然 `truncated=True`（约 1800 圈就耗完预算），若按原计划“追踪被截断即拒绝”则所有真实规模循环都无法加速（S4 测试先红：build 输出“没加速：trace truncated”）。修订为：只要 trace 已完整观察到至少一次循环体（`loop` 存在且 `iterations>=1`）就继续用已观测到的类型反馈构建 IR/编译（类型一致性由 S2 `build_ir` 把关）；仅当截断且未观测到完整循环（`loop` 为空或 `iterations<1`，例如超大直线函数）才拒绝并归入 `trace_truncated` 类别。验收主线不变。
 
 ### 实施记录
 
@@ -114,6 +115,8 @@
 - **S2（2026-12-25）**：`bytecode_ir.py` → `keel.m6.ir.v1`。`build_ir(fn, trace)` 用 `dis.get_instructions` 逐条符号执行（值栈 + 稳定命名局部变量 + SSA 临时量 `tN`/`itN`），按跳转目标切基本块（label=`b<offset>`），终止符 `jump/branch/iter_next/return`；类型来自 S1 `locals_types`（多类型报 `unstable type`）；`GET_ITER` 前瞻 `FOR_ITER + STORE_FAST` 推断元素类型并生成 `iter_init`；`FOR_ITER` 生成 `iter_next` 条件终止符（耗尽边弹出迭代器，循环边压回迭代器+元素）；`END_FOR`/空栈 `POP_TOP` 作为 3.13 循环退出簿记忽略。白名单外操作码、非数值运算、非 list/tuple 容器、缺失反馈一律抛 `NotCompilable`（含操作码名与偏移）。测试 `tests/test_m6_ir.py` 9 条全绿。
 - **S3（2026-12-25）**：`bytecode_codegen.py` → `keel-bc-v1` 原生内核。C 函数 `keel_bc_call(int64_t nargs, PyObject* a0..a3, int64_t* out_tag, double* out_f, int64_t* out_i)` 返回 0 成功（out_tag：0 float / 1 int / 2 bool）或非 0 请求回退；局部变量全部为无装箱 C 标量（double/int64_t）；`list`/`tuple` 经 CPython C-API（`PyList_GET_ITEM`/`PyTuple_GET_ITEM`，`ctypes.PyDLL` 保持 GIL）原地读取并逐元素 `PyFloat_CheckExact`/`PyLong_CheckExact`/`PyBool_Check` 守卫；int64 加/减/乘用 `__builtin_*_overflow`、整除/取模按 Python 语义（负数向负无穷取整）、`INT64_MIN/-1` 溢出回退、整数 `**` 回退、float `//`/`%` 用 CPython `fmod` 符号修正算法、除零/负底数非整数次幂回退；编译 `-O3 -ffp-contract=off -I<Python.h>`（macOS `-dynamiclib -undefined dynamic_lookup` / Linux `-shared`，`-lm`）；`BytecodeKernel.call(*args)` 返回 `(ok, value)`。实现中由测试驱动补齐：3.13 新操作码 `RETURN_CONST`（提前 `return True/False`）加入 S1 白名单与 S2 IR；`for` 容器参数守卫同时接受 exact list 与 exact tuple（与 Python 语义一致，iter_init 运行时判定 is_tuple）；IR `iter_next` 增加 `continue` 目标；`return` 时允许遗留 `iter<...>` 句柄（提前返回）。实测 `sum_sq` 20 万元素 list：Python 3.7ms/2.8ms vs 内核 0.8ms/0.3ms（4.6x–10.2x 量级，仅作 S3 冒烟，正式数据由 S4 基准给出）。测试 `tests/test_m6_codegen.py` 11 条全绿（含空列表、NaN、tuple、错误类型回退、int64 溢出回退、负数整除/取模、除零回退、bool 提前返回、ABI 自描述）；`tests/test_m6_ir.py` 补 1 条 `RETURN_CONST` 用例（10 条）。
 - 全量回归（S1+S2 后）：**148 条 → 147 通过**；S3 后：**160 条 → 159 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+- **S4（2026-12-25）**：运行时接入与缓存。新增 `bytecode_opt.py`（孩子侧 `trace_call`/`describe_args` 生成紧凑 trace job；父侧 `make_plan_key`=sha256(code_hash+function+line+trace_signature+hardware+platform) 取 32 hex，`build_ir` 支持传入 code 对象（父进程只 `ast.parse`+`compile` 取 code，不执行用户代码），`cold_optimization` 负责建 IR→`compile_ir`→沙箱差分/基准验证→写已验证缓存计划）；新增 `_bc_verify.py`（沙箱子进程：空/1/7/2000 长度、list/tuple 互换、特殊 float/int 值 5 组差分 + 交错基准，内核回退视为安全回退）；`cache.py` 扩展 `keel.m6.cache.v1`/`bytecode-c` 计划（`arg_spec`/`trace_signature` 校验，`load_plans` 同时返回 numeric/bytecode 计划）；`runtime_opt.observe(fn,name,line)` 在冷运行（`KEEL_BC_TRACE=1`）对入口脚本所有顶层 `def` 记录首次调用签名并做一次有界追踪（跳过 kwargs/默认值/*args/生成器类函数，最多 6 个函数），`wrap_with_kernel` 按 `plan_kind` 分派：字节码计划校验参数个数后走 `BytecodeKernel.call(*args)->(ok,value)`，`ok=False` 记 `guard_failed`+原因并回退 Python；`_bootstrap._inject_observe` 改为包裹所有顶层 def 并在 payload 输出紧凑 `bytecode_traces`；`runner.py` 冷运行设 `KEEL_BC_TRACE=1` 并把 traces 传给 `optflow.cold_optimization`；`optflow` 先跑数值路径，未 prepared 且字节码尝试时按规则取舍（字节码 prepared 用字节码；数值模式匹配且失败原因是 ndarray dtype/shape 保留数值建议；否则字节码新增原因 unstable/truncated/unsupported opcode 覆盖，其余保留 M5 既有原因）；`advice.py` 新增类别 `unsupported_bytecode`/`unstable_type`/`trace_truncated`（中文原因+改法）并给字节码守卫回退定制建议。实测 `sum_sq` 200000 元素 list：冷 `keel build` 基准 2.3996 ms → 0.1791 ms（**13.40x**，5 组差分一致）；热 `keel run` 命中缓存 60.56 ms wall、内核调用 1/1 无回退、不重新追踪/不重编译（meta 文件字节与 mtime 未变）；换 `[1,2,3]` int 列表热运行触发守卫回退，结果 14.0 正确且报告显示原因。测试 `tests/test_m6_runtime.py` 7 条全绿；全量回归 **167 条 → 166 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+- 全量回归（S1+S2 后）：**148 条 → 147 通过**；S3 后：**160 条 → 159 通过**；S4 后：**167 条 → 166 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
 
 ## 7. 风险与应对
 

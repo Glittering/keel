@@ -233,6 +233,10 @@ def run_script(
             # asks for force_profile to still report the remaining hotspots.
             if not force_profile:
                 env["KEEL_PROFILE_SKIP"] = "1"
+        else:
+            # M6-S4: cold runs record one bounded bytecode trace per top-level
+            # function so the bytecode JIT can specialize non-numpy hotspots.
+            env["KEEL_BC_TRACE"] = "1"
 
         cpu_soft_seconds = max(1, math.ceil(policy.cpu_ms / 1000.0))
         started = time.monotonic()
@@ -377,6 +381,11 @@ def run_script(
             else None
         )
         try:
+            bytecode_traces = (
+                payload_data.get("bytecode_traces")
+                if isinstance(payload_data, dict)
+                else None
+            )
             optimization = optflow.cold_optimization(
                 rec,
                 observation if isinstance(observation, dict) else None,
@@ -384,6 +393,7 @@ def run_script(
                 hardware,
                 platform_info,
                 entry_abs,
+                bytecode_traces=bytecode_traces if isinstance(bytecode_traces, list) else None,
             )
         except Exception as exc:  # optimization must never crash the run
             optimization = optflow.error_optimization(exc)

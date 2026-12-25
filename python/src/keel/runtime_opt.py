@@ -13,11 +13,16 @@ lazily only when a kernel call actually needs them.
 
 from __future__ import annotations
 
+import os
+
 _NP = None
 _KERNEL_CACHE: dict = {}
 _CONFIG = None
 _STATS = None
 _OBSERVATION: dict = {}
+_BC_TRACES: list = []
+_BC_TRACED: set = set()
+_MAX_BC_TRACES = 6
 
 
 def new_stats() -> dict:
@@ -115,6 +120,27 @@ def _get_kernel(path: str, nargs: int):
     return kernel
 
 
+def _get_bytecode_kernel(path: str):
+    key = ("bc", path)
+    kernel = _KERNEL_CACHE.get(key)
+    if kernel is None:
+        from . import bytecode_codegen
+
+        kernel = bytecode_codegen.load_kernel(path)
+        _KERNEL_CACHE[key] = kernel
+    return kernel
+
+
+def _bytecode_guard(args: tuple, plan: dict):
+    expected = plan.get("nargs")
+    if not isinstance(expected, int) or len(args) != expected:
+        return False, (
+            f"argument count {len(args)} != expected "
+            f"{expected if isinstance(expected, int) else '?'}"
+        )
+    return True, None
+
+
 def _copy_metadata(wrapper, fn, name: str) -> None:
     wrapper.__name__ = getattr(fn, "__name__", name)
     wrapper.__qualname__ = getattr(fn, "__qualname__", getattr(fn, "__name__", name))
@@ -136,15 +162,33 @@ def wrap_with_kernel(fn, name: str, plans: list, stats: dict):
         reasons = []
         for plan in plan_list:
             stats["guard_checks"] = int(stats.get("guard_checks", 0)) + 1
-            ok, reason = guard_arrays(args, plan)
+            is_bytecode = (
+                plan.get("plan_kind") == "bytecode"
+                or plan.get("backend") == "bytecode-c"
+            )
+            if is_bytecode:
+                ok, reason = _bytecode_guard(args, plan)
+            else:
+                ok, reason = guard_arrays(args, plan)
             if not ok:
                 stats["guard_failed"] = int(stats.get("guard_failed", 0)) + 1
                 reasons.append(reason or "guard failed")
                 continue
             stats["guard_passed"] = int(stats.get("guard_passed", 0)) + 1
             try:
-                kernel = _get_kernel(plan["kernel_path"], len(args))
-                result = kernel(args)
+                if is_bytecode:
+                    kernel = _get_bytecode_kernel(plan["kernel_path"])
+                    kernel_ok, result = kernel.call(*args)
+                    if not kernel_ok:
+                        stats["guard_failed"] = int(stats.get("guard_failed", 0)) + 1
+                        reasons.append(
+                            "bytecode kernel rejected input "
+                            "(type/overflow/domain mismatch)"
+                        )
+                        continue
+                else:
+                    kernel = _get_kernel(plan["kernel_path"], len(args))
+                    result = kernel(args)
             except Exception as exc:
                 stats["kernel_errors"] = int(stats.get("kernel_errors", 0)) + 1
                 reason = f"kernel error: {type(exc).__name__}: {exc}"
@@ -218,15 +262,40 @@ def _describe_call(args: tuple, kwargs: dict) -> dict:
     }
 
 
-def observe(fn, name: str):
-    """Wrap a candidate function to record its first-call input signature.
+def _bytecode_traceable(fn) -> bool:
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return False
+    # Skip varargs / keyword-only / defaults / generator / coroutine functions;
+    # the bytecode backend only specializes plain positional `def f(a, b)`.
+    if code.co_kwonlyargcount:
+        return False
+    if getattr(fn, "__defaults__", None):
+        return False
+    if code.co_flags & (0x04 | 0x08 | 0x20 | 0x80 | 0x100):
+        return False
+    return True
+
+
+def observe(fn, name: str, line: int | None = None):
+    """Wrap a function to record first-call signature and (cold runs) one trace.
 
     Used by the cold baseline run so the optimizer can see real argument types,
     dtypes, shapes and contiguity before deciding whether a native kernel is
-    applicable. The original function is always executed and its result/output
-    is never changed.
+    applicable, and so the bytecode JIT gets one bounded trace per top-level
+    function. The original function is executed exactly once per call and its
+    result/output is never changed.
     """
     observation = _OBSERVATION
+    if line is None:
+        code = getattr(fn, "__code__", None)
+        line = getattr(code, "co_firstlineno", 0) if code is not None else 0
+    trace_key = (name, int(line))
+    state = {
+        "tracing": False,
+        "traced": False,
+        "untraceable": not _bytecode_traceable(fn),
+    }
 
     def wrapper(*args, **kwargs):
         info = observation.get(name)
@@ -234,6 +303,27 @@ def observe(fn, name: str):
             info = {"calls": 0, "signature": _describe_call(args, kwargs)}
             observation[name] = info
         info["calls"] = int(info["calls"]) + 1
+        if (
+            not state["traced"]
+            and not state["tracing"]
+            and not kwargs
+            and os.environ.get("KEEL_BC_TRACE") == "1"
+            and len(_BC_TRACES) < _MAX_BC_TRACES
+            and trace_key not in _BC_TRACED
+            and not state.get("untraceable")
+        ):
+            state["tracing"] = True
+            try:
+                from . import bytecode_opt
+
+                result, job = bytecode_opt.trace_call(fn, name, int(line), args, None)
+            finally:
+                state["tracing"] = False
+                state["traced"] = True
+                _BC_TRACED.add(trace_key)
+            if isinstance(job, dict):
+                _BC_TRACES.append(job)
+            return result
         return fn(*args, **kwargs)
 
     _copy_metadata(wrapper, fn, name)
@@ -286,3 +376,7 @@ def get_observation() -> dict:
 
 def get_runtime_stats():
     return _STATS
+
+
+def get_bytecode_traces() -> list:
+    return list(_BC_TRACES)

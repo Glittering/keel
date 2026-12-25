@@ -226,3 +226,11 @@
 - **背景**：M5 完成后，用户明确下一阶段目标为"把性能优化到极致的字节码"方向（AI 比人更擅长生成这类特化/优化），要求从第一性原理重定方案、敲定计划并逐步实现，每步测试先行（先有测试用例与验收标准），严格按计划推进。
 - **决定**：（1）M6 主线为字节码特化：S1 字节码追踪与类型反馈（`bytecode_trace.py`）→ S2 字节码 CFG 到类型化 IR（`bytecode_ir.py`）→ S3 IR 到 C 内核（`bytecode_codegen.py`，CPython C-API 读 list/tuple，无装箱局部变量，溢出/类型守卫失败回退）→ S4 运行时/缓存/报告接入 → S5 控制流扩展 → S6 IR pass → S7 容器布局 → S8 向量化/并行 → S9 AI 字节码优化闭环 → S10 回归门禁；（2）阶段版本：P0 v0.9.0、P1 v0.10.0、P2 v0.11.0、P3 v0.12.0，阶段末统一发版；（3）严格流程：每步先写测试并确认失败，再实现，至全绿并跑全量回归；不得扩大当前步骤范围；（4）偏差规则：只有具备可复现失败/基准数据等强证据才允许调整，调整必须记录在 PLAN_M6.md 修订记录与新的 DECISIONS 条目；（5）继续保持零声明、守卫+回退、证据优先、LLM 不进热路径。
 - **验证**：`docs/PLAN_M6.md` 与本条；S1 起按测试先行推进（`tests/test_m6_trace.py`）。
+
+## D028：M6-S4 —— 截断 trace 的可用性判定与数值/字节码原因取舍
+
+- **背景**：S4 端到端测试先红暴露两个对接问题：(1) 真实 20 万元素 `sum_sq` 循环在 20000 事件预算下约 1800 圈就 `truncated=True`，若照 S4 初稿“截断即拒绝”，所有真实规模循环都无法加速；(2) 数值与字节码两条路径都失败时，若不区分场景，字节码原因会覆盖 M5 已有的更有用建议（如 int 初值累加、动态属性访问）。
+- **证据**：(1) `test_build_accelerates_list_loop_and_caches_verified_plan` 初始红：build 报“trace truncated (event budget 20000 exhausted)”；S1 每圈约 10 个 opcode 事件，20k 预算只能覆盖约 1800 圈但已包含完整循环体与类型反馈；S2 `build_ir` 只用 `locals_types`（循环体全部语句已执行）且会对类型冲突/缺失反馈拒绝；(2) `tests/test_m2_integration.py::test_dynamic_attribute_stays_interpreted_with_reason` 与 `tests/test_m5_build.py::test_int_accumulator_suggestion_changes_init_to_float` 回归红：字节码失败原因（unsupported loop element type 'box' / unstable type）覆盖了数值路径更好的建议。
+- **决定**：(1) 截断 trace 仅在“未观测到完整循环”（`loop` 为空或 `iterations<1`，如超大直线函数）时拒绝并报 `trace_truncated`；已观测完整循环体则继续构建 IR/编译（安全性仍由 S2 类型检查 + S3 守卫 + S4 差分验证保证）；(2) 失败原因取舍：字节码 `prepared` 优先；若数值 AST 模式匹配（`numeric.pattern` 非空）且数值失败原因是 ndarray `dtype`/`shape`，保留数值建议（如 int 初值改 `0.0`、dtype 转换）；否则字节码新增原因（`unstable type` / `truncated` / `unsupported opcode`）覆盖，其他（如动态属性/字典字段/调用等 M5 已覆盖的 AST 近因）保留数值原因；(3) 验收主线（冷 build ≥3x、热 run 命中缓存不重编译、守卫回退可见、不支持的写法明确报原因）不变。
+- **代价/边界**：循环体单次执行超过 20000 事件的超大循环体仍会因未完成一圈而被拒绝（提示拆分函数，属预期边界）；字节码路径与数值路径的失败原因按上述规则二选一展示（只展示更相关的一条，避免互相误导）。
+- **验证**：`tests/test_m6_runtime.py` 7 条全绿（含 13.40x 基准、热运行不重追踪/不重编译、守卫回退计数、unsupported_bytecode/unstable_type/trace_truncated 三类报告类别、缓存 key 对 code_hash/trace_signature/hardware 敏感）；全量 167 条 → 166 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。

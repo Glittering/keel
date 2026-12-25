@@ -1,0 +1,373 @@
+"""M6-S4 bytecode kernel verifier and benchmark (sandboxed child).
+
+Mirrors `_verify.py` for `bytecode-c` kernels: loads the original entry-script
+function, generates deterministic differential cases from the observed argument
+specs (empty/small/large containers, alternate list/tuple container types,
+special float/int values), compares outputs, and runs an alternating same-machine
+benchmark on the observed input sizes.
+
+A kernel fallback (`ok=False`) on a case is safe (the runtime would just call
+Python), so it is counted but not treated as a mismatch.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from ._verify import _load_function, _same_output, _timed_ms
+
+_VERIFY_TIMEOUT_S = 25.0
+_SUPPORTED_KINDS = ("float", "int", "bool")
+
+
+def _gen_value(rng: random.Random, kind: str):
+    if kind == "bool":
+        return bool(rng.getrandbits(1))
+    if kind == "int":
+        return rng.randint(-50, 50)
+    return rng.uniform(-5.0, 5.0)
+
+
+def _gen_seq(rng: random.Random, kind: str, length: int, special: bool = False):
+    if length <= 0:
+        return []
+    if special and kind == "float":
+        pool = [0.0, -0.0, 1.5, -2.25, float("nan"), float("inf"), float("-inf")]
+        return [pool[i % len(pool)] if i < len(pool) else _gen_value(rng, kind) for i in range(length)]
+    if special and kind == "int":
+        pool = [0, 1, -1, 2**62, -(2**62), 7]
+        return [pool[i % len(pool)] if i < len(pool) else _gen_value(rng, kind) for i in range(length)]
+    return [_gen_value(rng, kind) for _ in range(length)]
+
+
+def _scalar_for_case(spec: dict, case_index: int):
+    kind = spec.get("type")
+    observed = spec.get("value")
+    if kind == "bool":
+        values = [False, True, False, True, False]
+        return values[case_index % len(values)]
+    if kind == "int":
+        values = [0, 1, 2, 3, 5]
+        return values[case_index % len(values)]
+    values = [0.0, 1.0, -1.5, 2.25, -3.0]
+    if observed is None:
+        return values[case_index % len(values)]
+    return values[case_index % len(values)]
+
+
+def _make_args(arg_spec: list[dict], case_index: int, seed: int, *, bench: bool = False):
+    rng = random.Random(seed + case_index * 17)
+    args = []
+    for spec in arg_spec:
+        kind = spec.get("type")
+        if kind in ("list", "tuple"):
+            elem = spec.get("elem")
+            observed_len = int(spec.get("len", 0))
+            if bench:
+                length = observed_len
+                special = False
+            else:
+                if case_index == 0:
+                    length = 0
+                elif case_index == 1:
+                    length = 1
+                elif case_index == 2:
+                    length = 7
+                elif case_index == 3:
+                    length = max(1, min(observed_len, 2000))
+                else:
+                    length = max(1, min(observed_len, 60))
+                special = case_index == 4
+            values = _gen_seq(rng, elem, length, special=special)
+            # Exercise both container types (the runtime guard accepts exact
+            # list and exact tuple, matching Python iteration semantics).
+            want_tuple = (kind == "tuple")
+            if not bench and case_index == 2:
+                want_tuple = not want_tuple
+            args.append(tuple(values) if want_tuple else values)
+        else:
+            if bench and "value" in spec:
+                args.append(spec["value"])
+            else:
+                args.append(_scalar_for_case(spec, case_index))
+    return tuple(args)
+
+
+def _verify_child(config: dict) -> dict:
+    script = str(config["script"])
+    function = str(config["function"])
+    line = config.get("line")
+    kernel_path = str(config["kernel_path"])
+    arg_spec = list(config["arg_spec"])
+    threshold = float(config.get("threshold", 1.2))
+    reps = max(1, int(config.get("reps", 5)))
+    seed = int(config.get("seed", 7))
+
+    from keel import bytecode_codegen
+
+    for index, spec in enumerate(arg_spec):
+        kind = spec.get("type")
+        if kind in ("list", "tuple"):
+            if spec.get("elem") not in _SUPPORTED_KINDS:
+                return {
+                    "accepted": False,
+                    "kind": "unsupported_input",
+                    "outputs_equal": False,
+                    "cases": 0,
+                    "reason": f"arg{index}: unsupported element type {spec.get('elem')!r}",
+                    "benchmark": None,
+                    "fallback_cases": 0,
+                }
+        elif kind not in _SUPPORTED_KINDS:
+            return {
+                "accepted": False,
+                "kind": "unsupported_input",
+                "outputs_equal": False,
+                "cases": 0,
+                "reason": f"arg{index}: unsupported argument type {kind!r}",
+                "benchmark": None,
+                "fallback_cases": 0,
+            }
+
+    fn = _load_function(script, function, line)
+    kernel = bytecode_codegen.load_kernel(kernel_path)
+
+    case_count = 5
+    fallback_cases = 0
+    for case_index in range(case_count):
+        args = _make_args(arg_spec, case_index, seed)
+        raised = False
+        python_value = None
+        try:
+            python_value = fn(*args)
+        except Exception:
+            raised = True
+        try:
+            ok, kernel_value = kernel.call(*args)
+        except Exception as exc:
+            return {
+                "accepted": False,
+                "kind": "verifier_error",
+                "outputs_equal": False,
+                "cases": case_count,
+                "reason": f"kernel call raised on case {case_index + 1}: {type(exc).__name__}: {exc}",
+                "benchmark": None,
+                "fallback_cases": fallback_cases,
+            }
+        if not ok:
+            fallback_cases += 1
+            if raised:
+                continue
+            # Safe fallback: the runtime would call the original Python function.
+            continue
+        if raised:
+            return {
+                "accepted": False,
+                "kind": "output_mismatch",
+                "outputs_equal": False,
+                "cases": case_count,
+                "reason": (
+                    f"mismatch in verification case {case_index + 1} for `{function}`: "
+                    "python raised but kernel returned a value"
+                ),
+                "benchmark": None,
+                "fallback_cases": fallback_cases,
+            }
+        if not _same_output(python_value, kernel_value):
+            return {
+                "accepted": False,
+                "kind": "output_mismatch",
+                "outputs_equal": False,
+                "cases": case_count,
+                "reason": (
+                    f"mismatch in verification case {case_index + 1} for `{function}`: "
+                    f"python={python_value!r} kernel={kernel_value!r}"
+                ),
+                "benchmark": None,
+                "fallback_cases": fallback_cases,
+            }
+
+    bench_args = _make_args(arg_spec, 0, seed, bench=True)
+    kernel_ok, kernel_value = kernel.call(*bench_args)
+    if not kernel_ok:
+        return {
+            "accepted": False,
+            "kind": "kernel_fallback_on_benchmark",
+            "outputs_equal": True,
+            "cases": case_count,
+            "reason": "kernel rejected the observed benchmark input (would fall back to Python)",
+            "benchmark": None,
+            "fallback_cases": fallback_cases,
+        }
+
+    # Warm both paths so one-time setup does not distort the comparison.
+    fn(*bench_args)
+    kernel.call(*bench_args)
+
+    baseline_times: list[float] = []
+    kernel_times: list[float] = []
+    for rep in range(reps):
+        if rep % 2 == 0:
+            baseline_times.append(_timed_ms(lambda: fn(*bench_args)))
+            kernel_times.append(_timed_ms(lambda: kernel.call(*bench_args)))
+        else:
+            kernel_times.append(_timed_ms(lambda: kernel.call(*bench_args)))
+            baseline_times.append(_timed_ms(lambda: fn(*bench_args)))
+
+    baseline_median = statistics.median(baseline_times)
+    kernel_median = statistics.median(kernel_times)
+    speedup = baseline_median / kernel_median if kernel_median > 0 else 0.0
+    accepted = bool(speedup >= threshold)
+    benchmark = {
+        "same_machine": True,
+        "speedup": round(speedup, 4),
+        "baseline_median_ms": round(baseline_median, 6),
+        "kernel_median_ms": round(kernel_median, 6),
+        "threshold": threshold,
+        "accepted": accepted,
+        "reps": reps,
+    }
+    if not accepted:
+        return {
+            "accepted": False,
+            "kind": "below_threshold",
+            "outputs_equal": True,
+            "cases": case_count,
+            "reason": (
+                f"speedup {speedup:.3f}x below threshold {threshold}x; "
+                "kernel discarded"
+            ),
+            "benchmark": benchmark,
+            "fallback_cases": fallback_cases,
+        }
+    return {
+        "accepted": True,
+        "kind": "verified",
+        "outputs_equal": True,
+        "cases": case_count,
+        "reason": None,
+        "benchmark": benchmark,
+        "fallback_cases": fallback_cases,
+    }
+
+
+def _child_main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print("keel bc verify: expected <config.json> <result.json>", file=sys.stderr)
+        return 2
+    config_path, result_path = argv
+    try:
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        result = _verify_child(config)
+    except Exception as exc:  # verification never crashes the parent
+        result = {
+            "accepted": False,
+            "kind": "verifier_error",
+            "outputs_equal": False,
+            "cases": 0,
+            "reason": f"verifier error: {type(exc).__name__}: {exc}",
+            "benchmark": None,
+            "fallback_cases": 0,
+        }
+    try:
+        Path(result_path).write_text(
+            json.dumps(result, ensure_ascii=False), encoding="utf-8"
+        )
+    except OSError:
+        return 1
+    return 0
+
+
+def _error_result(reason: str) -> dict:
+    return {
+        "accepted": False,
+        "kind": "verifier_error",
+        "outputs_equal": False,
+        "cases": 0,
+        "reason": reason,
+        "benchmark": None,
+        "fallback_cases": 0,
+    }
+
+
+def run_verification(config: dict) -> dict:
+    """Run differential cases + same-machine benchmark in a sandboxed child."""
+    from .sandbox import build_sandbox
+
+    work = Path(tempfile.mkdtemp(prefix="keel-bc-verify-")).resolve()
+    try:
+        config_path = work / "verify_config.json"
+        result_path = work / "verify_result.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        command = [
+            sys.executable,
+            "-B",
+            "-m",
+            "keel._bc_verify",
+            str(config_path),
+            str(result_path),
+        ]
+        workspace = Path.cwd().resolve()
+        sandbox = build_sandbox(command, workspace=workspace, writable_dir=work)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["TMPDIR"] = str(work)
+        env["TEMP"] = str(work)
+        env["TMP"] = str(work)
+        try:
+            proc = subprocess.Popen(
+                list(sandbox.argv),
+                cwd=str(workspace),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return _error_result(
+                f"verifier could not start: {type(exc).__name__}: {exc}"
+            )
+        timed_out = False
+        try:
+            stdout, stderr = proc.communicate(timeout=_VERIFY_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except Exception:
+                stdout, stderr = "", ""
+        if result_path.is_file():
+            try:
+                result = json.loads(result_path.read_text(encoding="utf-8"))
+                if isinstance(result, dict):
+                    return result
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+        if timed_out:
+            return _error_result("verifier timed out")
+        detail = (stderr or stdout or "").strip()
+        if len(detail) > 500:
+            detail = detail[-500:]
+        return _error_result(
+            f"verifier produced no result (exit {proc.returncode}): {detail or 'no output'}"
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_child_main(sys.argv[1:]))

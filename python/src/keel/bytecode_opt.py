@@ -1,0 +1,529 @@
+"""M6-S4: runtime integration for the bytecode specialization backend.
+
+Two sides share this module:
+
+- child side (cold baseline run, imported by `runtime_opt.observe`): a bounded
+  one-call trace per top-level function (`trace_call` + `describe_args`), stored
+  in the profile payload as `bytecode_traces`;
+- parent side (`cold_optimization`, called by `optflow.cold_optimization` when
+  the numeric path did not produce a kernel): pick the hottest traced hotspot,
+  build typed IR from its code object + trace, compile the C kernel, verify it
+  by differential tests + benchmark in a sandboxed child, then store a verified
+  `bytecode-c` plan in the existing cache.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import shutil
+import tempfile
+import types
+from pathlib import Path
+from typing import Any
+
+_SCALAR_KINDS = ("float", "int", "bool")
+
+
+def _canonical(payload: Any) -> bytes:
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Child side: argument specs and bounded tracing
+# ---------------------------------------------------------------------------
+
+
+def describe_args(args: tuple) -> list[dict[str, Any]]:
+    """JSON-safe description of call arguments for verification/benchmark."""
+    specs: list[dict[str, Any]] = []
+    for value in args:
+        tname = type(value).__name__
+        if tname in ("list", "tuple"):
+            kinds: set[str] = set()
+            for item in value:
+                kinds.add(type(item).__name__)
+                if len(kinds) > 1:
+                    break
+            if not kinds:
+                elem = "empty"
+            elif len(kinds) == 1:
+                elem = next(iter(kinds))
+            else:
+                elem = "mixed"
+            specs.append({"type": tname, "elem": elem, "len": len(value)})
+        elif tname in _SCALAR_KINDS:
+            specs.append({"type": tname, "value": value})
+        else:
+            specs.append({"type": tname})
+    return specs
+
+
+def trace_call(
+    fn,
+    name: str,
+    line: int,
+    args: tuple,
+    kwargs: dict[str, Any] | None = None,
+):
+    """Run `fn(*args, **kwargs)` once under the bounded bytecode tracer.
+
+    Returns `(result, job)` where `job` is a compact JSON-safe record (no raw
+    event stream) for the parent optimizer.
+    """
+    from . import bytecode_trace
+
+    result, trace = bytecode_trace.trace_call(fn, tuple(args), kwargs or None)
+    compact_trace = {
+        key: trace.get(key)
+        for key in (
+            "schema",
+            "function",
+            "module",
+            "file",
+            "firstlineno",
+            "code_sha",
+            "arg_names",
+            "arg_types",
+            "event_count",
+            "loop",
+            "locals_types",
+            "unsupported_ops",
+            "truncated",
+        )
+    }
+    job = {
+        "function": name,
+        "line": int(line),
+        "code_sha": trace.get("code_sha"),
+        "trace": compact_trace,
+        "arg_spec": describe_args(tuple(args)),
+    }
+    return result, job
+
+
+# ---------------------------------------------------------------------------
+# Parent side: cache key, code-object lookup, IR signature
+# ---------------------------------------------------------------------------
+
+
+def make_plan_key(
+    *,
+    code_hash: str,
+    function: str,
+    line: int,
+    trace_signature: str,
+    hardware: str,
+    platform: dict[str, Any],
+) -> str:
+    """Deterministic 32-hex cache key for a verified bytecode plan."""
+    from . import cache
+
+    payload = {
+        "schema": cache.BYTECODE_SCHEMA,
+        "backend": cache.BYTECODE_BACKEND,
+        "code_hash": code_hash,
+        "function": function,
+        "line": int(line),
+        "trace_signature": trace_signature,
+        "hardware": hardware,
+        "platform": platform,
+    }
+    return hashlib.sha256(_canonical(payload)).hexdigest()[:32]
+
+
+def _ir_signature(ir: dict[str, Any]) -> str:
+    payload = {
+        "schema": ir.get("schema"),
+        "arg_names": ir.get("arg_names"),
+        "arg_types": ir.get("arg_types"),
+        "vars": ir.get("vars"),
+        "entry": ir.get("entry"),
+        "blocks": ir.get("blocks"),
+    }
+    return hashlib.sha256(_canonical(payload)).hexdigest()[:16]
+
+
+def _function_code(entry_abs: Path, function: str, line: int):
+    """Compile the entry source (no execution) and return the function code."""
+    source = entry_abs.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(entry_abs))
+    module_code = compile(tree, str(entry_abs), "exec")
+
+    for const in module_code.co_consts:
+        if (
+            isinstance(const, types.CodeType)
+            and const.co_name == function
+            and (line is None or const.co_firstlineno == int(line))
+        ):
+            return const
+    stack = [c for c in module_code.co_consts if isinstance(c, types.CodeType)]
+    while stack:
+        code = stack.pop()
+        if code.co_name == function and (line is None or code.co_firstlineno == int(line)):
+            return code
+        stack.extend(c for c in code.co_consts if isinstance(c, types.CodeType))
+    raise LookupError(
+        f"function `{function}` at line {line} not found in {entry_abs.name}"
+    )
+
+
+def _opt(
+    function: Any,
+    line: Any,
+    *,
+    status: str,
+    reason: str | None,
+    pattern: dict[str, Any] | None = None,
+    cache_info: dict[str, Any] | None = None,
+    benchmark: dict[str, Any] | None = None,
+    verification: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from . import cache
+
+    return {
+        "status": status,
+        "function": function,
+        "line": line,
+        "backend": cache.BYTECODE_BACKEND,
+        "reason": reason,
+        "pattern": pattern or {"kind": "bytecode"},
+        "cache": cache_info or {"hit": False, "key": None, "path": None},
+        "benchmark": benchmark,
+        "verification": verification,
+        "runtime": None,
+    }
+
+
+def _resolve(path_text: Any, workspace: Path) -> Path | None:
+    if not isinstance(path_text, str) or not path_text:
+        return None
+    path = Path(path_text)
+    if not path.is_absolute():
+        path = workspace / path
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def _select_job(
+    record: dict[str, Any],
+    bytecode_traces: list[dict[str, Any]],
+    entry_abs: Path,
+) -> dict[str, Any] | None:
+    jobs = [
+        job
+        for job in bytecode_traces
+        if isinstance(job, dict)
+        and isinstance(job.get("function"), str)
+        and isinstance(job.get("trace"), dict)
+    ]
+    if not jobs:
+        return None
+    workspace = Path(record.get("workspace") or ".")
+    entry_resolved = _resolve(str(entry_abs), workspace)
+    profile = record.get("profile") if isinstance(record.get("profile"), dict) else {}
+    top = profile.get("top") if isinstance(profile.get("top"), list) else []
+    for row in top:
+        if not isinstance(row, dict):
+            continue
+        if _resolve(row.get("file"), workspace) != entry_resolved:
+            continue
+        row_line = row.get("line")
+        if isinstance(row_line, bool) or not isinstance(row_line, int):
+            continue
+        for job in jobs:
+            trace = job["trace"]
+            lines = {int(job.get("line", -1)), int(trace.get("firstlineno", -2))}
+            if job["function"] == row.get("func") and row_line in lines:
+                return job
+    return None
+
+
+def _arg_spec_issue(arg_spec: list[dict[str, Any]]) -> str | None:
+    for index, spec in enumerate(arg_spec):
+        if not isinstance(spec, dict):
+            return f"arg{index}: malformed argument spec"
+        kind = spec.get("type")
+        if kind in ("list", "tuple"):
+            elem = spec.get("elem")
+            if elem not in _SCALAR_KINDS:
+                return f"arg{index}: {kind}[{elem}]"
+        elif kind not in _SCALAR_KINDS:
+            return f"arg{index}: {kind}"
+    return None
+
+
+def cold_optimization(
+    record: dict[str, Any],
+    bytecode_traces: list[dict[str, Any]] | None,
+    cache_dir: Path,
+    hardware: str,
+    platform_info: dict[str, str],
+    entry_abs: Path,
+) -> dict[str, Any]:
+    """Try to specialize the hottest traced user function via bytecode JIT.
+
+    Returns `{"attempted": False}` when no traced hotspot applies, otherwise
+    `{"attempted": True, "optimization": <optimization record>}`.
+    """
+    if not isinstance(bytecode_traces, list) or not bytecode_traces:
+        return {"attempted": False}
+    job = _select_job(record, bytecode_traces, entry_abs)
+    if job is None:
+        return {"attempted": False}
+
+    from . import bytecode_codegen, bytecode_ir, cache
+
+    function = str(job["function"])
+    line = int(job["line"])
+    trace = job["trace"]
+    arg_spec = job.get("arg_spec") if isinstance(job.get("arg_spec"), list) else []
+
+    if trace.get("truncated"):
+        # A truncated trace is still usable when at least one complete loop
+        # iteration was observed: every statement in the loop body then has
+        # type feedback. Only reject when no complete loop was captured.
+        loop = trace.get("loop")
+        complete_loop = (
+            isinstance(loop, dict) and int(loop.get("iterations") or 0) >= 1
+        )
+        if not complete_loop:
+            return {
+                "attempted": True,
+                "optimization": _opt(
+                    function,
+                    line,
+                    status="not_supported",
+                    reason=(
+                        "trace truncated (event budget 20000 exhausted) before a "
+                        "complete loop was observed; cannot specialize safely; "
+                        "stays interpreted"
+                    ),
+                ),
+            }
+
+    try:
+        code = _function_code(entry_abs, function, line)
+        ir = bytecode_ir.build_ir(code, trace)
+    except bytecode_ir.NotCompilable as exc:
+        return {
+            "attempted": True,
+            "optimization": _opt(
+                function,
+                line,
+                status="not_supported",
+                reason=f"bytecode not compilable: {exc}; stays interpreted",
+            ),
+        }
+    except Exception as exc:
+        return {
+            "attempted": True,
+            "optimization": _opt(
+                function,
+                line,
+                status="not_supported",
+                reason=(
+                    f"bytecode front-end failed: {type(exc).__name__}: {exc}; "
+                    "stays interpreted"
+                ),
+            ),
+        }
+
+    signature = _ir_signature(ir)
+    pattern = {
+        "kind": "bytecode",
+        "trace_signature": signature,
+        "arg_spec": arg_spec,
+    }
+
+    issue = _arg_spec_issue(arg_spec)
+    if issue is not None:
+        return {
+            "attempted": True,
+            "optimization": _opt(
+                function,
+                line,
+                status="not_supported",
+                reason=(
+                    f"inputs are not eligible for bytecode kernel ({issue}); "
+                    "stays interpreted"
+                ),
+                pattern=pattern,
+            ),
+        }
+    if len(arg_spec) != len(ir.get("arg_names") or []):
+        return {
+            "attempted": True,
+            "optimization": _opt(
+                function,
+                line,
+                status="not_supported",
+                reason="observed argument count does not match the function signature; stays interpreted",
+                pattern=pattern,
+            ),
+        }
+
+    build_dir = Path(tempfile.mkdtemp(prefix="keel-bc-opt-"))
+    try:
+        try:
+            kernel_path = bytecode_codegen.compile_ir(ir, build_dir)
+            source_c = (build_dir / "bytecode_kernel.c").read_text(encoding="utf-8")
+        except bytecode_codegen.BCCompileError as exc:
+            return {
+                "attempted": True,
+                "optimization": _opt(
+                    function,
+                    line,
+                    status="not_supported",
+                    reason=f"native compilation unavailable ({exc}); stays interpreted",
+                    pattern=pattern,
+                ),
+            }
+
+        key = make_plan_key(
+            code_hash=record["code_hash"],
+            function=function,
+            line=line,
+            trace_signature=signature,
+            hardware=hardware,
+            platform=platform_info,
+        )
+        pending_meta = {
+            "schema": cache.BYTECODE_SCHEMA,
+            "backend": cache.BYTECODE_BACKEND,
+            "status": "pending",
+            "key": key,
+            "code_hash": record["code_hash"],
+            "function": function,
+            "line": line,
+            "pattern": pattern,
+            "trace_signature": signature,
+            "arg_spec": arg_spec,
+            "hardware": hardware,
+            "platform": platform_info,
+            "created_at": _utc_now(),
+        }
+        entry = cache.store_entry(
+            cache_dir,
+            key=key,
+            kernel_path=kernel_path,
+            source_code=source_c,
+            meta=pending_meta,
+        )
+        try:
+            verify_config = {
+                "script": str(entry_abs),
+                "function": function,
+                "line": line,
+                "kernel_path": str(entry / kernel_path.name),
+                "arg_spec": arg_spec,
+                "threshold": _threshold(),
+                "reps": _reps(),
+                "seed": _seed(),
+            }
+            from . import _bc_verify
+
+            try:
+                verified = _bc_verify.run_verification(verify_config)
+            except Exception as exc:
+                verified = {
+                    "accepted": False,
+                    "kind": "verifier_error",
+                    "outputs_equal": False,
+                    "cases": 0,
+                    "reason": f"verifier failed: {type(exc).__name__}: {exc}",
+                    "benchmark": None,
+                }
+
+            verification = {
+                "cases": int(verified.get("cases") or 0),
+                "outputs_equal": bool(verified.get("outputs_equal")),
+                "kind": verified.get("kind"),
+                "reason": verified.get("reason"),
+            }
+            benchmark = verified.get("benchmark")
+            if (
+                verified.get("accepted")
+                and isinstance(benchmark, dict)
+                and benchmark.get("accepted")
+            ):
+                cache.update_meta(
+                    entry,
+                    {
+                        "status": "verified",
+                        "benchmark": benchmark,
+                        "verification": verification,
+                    },
+                )
+                return {
+                    "attempted": True,
+                    "optimization": _opt(
+                        function,
+                        line,
+                        status="prepared",
+                        reason=None,
+                        pattern=pattern,
+                        cache_info={"hit": False, "key": key, "path": str(entry)},
+                        benchmark=benchmark,
+                        verification=verification,
+                    ),
+                }
+
+            shutil.rmtree(entry, ignore_errors=True)
+            if verified.get("kind") == "below_threshold" and verification["outputs_equal"]:
+                reason = (
+                    verified.get("reason")
+                    or "speedup below threshold; kernel discarded"
+                )
+            else:
+                reason = verified.get("reason") or (
+                    f"verification failed ({verified.get('kind')}); kernel discarded"
+                )
+                if "discard" not in reason.lower():
+                    reason = f"{reason}; kernel discarded"
+            return {
+                "attempted": True,
+                "optimization": _opt(
+                    function,
+                    line,
+                    status="discarded",
+                    reason=reason,
+                    pattern=pattern,
+                    benchmark=benchmark if isinstance(benchmark, dict) else None,
+                    verification=verification,
+                ),
+            }
+        except BaseException:
+            shutil.rmtree(entry, ignore_errors=True)
+            raise
+    finally:
+        shutil.rmtree(build_dir, ignore_errors=True)
+
+
+def _threshold() -> float:
+    from . import optflow
+
+    return optflow.DEFAULT_THRESHOLD
+
+
+def _reps() -> int:
+    from . import optflow
+
+    return optflow.DEFAULT_REPS
+
+
+def _seed() -> int:
+    from . import optflow
+
+    return optflow.DEFAULT_SEED
+
+
+def _utc_now() -> str:
+    from . import record
+
+    return record.utc_now_iso()
