@@ -56,6 +56,11 @@ def bytecode_compile_command(
     ]
     if openmp:
         flags.append("-fopenmp")
+    if plat.startswith("linux"):
+        # Kernels are JIT-compiled for this exact host; let GCC/clang use the
+        # host ISA (AVX2/AVX-512) so Linux is not stuck at baseline SSE2 while
+        # the C reference can use the same machine's wider vectors.
+        flags.append("-march=native")
     if plat == "darwin":
         flags.extend(["-dynamiclib", "-undefined", "dynamic_lookup"])
     else:

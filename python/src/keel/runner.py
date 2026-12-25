@@ -215,18 +215,9 @@ def _wait_with_limits(
             # same quota from group CPU time as a backstop.
             if policy.cpu_ms > 0 and cpu_sample_ms >= policy.cpu_ms:
                 reason = "cpu_limit"
-                _kill_group(proc.pid, int(signal.SIGXCPU))
-                cpu_grace_deadline = now + 0.2
-                while time.monotonic() < cpu_grace_deadline:
-                    try:
-                        done_pid, _ = os.waitpid(proc.pid, os.WNOHANG)
-                    except InterruptedError:
-                        continue
-                    if done_pid != 0:
-                        break
-                    time.sleep(0.01)
-                else:
-                    _kill_group(proc.pid)
+                # SIGKILL avoids races with a zombie already reaped by a
+                # grace-period probe; the record reports SIGXCPU semantics.
+                _kill_group(proc.pid)
                 break
             next_probe = now + probe_interval
 

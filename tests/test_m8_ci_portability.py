@@ -99,6 +99,21 @@ class QuotaPortabilityTests(unittest.TestCase):
                 proc.stdout.close()
 
 
+class LinuxKernelFlagTests(unittest.TestCase):
+    def test_linux_bytecode_kernels_use_host_isa_and_darwin_does_not(self):
+        from keel import platform_support
+
+        linux = platform_support.bytecode_compile_command(
+            "gcc", "k.c", "k.so", include="inc", platform="linux", openmp=True
+        )
+        mac = platform_support.bytecode_compile_command(
+            "clang", "k.c", "k.dylib", include="inc", platform="darwin", openmp=False
+        )
+        self.assertIn("-march=native", linux)
+        self.assertIn("-fopenmp", linux)
+        self.assertNotIn("-march=native", mac)
+
+
 class StartupCalibrationTests(unittest.TestCase):
     def test_local_threshold_stays_absolute_without_calibration(self):
         self.assertEqual(hot_startup_target_ms(None, ci=False), S1_HOT_TARGET_MS)
