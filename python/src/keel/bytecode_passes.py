@@ -1797,6 +1797,8 @@ def optimize_ir(
     """
     if ir.get("schema") != SCHEMA:
         raise ValueError(f"unsupported IR schema {ir.get('schema')!r}")
+    if ir.get("special"):
+        return copy.deepcopy(dict(ir)) if "copy" in globals() else dict(ir)
     if passes is None:
         names = list(PASS_NAMES)
     else:

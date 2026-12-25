@@ -75,6 +75,10 @@ def _py_value(spec: dict, rng, *, length: int | None = None, pattern=None):
     elem = spec.get("elem")
     n = int(spec.get("len", 0)) if length is None else int(length)
     values = []
+    if elem == "str":
+        for index in range(n):
+            values.append(f" {rng.uniform(-10.0, 10.0):.3f} ")
+        return values if kind == "list" else tuple(values)
     if elem in ("float", "int", "bool"):
         for index in range(n):
             values.append(
@@ -170,7 +174,7 @@ def _arg_spec_usable(arg_spec) -> bool:
             continue
         if kind not in ("list", "tuple"):
             return False
-        if spec.get("elem") in ("float", "int", "bool"):
+        if spec.get("elem") in ("float", "int", "bool", "str"):
             continue
         if spec.get("elem") == "dict" and isinstance(spec.get("fields"), dict) and spec["fields"]:
             if all(v in ("float", "int", "bool") for v in spec["fields"].values()):

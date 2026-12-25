@@ -93,8 +93,9 @@ def _container_spec(value: list | tuple, tname: str) -> dict[str, Any]:
         kinds.add(type(item).__name__)
         if len(kinds) > 1:
             break
-    if len(kinds) == 1 and next(iter(kinds)) in _SCALAR_KINDS:
-        spec["elem"] = next(iter(kinds))
+    elem_kind = next(iter(kinds)) if len(kinds) == 1 else None
+    if elem_kind in _SCALAR_KINDS or elem_kind == "str":
+        spec["elem"] = elem_kind
     else:
         spec["elem"] = "mixed"
     return spec
@@ -194,6 +195,8 @@ def make_plan_key(
 def _ir_signature(ir: dict[str, Any]) -> str:
     payload = {
         "schema": ir.get("schema"),
+        "special": ir.get("special"),
+        "pipeline": ir.get("pipeline"),
         "arg_names": ir.get("arg_names"),
         "arg_types": ir.get("arg_types"),
         "container_elem": ir.get("container_elem"),
@@ -333,7 +336,7 @@ def _arg_spec_issue(arg_spec: list[dict[str, Any]]) -> str | None:
         kind = spec.get("type")
         if kind in ("list", "tuple"):
             elem = spec.get("elem")
-            if elem in _SCALAR_KINDS:
+            if elem in _SCALAR_KINDS or elem == "str":
                 continue
             if elem == "dict":
                 fields = spec.get("fields")
@@ -435,9 +438,13 @@ def cold_optimization(
             }
 
     try:
-        code = _function_code(entry_abs, function, line)
-        helpers = _module_helpers(entry_abs)
-        ir = bytecode_ir.build_ir(code, trace, helpers=helpers)
+        pipeline_ir = bytecode_ir.build_pipeline_ir(entry_abs, function, line)
+        if pipeline_ir is not None:
+            ir = pipeline_ir
+        else:
+            code = _function_code(entry_abs, function, line)
+            helpers = _module_helpers(entry_abs)
+            ir = bytecode_ir.build_ir(code, trace, helpers=helpers)
         ir = bytecode_passes.optimize_ir(ir)
     except bytecode_ir.NotCompilable as exc:
         return {

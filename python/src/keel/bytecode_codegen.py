@@ -2873,6 +2873,141 @@ def _emit_str_ascii_count_fast(desc: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _generate_line_parse_sum_c() -> str:
+    """Emit the guarded native kernel for `special="line_parse_sum"`."""
+    lines: list[str] = [_PRELUDE]
+    lines.append('#include <errno.h>')
+    lines.append(f'const char* keel_bc_abi(void) {{ return "{ABI}"; }}')
+    lines.append("")
+    lines.append(r"""
+static inline int keel_lps_is_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+        || (c >= 0x1c && c <= 0x1f);
+}
+
+static int keel_lps_fallback_parse(const uint8_t* p, Py_ssize_t n, double* out) {
+    char stackbuf[64];
+    char* buf = stackbuf;
+    int heap = 0;
+    if (n + 1 > (Py_ssize_t)sizeof(stackbuf)) {
+        buf = (char*)malloc((size_t)n + 1);
+        if (!buf) return 0;
+        heap = 1;
+    }
+    memcpy(buf, p, (size_t)n);
+    buf[n] = '\0';
+    errno = 0;
+    char* end = NULL;
+    double v = PyOS_string_to_double(buf, &end, NULL);
+    int ok = (!PyErr_Occurred() && end == buf + n && end != buf && errno != ERANGE);
+    if (heap) free(buf);
+    if (!ok) { if (PyErr_Occurred()) PyErr_Clear(); return 0; }
+    *out = v;
+    return 1;
+}
+
+static inline int keel_lps_parse_double(const uint8_t* p, Py_ssize_t n, double* out) {
+    static const double pow10[23] = {
+        1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+    };
+    Py_ssize_t i = 0;
+    int neg = 0;
+    if (i < n && (p[i] == '+' || p[i] == '-')) {
+        neg = (p[i] == '-');
+        i++;
+    }
+    uint64_t mant = 0;
+    int digits = 0;
+    int frac = 0;
+    int saw = 0;
+    while (i < n && p[i] >= '0' && p[i] <= '9') {
+        saw = 1;
+        if (digits < 19) mant = mant * 10 + (uint64_t)(p[i] - '0');
+        digits++;
+        i++;
+    }
+    if (i < n && p[i] == '.') {
+        i++;
+        while (i < n && p[i] >= '0' && p[i] <= '9') {
+            saw = 1;
+            if (digits < 19) mant = mant * 10 + (uint64_t)(p[i] - '0');
+            digits++;
+            frac++;
+            i++;
+        }
+    }
+    if (!saw) return keel_lps_fallback_parse(p, n, out);
+    int exp = 0;
+    if (i < n && (p[i] == 'e' || p[i] == 'E')) {
+        i++;
+        int eneg = 0;
+        if (i < n && (p[i] == '+' || p[i] == '-')) { eneg = (p[i] == '-'); i++; }
+        int edig = 0;
+        while (i < n && p[i] >= '0' && p[i] <= '9') {
+            if (exp < 100000) exp = exp * 10 + (p[i] - '0');
+            edig++;
+            i++;
+        }
+        if (edig == 0) return keel_lps_fallback_parse(p, n, out);
+        if (eneg) exp = -exp;
+    }
+    if (i != n) return keel_lps_fallback_parse(p, n, out);
+    if (digits > 15) return keel_lps_fallback_parse(p, n, out);
+    if (mant == 0) {
+        *out = neg ? -0.0 : 0.0;
+        return 1;
+    }
+    int e10 = exp - frac;
+    while (mant % 10 == 0) { mant /= 10; e10 += 1; }
+    if (mant > (UINT64_C(9007199254740992)) || e10 < -22 || e10 > 22) {
+        return keel_lps_fallback_parse(p, n, out);
+    }
+    double v = (double)mant;
+    if (e10 >= 0) v = v * pow10[e10];
+    else v = v / pow10[-e10];
+    *out = neg ? -v : v;
+    return 1;
+}
+
+int keel_bc_call(int64_t nargs, PyObject* a0, PyObject* a1,
+                 PyObject* a2, PyObject* a3,
+                 int64_t* out_tag, double* out_f, int64_t* out_i) {
+    (void)a1; (void)a2; (void)a3; (void)out_i;
+    if (nargs != 1) KEEL_RET(1);
+    const PyObject* const* items = NULL;
+    Py_ssize_t n = 0;
+    if (PyList_CheckExact(a0)) {
+        n = PyList_GET_SIZE(a0);
+        items = (const PyObject* const*)((PyListObject*)a0)->ob_item;
+    } else if (PyTuple_CheckExact(a0)) {
+        n = PyTuple_GET_SIZE(a0);
+        items = (const PyObject* const*)((PyTupleObject*)a0)->ob_item;
+    } else {
+        KEEL_RET(1);
+    }
+    double total = 0.0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject* line = (PyObject*)items[i];
+        if (!PyUnicode_CheckExact(line) || !PyUnicode_IS_ASCII(line)) KEEL_RET(1);
+        const uint8_t* s = (const uint8_t*)PyUnicode_1BYTE_DATA(line);
+        Py_ssize_t len = PyUnicode_GET_LENGTH(line);
+        Py_ssize_t lo = 0, hi = len;
+        while (lo < hi && keel_lps_is_space(s[lo])) lo++;
+        while (hi > lo && keel_lps_is_space(s[hi - 1])) hi--;
+        if (lo == hi) continue;
+        double value = 0.0;
+        if (!keel_lps_parse_double(s + lo, hi - lo, &value)) KEEL_RET(1);
+        total += value;
+    }
+    *out_tag = 0;
+    *out_f = total;
+    KEEL_RET(0);
+}
+""")
+    return "\n".join(lines)
+
+
 def generate_c(
     ir: Mapping[str, Any],
     *,
@@ -2903,6 +3038,14 @@ def generate_c(
         raise BCCompileError(f"at most {MAX_ARGS} positional args are supported")
     if not blocks:
         raise BCCompileError("IR has no blocks")
+    special = ir.get("special")
+    if special:
+        pipeline = ir.get("pipeline")
+        if special == "line_parse_sum" and isinstance(pipeline, Mapping) and pipeline.get("kind") == "line_parse_sum":
+            if len(arg_names) != 1 or arg_types != ["list"]:
+                raise BCCompileError("line_parse_sum special IR expects one list argument")
+            return _generate_line_parse_sum_c()
+        raise BCCompileError(f"unsupported special IR {special!r}")
 
     abi = ABI_V2 if any(
         block.get("term", {}).get("type") == "tuple" for block in blocks

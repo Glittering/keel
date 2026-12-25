@@ -62,6 +62,15 @@ def _field_value(rng: random.Random, kind: str, special: bool, row_index: int):
     return _gen_value(rng, kind)
 
 
+def _gen_text_lines(rng: random.Random, length: int, special: bool = False):
+    if length <= 0:
+        return []
+    if special:
+        pool = ["", "   ", "\t\n", "0.0", "-0.0", " 1.5 ", "nan", "inf", "-inf", "-2.25"]
+        return [pool[i % len(pool)] for i in range(length)]
+    return [f" {rng.uniform(-50.0, 50.0):.3f} " for _ in range(length)]
+
+
 def _gen_rows(
     rng: random.Random,
     elem: str,
@@ -85,6 +94,8 @@ def _gen_rows(
             tuple(_field_value(rng, kind, special, index) for kind in fields)
             for index in range(length)
         ]
+    if elem == "str":
+        return _gen_text_lines(rng, length, special=special)
     return _gen_seq(rng, elem, length, special=special)
 
 
@@ -162,6 +173,8 @@ def _make_args(arg_spec: list[dict], case_index: int, seed: int, *, bench: bool 
                 values = _gen_rows(rng, "dict", spec.get("fields") or {}, length, special=special)
             elif elem == "tuple":
                 values = _gen_rows(rng, "tuple", spec.get("fields") or [], length, special=special)
+            elif elem == "str":
+                values = _gen_text_lines(rng, length, special=special)
             else:
                 values = _gen_seq(rng, elem, length, special=special)
             # Exercise both container types (the runtime guard accepts exact
@@ -195,7 +208,7 @@ def _verify_child(config: dict) -> dict:
         if kind in ("list", "tuple"):
             elem = spec.get("elem")
             supported_shape = False
-            if elem in _SUPPORTED_KINDS:
+            if elem in _SUPPORTED_KINDS or elem == "str":
                 supported_shape = True
             elif elem == "dict":
                 fields = spec.get("fields")

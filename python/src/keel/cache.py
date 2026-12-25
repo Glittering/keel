@@ -148,7 +148,7 @@ def _valid_arg_spec(value: Any) -> bool:
             length = spec.get("len")
             if isinstance(length, bool) or not isinstance(length, int) or length < 0:
                 return False
-            if elem in scalars:
+            if elem in scalars or elem == "str":
                 continue
             if elem == "dict":
                 fields = spec.get("fields")

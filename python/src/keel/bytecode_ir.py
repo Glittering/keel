@@ -19,6 +19,7 @@ Opcode aliases from newer CPython versions (`LOAD_FAST_BORROW`, `POP_ITER`,
 
 from __future__ import annotations
 
+import ast
 import copy
 import dis
 import heapq
@@ -615,6 +616,151 @@ def _rewrite_inline_comprehensions(instructions: list[Any]) -> list[Any]:
         # END_FOR bookkeeping and rest of function remain unchanged.
         idx = body_end_idx + 1
     return result
+
+
+def build_pipeline_ir(
+    source_path: "str | Path", function: str, line: int
+) -> dict[str, Any] | None:
+    """Recognize the batch text-line parse/aggregate pipeline shape.
+
+    Exact supported shape (M8-S5):
+        def f(lines):
+            total = 0.0
+            for line in lines:
+                text = line.strip()
+                if text:
+                    total += float(text)
+            return total
+
+    Returns a self-describing IR carrying `special="line_parse_sum"`; the
+    codegen lowers it to a guarded native C loop that parses ASCII lines with
+    CPython's own float parser and falls back on any unsupported input.
+    """
+    import os
+    from pathlib import Path as _Path
+
+    path = _Path(os.fspath(source_path))
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError):
+        return None
+    fn = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == function and node.lineno == line:
+            fn = node
+            break
+    if fn is None:
+        return None
+    args = fn.args
+    if (
+        len(args.args) != 1
+        or args.posonlyargs
+        or args.kwonlyargs
+        or args.vararg is not None
+        or args.kwarg is not None
+        or args.defaults
+    ):
+        return None
+    param = args.args[0].arg
+    body = [stmt for stmt in fn.body if not isinstance(stmt, ast.Expr)]
+    if len(body) != 3:
+        return None
+    init, loop, ret = body
+    if not (
+        isinstance(init, ast.Assign)
+        and len(init.targets) == 1
+        and isinstance(init.targets[0], ast.Name)
+        and isinstance(init.value, ast.Constant)
+        and isinstance(init.value.value, (int, float))
+        and not isinstance(init.value.value, bool)
+        and init.value.value == 0
+    ):
+        return None
+    acc = init.targets[0].id
+    if not (
+        isinstance(ret, ast.Return)
+        and isinstance(ret.value, ast.Name)
+        and ret.value.id == acc
+    ):
+        return None
+    if not (
+        isinstance(loop, ast.For)
+        and isinstance(loop.target, ast.Name)
+        and isinstance(loop.iter, ast.Name)
+        and loop.iter.id == param
+        and not loop.orelse
+        and len(loop.body) == 2
+    ):
+        return None
+    line_var = loop.target.id
+    assign, check = loop.body
+    if not (
+        isinstance(assign, ast.Assign)
+        and len(assign.targets) == 1
+        and isinstance(assign.targets[0], ast.Name)
+        and isinstance(assign.value, ast.Call)
+        and isinstance(assign.value.func, ast.Attribute)
+        and assign.value.func.attr == "strip"
+        and isinstance(assign.value.func.value, ast.Name)
+        and assign.value.func.value.id == line_var
+        and not assign.value.args
+        and not assign.value.keywords
+    ):
+        return None
+    text_var = assign.targets[0].id
+    if not (
+        isinstance(check, ast.If)
+        and isinstance(check.test, ast.Name)
+        and check.test.id == text_var
+        and not check.orelse
+        and len(check.body) == 1
+    ):
+        return None
+    aug = check.body[0]
+    if not (
+        isinstance(aug, ast.AugAssign)
+        and isinstance(aug.target, ast.Name)
+        and aug.target.id == acc
+        and isinstance(aug.op, ast.Add)
+        and isinstance(aug.value, ast.Call)
+        and isinstance(aug.value.func, ast.Name)
+        and aug.value.func.id == "float"
+        and len(aug.value.args) == 1
+        and not aug.value.keywords
+        and isinstance(aug.value.args[0], ast.Name)
+        and aug.value.args[0].id == text_var
+    ):
+        return None
+    return {
+        "schema": SCHEMA,
+        "special": "line_parse_sum",
+        "arg_names": [param],
+        "arg_types": ["list"],
+        "container_elem": {param: "str"},
+        "container_layouts": {},
+        "vars": {param: "list"},
+        "entry": "b0",
+        "blocks": [
+            {
+                "label": "b0",
+                "instrs": [],
+                "term": {
+                    "op": "return",
+                    "value": {"const": 0.0},
+                    "type": "float",
+                },
+            }
+        ],
+        "inlined_helpers": [],
+        "pipeline": {
+            "kind": "line_parse_sum",
+            "strip": True,
+            "skip_empty": True,
+            "parse": "float",
+            "accumulator": "float",
+        },
+        "source": {"function": function, "line": line},
+    }
 
 
 def build_ir(
