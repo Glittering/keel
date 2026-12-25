@@ -139,3 +139,35 @@
 - 尝试 1（仅改为交替 5+5 的 wall 中位数）：持续连跑 10 次仍失败 2 次（尖峰落在 warm 侧：warm 中位 169.88 vs baseline 134.1；194.22 vs 190.11），说明 wall 指标本身在共享负载下不稳定。
 - 实测 CPU 时间（`quota_used.cpu_ms`，`wait4` rusage user+sys）交替 5+5：baseline `[100.3, 100.0, 91.3, 97.3, 101.0]` vs warm `[87.0, 78.7, 79.1, 93.2, 87.2]` → 中位 100.0 vs 87.0；下一轮 baseline 中位 92.7 vs warm 77.2；4 轮中位差稳定在 ~13–14ms，受外部调度尖峰影响小。
 - 处理（D019）：测试改为交替 5 次冷基线/5 次热缓存，比较 `quota_used.cpu_ms` 中位数，仍要求 warm ≤ baseline；产品代码与阈值不变。验证：该测试在持续负载下单独 10/10 通过，全量套件连续 4/4 轮通过（73/73；负载下约 25s/轮）。
+
+### F014 M4 Agent 闭环实测与验收证据（2026-12-25）
+
+- 环境：macOS 27（arm64），Python 3.13.15（`.venv`），`/usr/bin/cc`（Apple clang），`numpy==2.5.5`，`git` 本机；临时 git 仓库（`tests/agent_helpers.py::AgentRepo`：`examples/hello_hotloop.py` + 2 条 unittest 测试），外部 `KEEL_HOME`/`KEEL_CACHE_DIR`，不触碰真实仓库。
+- **验收 #1 / #2（PR 带证据包 + 工作区不静默改动）**：`keel agent examples/hello_hotloop.py --mode pr --proposal proposal.json --out .../pr`（`local-annotation`：`total = 0.0` → `total: float = 0.0`）：
+  - 退出码 0，耗时约 **1.03s**；`agent.status=pr_ready`，分支 `keel/agent-<ts>-<token>`（实测 `keel/agent-20261225-044723-b33de8`），head `a69527dd` ≠ base `d72614b7`；
+  - 诊断：`diagnosis.md` 含 `Diagnosis`、`dot` 热点与相关代码片段（`total: float = 0.0`）、证据摘要（bundle `e_1490e5effe2b`, verdict `pass`）；stdout 同步打印诊断 + 摘要；
+  - 证据：`verdict=pass`、tests `2/2 pass`、differential `pass`（oracle `baseline_vs_candidate`）、fuzz `pass`、bench `not_applicable`、`candidate.kind=patch`、`baseline.entry=examples/hello_hotloop.py`；
+  - 工作区：运行后仍在 `main`、`git status --porcelain` 为空、基线源码仍为 `total = 0.0`（未应用提案）；分支里 `total: float = 0.0`；`pr.json`/`pr.md` 引用 bundle id 与 pass；
+  - 审计：`audit.jsonl` 事件序列含 `agent_started → baseline_run → proposal_validated → whitelist_checked → branch_created → changes_applied → evidence_built → commit_created → pr_created → agent_finished`，每条带 UTC `ts`。
+- **验收 #4（auto 白名单合并 + 回滚）**：同一提案 `--mode auto`：
+  - 退出码 0，约 **0.52s**；`status=merged`、`mode_effective=auto`、`merge_commit=49ba9c27...`（真实 `--no-ff` 合并提交，first parent=base main、second parent=PR head）；主分支源码含 `total: float = 0.0`，`git status` 干净；
+  - `whitelist.eligible=true`；`rollback.command = git revert -m 1 <merge_commit> --no-edit`；测试实测执行回滚后源码恢复 `total = 0.0` 且工作区干净；
+  - `pure-specialization-marker`（顶层 `def dot` 正上方加 `# keel: specialize`）auto 同样 `merged`。
+- **验收 #4（越界回退 PR）**：提案标签声称 `loop-invariant-hoist`，但实际只加局部注解：`--mode auto` → 退出码 0，约 **0.47s**，`status=fallback_pr`、`mode_effective=pr`、`whitelist.eligible=false`，原因 `auto-merge fallback: whitelist rejected: loop-invariant-hoist did not add a hoisted invariant assignment`；不产生 merge commit，`main` 保持 base 且源码未改，保留分支 `keel/agent-<ts>-<token>` 与证据 `pass`；`auto` 新增测试文件（`tests/test_extra.py`）场景同样回退（原因含 `single change`）。
+- **验收 #3（改测试被拒并记录）**：提案同时改 `examples/hello_hotloop.py` 与把 `tests/test_sample.py` 断言改为 `assertTrue(True)`：`--mode pr` → 退出码 1，`status=rejected`，原因 `protected test file cannot be modified or deleted: tests/test_sample.py`；未建任何 `keel/agent-*` 分支、工作区干净、测试文件未变；审计含 `proposal_rejected` 及原因；`advisory` 模式下同样拒绝并审计；无证据/PR 产物，仅有基线 `diagnosis.md`。
+- **其他实测**：`advisory`（约 0.74s，退出 0，`report_only`/`mode_effective=advisory`，无分支、无证据、工作区干净、审计 `proposal_not_applied`）；无提案（退出 0，`report_only`/`mode_effective=advisory`，reasons 含 no proposal）；脏工作区（退出 1，`rejected`，原因含 workspace/clean，分支数不变、未提交改动保留）；损坏提案 JSON（退出 1，`rejected`，审计 `proposal_rejected`，保留基线诊断）；语义错误候选（`total = 1.0`）→ 测试通过但差分失败：`blocked`、无分支/无 PR、`evidence.verdict=fail`、`differential.status=fail`、`reasons` 含 differential；脚本不存在/非法 mode（退出 2）。
+- 测试：全量 **101/101 通过**（`.venv/bin/python -m unittest discover -s tests`，本次约 38s；新增 M4 测试 28 条：13 core + 5 workspace + 4 auto + 6 CLI/Skill；原 73 条 M1–M3 测试在 M4 代码下全部保持通过，满足验收 #5 的离线/无 Agent 回归）。后续重载回归发现计时漂移并修正（D021/F015），最终全量 **102/102 通过**（连续 2 轮）。
+- 局限：PR 为本地分支 + `pr.json`/`pr.md` + 证据包，不接托管平台；白名单为保守 AST 等价校验；`keel agent` 需缓存计划或提案 `evaluation`；pytest 与 Linux bwrap 仍待实机验证。
+
+### F015 重载共享机器上的 M3/M2 计时验收漂移与修正（D021，2026-12-25）
+
+- 场景：M4 收尾做全量回归时共享 macOS 开发机进入高负载（`uptime` load avg 3.7–5.2；后台 `node` 持续 ~92% CPU、WindowServer ~42%，全量 101 条耗时从 38s 涨到 63–92s）。
+- 失败观测（均为计时类断言，产品输出/守卫/内核调用均正常）：
+  1. `tests.test_evidence_flow.EvidenceFlowTests.test_cli_manifest_and_passing_kernel_evidence`：手工基准误差 **16.622%** > 15%（报告 116.0571x vs 手动 139.1933x，bench 5 reps/manual 7 reps）；改为 11/13 后仍有一次 **16.485%**（131.7533x vs 113.1072x）。
+  2. `tests.test_m2_integration.M2IntegrationTests.test_overall_warm_run_not_slower_than_baseline`：5+5 独立 CPU 中位数 warm **148.62ms** > baseline **141.08ms**；样本 baseline `[312.6, 226.59, 141.08, 133.59, 121.59]`、warm `[192.38, 148.62, 115.68, 101.16, 193.01]`；同一失败样本的配对差 `warm-baseline` 中位数为 **−32.43ms**（≤0），是单侧尖峰导致独立中位数翻转。
+  3. `tests.test_evidence_evaluation.EvidenceEvaluationTests.test_good_kernel_passes_differential_fuzz_guard_and_benchmark`：产品自身 manual 检查通过，但测试进程的额外跨进程独立复测在交错采样改动后 8 轮中仍有 2 轮偏差超 15%（106.6346x vs 127.8286x = **16.58%**；102.1706x vs 131.4649x = **22.28%**，当时 load avg 5.22）。
+  4. 复现/根因证据：写规范 `_evidence_child._benchmark` 的漂移模拟（每次计时负载线性 +2%）：旧顺序双阶段主通道 108x vs 手动 128x，误差 15.625% → fail；改为按轮交错的实现后同一模拟误差 <5% 且 pass（新测试先红后绿）。
+  5. 直接探测（真实 `hello_hotloop.py` 内核，每配置 10 次）：7/9 1 次失败（最大 15.9%）；11/13 0/10（最大 6.1%）；15/15 0/10（最大 13.4%）；21/21 0/10（最大 10.4%）；31/31 0/10（最大 9.1%）。说明顺序双阶段在负载漂移下误差是主因，交错采样后仍需注意极端持续负载。
+- 修正（D021，见 DECISIONS）：产品 `_evidence_child._benchmark` 主通道与手动通道按轮交错（谁先测按轮次奇偶交替，通道内 base/kernel 顺序仍交替，数组/批量/样本数独立）；`tests/test_m2_integration.py` 验收 #5 改为 7 对交替顺序采样并断言配对 CPU 差中位数 ≤0；`tests/test_evidence_flow.py` 与 `tests/test_evidence_evaluation.py` 使用 11/13 reps；`test_good_kernel...` 额外独立复测改为 15 次采样、整对最多重试 3 次且仍要求某次有效窗口误差 ≤15%（产品 manual 每次都严格断言）；`test_cli_manifest...` 只断言交错后的产品 manual 检查。
+- 验证：目标 3 个计时测试连续 **8/8 轮通过**（load avg ~3.7，约 9.2s/轮）；全量 **102/102 通过** 连续 2 轮（46.8s、62.5s，load avg 3.1–3.7）。未放宽产品 15% 手动误差、1.2x 阈值或 M2 warm ≤ baseline 语义。
+- 局限：共享机器 load avg >5 的持续突发下，跨进程独立计时仍可能落到不同负载窗口（有界重试后概率已低）；测试环境应避免与长时间满载任务并行跑计时验收；默认采样数仍为 7/9（未改）。

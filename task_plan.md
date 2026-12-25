@@ -5,7 +5,18 @@
 
 ## 当前目标
 
-**M3 已完成（2026-12-25）**；下一个里程碑：**M4（Agent 闭环）**。
+**M4 已完成（2026-12-25）**；`docs/PLAN.md` 规划内 M0–M4 全部完成，后续为发布准备与可选扩展（LICENSE/PyPI 包名、Linux bwrap 与 pytest 实机验证、可选托管 PR 集成）。
+
+M4 验收结果（docs/PLAN.md，全部通过；证据见 findings F014、D020）：
+1. [x] `keel run` → Agent 可读诊断 + 带证据包 PR：`diagnosis.md` 含热点/优化/回退/证据/代码片段；`pr.json`/`pr.md` 引用 `evidence.json`（`pass`，bundle `e_1490e5effe2b`）；`tests/test_agent_core.py`、`tests/test_agent_workspace.py`。
+2. [x] 任何模式不静默改工作区：`pr` 后 `main` 未动、`git status` 干净、源码未改，改动只在 `keel/agent-*` 分支；`advisory`/无提案零改动；`tests/test_agent_workspace.py`、`tests/test_agent_auto.py`。
+3. [x] 尝试改测试被拒并记录原因：改 `tests/test_sample.py` → `rejected` 退出 1、原因含路径与 `protected`、`audit.jsonl` 记 `proposal_rejected`、无分支/证据/PR；`tests/test_agent_core.py`、`tests/test_agent_workspace.py`、`tests/test_agent_cli_skill.py`。
+4. [x] `auto` 仅接受白名单变换，越界回退 PR：`local-annotation`/`pure-specialization-marker` 实测 auto 合并并记录 `git revert -m 1` 回滚；标签声称 `loop-invariant-hoist` 但实际不符 → `fallback_pr` 不合并保留分支；新增测试文件 → 回退 PR；`tests/test_agent_core.py::WhitelistTests`、`tests/test_agent_auto.py`、`tests/test_agent_cli_skill.py`。
+5. [x] 无 Agent/无网络环境 M1–M3 不受影响：`agent.py` 标准库、无网络/LLM 调用；原 73 条 M1–M3 测试在 M4 下全部通过；全量 **102/102 通过**（M4 收尾发现重载计时漂移，D021/F015 修正后 2 轮全量通过，约 47–62s）。
+- 版本：`keel-runtime` 0.4.0（`python/pyproject.toml`、`keel.__version__`）；CLI `STAGE` M4 完成；`skills/keel/SKILL.md` 已交付。
+- 稳定性修正：D021/F015（`_evidence_child._benchmark` 主/手动通道交错采样；M2 #5 配对差中位数；M3 计时测试 11/13 reps + 跨进程独立检查有界重试）。
+
+历史：M3 阶段（已完成，保留记录）：
 
 M3 验收结果（docs/PLAN.md，全部通过）：
 1. [x] 任一候选补丁/内核生成完整 `EvidenceBundle` JSON 与 markdown 摘要（`evidence.json` + `evidence.md`；6 条 bundle + 6 条 flow 测试；F012）；
@@ -49,8 +60,15 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - M1：**完成**（26/26 测试；五条验收通过）
 - M2：**完成**（49/49 测试；五条验收通过；版本 0.2.0）
 - M3：**完成**（73/73 测试；四条验收通过；版本 0.3.0；D018/F012）
-- M4：下一步（未开始）
+- M4：**完成**（102/102 测试；五条验收通过；版本 0.4.0；D020/F014；计时稳定修正 D021/F015）
+
+## M4 切片（完成）
+
+- [x] **S1 诊断、提案校验与白名单**：`diagnose`、`validate_proposal`、`check_whitelist`（`local-annotation` / `loop-invariant-hoist` / `pure-specialization-marker`，按实际内容 AST 验证）；`tests/test_agent_core.py`（13 条）。
+- [x] **S2 隔离 worktree 分支、PR、证据与审计**：`run_agent` 基线诊断、提案安全门、`git worktree` + `keel/agent-*` 分支应用、`evidence.build_evidence`（新增 `baseline_entry`）补丁证据、`pr.json`/`pr.md`、`audit.jsonl`、`agent.json`；`tests/test_agent_workspace.py`（5 条）+ `tests/agent_helpers.py`。
+- [x] **S3 auto 白名单合并/回滚、越界回退 PR、证据失败阻断**：`auto` 合并记录 `git revert -m 1`、白名单原因、`fallback_pr`、`blocked`；`tests/test_agent_auto.py`（4 条）。
+- [x] **S4 CLI 边界/错误码、Skill 与文档收尾**：`keel agent` CLI、退出码 0/1/2；`skills/keel/SKILL.md` + `skills/README.md`；`tests/test_agent_cli_skill.py`（6 条）；文档/版本 0.4.0；D020/F014。
 
 ## Errors Encountered
 
-记录在 `progress.md` 日志；关键失败与修正：F001 样例热点偏差、F002 macOS RLIMIT_AS/DATA 不可用、F005 嵌套 sandbox-exec 不可用、F013 M2 验收 #5 测试 wall 噪声（D019 改交替采样 CPU 时间）。
+记录在 `progress.md` 日志；关键失败与修正：F001 样例热点偏差、F002 macOS RLIMIT_AS/DATA 不可用、F005 嵌套 sandbox-exec 不可用、F013 M2 验收 #5 测试 wall 噪声（D019 改交替采样 CPU 时间）、F015 重载共享机器下 M2/M3 计时验收漂移（D021：bench/manual 交错采样、配对差中位数、有界重试；不放宽任何阈值）。

@@ -1,0 +1,120 @@
+# Keel Skill（给编码 Agent 的入口说明书）
+
+Keel 是普通 Python 的默认安全执行层、自适应原生加速层与证据验收层。本 Skill 只教编码
+Agent 怎么**使用** Keel；运行时安全、特化、守卫、回退、证据都不依赖本文件，也不依赖
+LLM 或网络。
+
+核心原则：**LLM 永远不在执行热路径上**。你（编码 Agent）在边上读报告、提补丁；补丁只有
+在隔离分支上通过测试保护、差分/fuzz 与基准证据后，才会成为可审的 PR 或被白名单放行。
+
+## 何时用
+
+- 用户要求运行/优化普通 Python 脚本，并用证据判断“改对了没有”；
+- 用户要把 Agent 生成的补丁通过权限模式交给 Keel 审核/开 PR/低风险自动合；
+- 需要可审计的诊断、证据包、PR 记录与回滚信息。
+
+## 标准流程
+
+1. **先跑基线并读报告**（不经过 Agent 改任何文件）：
+
+   ```sh
+   keel run path/to/script.py --out .keel-out
+   ```
+
+   看 `report.md` / `runs.jsonl`：热点函数、优化状态（`prepared` / `applied` /
+   `fallback` / `not_supported` / `discarded`）、回退原因、加速比。
+   只想要可读诊断时：
+
+   ```sh
+   keel agent path/to/script.py --mode advisory --out .keel-out/agent
+   ```
+
+2. **按报告写提案**（不要直接改用户工作区；把完整新文件内容写进 JSON）：
+
+   ```json
+   {
+     "schema": "keel.m4.proposal.v1",
+     "summary": "Add a float annotation to dot's accumulator",
+     "diagnosis": "Report points at dot; annotate local accumulator only.",
+     "transform": "local-annotation",
+     "changes": [
+       {"path": "path/to/script.py", "content": "<full new file content>"}
+     ],
+     "evaluation": {"function": "dot", "line": 19, "shapes": [[200000], [200000]]}
+   }
+   ```
+
+   `evaluation` 可省略：Keel 会从 `keel run` 准备好的缓存计划读取函数/行号/形状；没有
+   缓存计划时最好显式给出。提案只能改入口脚本（`keel agent` 的 `<script>`），这样证据
+   包里的差分/fuzz 才覆盖真实候选。
+
+3. **让 Keel 校验、跑证据、走权限**（默认 `--mode pr`）：
+
+   ```sh
+   # 默认：隔离 worktree 中应用 → 测试保护 + 差分/fuzz → 通过才提交分支并开本地 PR
+   keel agent path/to/script.py --proposal proposal.json --out .keel-out/agent
+
+   # 只读报告：校验提案但不改任何文件
+   keel agent path/to/script.py --mode advisory --proposal proposal.json --out .keel-out/agent
+
+   # 显式授权：白名单低风险且证据通过才自动合入；越界自动回退到 PR
+   keel agent path/to/script.py --mode auto --proposal proposal.json --out .keel-out/agent
+   ```
+
+4. **读产物并决定下一步**：`diagnosis.md`、`evidence.json` / `evidence.md`、
+   `pr.json` / `pr.md`、`agent.json`、`audit.jsonl`、`test-manifest.json`。
+
+## 权限模式
+
+| 模式 | 行为 |
+|---|---|
+| `advisory` | 只运行基线、产出诊断；校验提案但**不应用**、不建分支、不写证据/PR（被保护提案仍拒绝并记录）。 |
+| `pr`（默认） | 在独立 `git worktree` + 新分支 `keel/agent-*` 应用完整文件修改，跑测试保护 + 差分/fuzz；证据 `pass` 才提交并写出带证据包的本地 PR 记录；不合并。失败则不保留分支。 |
+| `auto` | 先按 `pr` 评估；只有**单个入口脚本改动**且实际 diff 通过白名单校验、证据 `pass`，才在干净工作区用 `--no-ff` 合并并记录可回滚命令。任何越界/合并失败回退为 `fallback_pr`，只保留 PR 分支。 |
+
+`auto` 白名单（按实际 before/after 内容验证，不信任标签）：
+
+- `local-annotation`：只增加局部变量类型注解（参数/返回注解或语义变化都不算）；
+- `loop-invariant-hoist`：把纯循环不变量赋值提升到 `for` 前，替换回原表达式必须与 AST 等价；
+- `pure-specialization-marker`：只在顶层 `def` 正上方增加 `# keel: specialize` 标记行。
+
+## 安全红线（必须遵守）
+
+- **禁止修改已有测试、期望值或运行时策略来让结果变绿**。`tests/` 下已有测试文件（及测试
+  清单、`python/src/keel/policy.py`、`.git`/`.keel`）被提案改动会被直接拒绝并写入审计日志；
+  允许在 `tests/` 下**新增**补充测试，但它会让 `auto` 越界回退到 PR。
+- 不直接在工作区 `edit`/`write` 用户源码；只用提案 JSON 交给 `keel agent`。任何模式下
+  Agent 都不应留下未提交的工作区改动（`git status` 干净或仅有新的 `keel/agent-*` 分支；
+  `auto` 合入后主分支干净且可 `git revert -m 1 <merge_commit> --no-edit` 回滚）。
+- 工作区有未提交的已跟踪改动、不是 git 仓库或 detached HEAD 时，`pr`/`auto` 会拒绝提案
+  （先提交/暂存或切分支）；`advisory` 仍可只读诊断。
+- 证据不是 `pass`（`fail` / `insufficient_evidence`）时不会创建 PR 或自动合入；不要绕过
+  `keel evidence` / `keel agent` 的 verdict 直接宣称“优化有效”。
+- 不要让 LLM 进入运行时热路径，不调用网络升级 UI；无 Agent/无网络时 `keel run`、
+  `keel evidence`、`keel manifest` 必须照常工作。
+
+## 输出与退出码
+
+`keel agent` 退出码：`0` = 仅报告 / PR 就绪 / 已合并 / 白名单回退 PR；`1` = 提案被拒绝或
+证据未通过（blocked）；`2` = 用法/输入路径错误（如脚本不存在、非法 mode）。
+
+- `agent.json`（`keel.m4.agent.v1`）：status（`report_only` / `pr_ready` / `merged` /
+  `fallback_pr` / `blocked` / `rejected`）、mode 与 mode_effective、诊断路径、证据
+  bundle/verdict、分支/提交/回滚、reasons、run 产物。
+- `evidence.json` / `evidence.md`：`keel.m3.evidence.v1`，测试保护 + 基线 vs 候选差分/
+  fuzz（补丁基准 `not_applicable`）。
+- `pr.json` / `pr.md`（`keel.m4.pr.v1`）：分支、base/head/merge commit、改动文件、
+  证据包引用、白名单结果、回滚命令、审计日志路径。
+- `audit.jsonl`：每个事件带 UTC 时间戳；包含 baseline_run、proposal_validated 或
+  proposal_rejected、branch_created、changes_applied、whitelist_checked、
+  evidence_built、proposal_blocked / commit_created、auto_merged / auto_fallback、
+  pr_created、agent_finished 等。
+- `test-manifest.json`：基线测试目录哈希清单（`keel.m3.test-manifest.v1`），用于拒绝
+  修改/删除已有测试。
+
+## 什么时候必须找人
+
+- 证据 `fail` 或 `insufficient_evidence`（修复代码/补测试后再提，而不是改旧测试）；
+- 提案不是白名单变换却希望自动合（只能走 PR 人审）；
+- `auto` 回退 PR、合并冲突或回滚冲突；
+- 想改公共 API、数据布局、并发代码、策略/权限，或需要越过默认沙箱/配额。

@@ -170,6 +170,23 @@
 - 结果：`test_agent_core` + `test_agent_workspace` + `test_agent_auto` 共 **22/22 通过**（约 9.5s）。
 - 下一步：S4 CLI 边界/错误码、Skill 文件测试先行与文档收尾。
 
+### S4 CLI 边界/错误码、Skill 与 M4 收尾（完成）
+
+- 测试先行提交 `518ba7b`：`tests/test_agent_cli_skill.py`（6 条：Skill 含 `keel run`/`keel agent`/三种 mode/提案 schema/白名单变换/禁止改测试且 `skills/README.md` 索引；脚本不存在与非法 mode → 退出 2；损坏提案 JSON → `rejected` 退出 1 + 审计 + 保留基线诊断；`advisory` 改测试被拒并记录；`auto` 提案新增测试文件 → 越界回退 PR 且证据 `total=3`、`added_tests`；`keel status` 含 agent 与 M4）；红测缺 `skills/keel/SKILL.md`、`skills/README.md` 仍是占位、`status` 未提示 agent。
+- 实现/收尾：
+  - 新增 `skills/keel/SKILL.md`（标准流程 `keel run` → 提案 JSON → `keel agent --mode advisory|pr|auto`；模式表；白名单；安全红线：禁止改测试/期望值/策略、不直接编辑工作区；产物/退出码；何时找人）与 `skills/README.md` 索引。
+  - `cli.py`：`STAGE` 更新为 M4 完成；`keel status` 列出 `agent` 用法；版本 `python/src/keel/__init__.py` 与 `python/pyproject.toml` 升至 **0.4.0**。
+  - 真实临时仓库实测（F014）：`pr` 约 1.03s、`pr_ready`、bundle `e_1490e5effe2b` pass（tests 2/2、diff/fuzz pass、bench not_applicable）；`auto` 约 0.52s `merged` 真实 merge commit + `git revert -m 1` 回滚实测；越界标签 `fallback_pr` 约 0.47s；改测试 `rejected` 原因含 `protected test file cannot be modified or deleted: tests/test_sample.py`；`advisory` 约 0.74s、无分支无证据；脏工作区拒绝且保留原改动；错误候选差分失败 `blocked` 无 PR。
+- 结果：S4 6/6 通过；全量 **101/101 通过**（`.venv/bin/python -m unittest discover -s tests`，约 38s）。
+- 下一步：无（M4 为规划最后里程碑；后续发布准备：LICENSE/PyPI 包名、Linux bwrap/pytest 实机验证、可选托管 PR 集成）。
+
+### M4 收尾回归中的计时稳定性修正（D021/F015，完成）
+
+- 现象：收尾全量回归时共享开发机负载升高（load avg 3.7–5.2），出现计时类偶发失败：M3 flow 手动误差 16.62% / 16.48% > 15%；M2 验收 #5 独立 CPU 中位数 warm 148.62 > baseline 141.08（配对差中位数 −32.43ms ≤0）；M3 eval 测试跨进程独立复测偏差 16.58% / 22.28%。产品输出/守卫/加速比正常。
+- 测试先行：`tests/test_m2_integration.py` 验收 #5 改 7 对交替顺序采样 + 配对 CPU 差中位数 ≤0；`tests/test_evidence_flow.py`、`tests/test_evidence_evaluation.py` reps 改 11/13，并新增 `test_benchmark_interleaves_main_and_manual_channels_under_load_drift`（漂移模拟下旧顺序实现 108x vs 128x = 15.625% 红，交错后 <5% 绿）；跨进程独立检查整对最多重试 3 次、每次仍要求 ≤15% 且产品 manual 严格通过。提交 `323bd57`（red）。
+- 实现：`_evidence_child._benchmark` 主通道/手动通道按轮交错（谁先测按轮次奇偶交替；数组/批量/样本数独立；阈值 15%、1.2x 不变）。提交 `8163ee0`。
+- 结果：3 个计时测试连续 **8/8 轮通过**（约 9.2s/轮，load avg ~3.7）；全量 **102/102 通过** 连续 2 轮（46.8s、62.5s，load avg 3.1–3.7）。证据 F015、决策 D021。
+
 ### M3 完成与收尾（2026-12-25）
 
 - 记录决策 D018（证据核心与沙箱评估子进程、确定性 bundle/verdict 规则、哈希清单测试保护、双通道基准误差校验、CLI 接口与退出码）；记录 F012：端到端实测 pass（speedup 111.67x vs 手动 116.80x，误差 4.39% ≤15%，CLI wall 约 0.50s）、伪造内核 42.0 被差分 3/3 与 fuzz 12/12 捕获判 fail、削弱测试被保护 `rejected` 判 fail、空测试 insufficient_evidence、补丁候选 pass/fail。

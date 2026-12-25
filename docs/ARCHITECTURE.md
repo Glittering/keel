@@ -1,6 +1,6 @@
 # Keel 架构
 
-> 状态（2026-12-25）：**M1、M2 与 M3 已实现**。运行时采用 Python 标准库 runner（`python/src/keel/`，见 D011/D016）；M2 增加了自适应原生加速（热点分析 → clang/LLVM AOT C 内核 → 守卫/回退 → 沙箱验证/基准 → 缓存 → 报告）；M3 增加了自动证据与验收（已有测试 + 测试保护清单 → 差分/fuzz/守卫 → 同机中位基准 + 手动基准校验 → `EvidenceBundle` + `verdict` + markdown）；Go daemon 仍为规划中的抽离形态（D016）；M4 Agent 闭环待实现。
+> 状态（2026-12-25）：**M1、M2、M3 与 M4 已实现**。运行时采用 Python 标准库 runner（`python/src/keel/`，见 D011/D016）；M2 增加了自适应原生加速（热点分析 → clang/LLVM AOT C 内核 → 守卫/回退 → 沙箱验证/基准 → 缓存 → 报告）；M3 增加了自动证据与验收（已有测试 + 测试保护清单 → 差分/fuzz/守卫 → 同机中位基准 + 手动基准校验 → `EvidenceBundle` + `verdict` + markdown）；M4 增加了可选 Agent 闭环（报告诊断 → 外部 Agent 提案 → 校验/白名单 → 隔离 worktree 证据评估 → 本地 PR / 白名单 auto 合并与回滚 → 审计日志 → Skill）；Go daemon 仍为规划中的抽离形态（D016）。
 
 ## 1. 分层总览
 
@@ -20,8 +20,8 @@
 └──────────────────────────┬──────────────────────────────────┘
                            │ evidence bundle + verdict (M3) + evidence.json / evidence.md
 ┌──────────────────────────▼──────────────────────────────────┐
-│ ③ Agent 层（可选、异步、可关闭，M4 起）                       │
-│   诊断 · 写补丁 · 补测试 · 开 PR · 按权限合入                 │
+│ ③ Agent 层（可选、异步、可关闭，M4 已实现）                   │
+│   诊断 · 校验提案 · 隔离分支/PR · 白名单 auto 合并 · 审计      │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -35,7 +35,7 @@
 
 | 文件 | 职责 |
 |---|---|
-| `cli.py` | `keel run <script> [--out DIR] [--wall-ms N] [--cpu-ms N] [--mem-mb N]`；`status` / `plan`；`manifest <tests_dir> [--out FILE]`；`evidence <script> [...]`（M3）；`run` 退出码透传（信号退出为 128+signal），`evidence` 退出码 0/1/2/3 |
+| `cli.py` | `keel run <script> [--out DIR] [--wall-ms N] [--cpu-ms N] [--mem-mb N]`；`status` / `plan`；`manifest <tests_dir> [--out FILE]`；`evidence <script> [...]`（M3）；`agent <script> [--mode advisory|pr|auto] [--proposal FILE] [--out DIR] [--tests DIR]`（M4）；`run` 退出码透传（信号退出为 128+signal），`evidence` 退出码 0/1/2/3，`agent` 退出码 0/1/2 |
 | `policy.py` | `Policy` 默认策略（无网络、工作区只读、墙钟/CPU/内存配额、top_n）；管理员覆盖只改配额；非法组合在启动前拒绝 |
 | `sandbox.py` | 构造沙箱命令：macOS `sandbox-exec` + 默认拒绝 SBPL（`partial`）；Linux `bwrap`（`full`，命令构造已实现、待实机验证）；无后端时 `none` + 警告；SBPL 字符串转义 |
 | `runner.py` | 创建本次可写临时目录；以 `python -B -m keel._bootstrap <entry>` 在沙箱内启动；`RLIMIT_CPU` 限制 CPU；父进程轮询墙钟与 `ps` RSS，超限 `SIGKILL` 进程组；`os.wait4` 取 rusage；读 profile、计算 `trace_digest`、写记录/报告/摘要 |
@@ -88,23 +88,30 @@ M1 不修改用户代码、不做自动加速、不调用 Agent、不提供网�
 | `evidence.py` 测试保护 | `snapshot_tests`（递归 sha256 非缓存文件，相对 posix 路径）、`write_test_manifest`/`load_test_manifest`（schema `keel.m3.test-manifest.v1`）、`check_protection`（modified/missing/added；修改或缺失即 `protected=false`）；`keel manifest TESTS_DIR [--out FILE]` |
 | `evidence.py` 测试运行 | `discover_test_files`；`wants_pytest`/`pytest_available`/`choose_runner`（有 pytest 标记且已安装才用 pytest，否则 unittest）；`parse_unittest_output`/`parse_pytest_output`；`run_test_suite` 在沙箱子进程运行（禁 pyc、仅临时目录可写、超时杀进程组）；清单被改/删时直接 `rejected` 不运行；新增测试记 `added_tests` |
 | `evidence.py` 评估编排 | `run_kernel_evaluation`/`run_patch_evaluation` 通过 `_run_eval_child` 在沙箱内启动 `_evidence_child.py`（JSON 配置/结果传入传出，父进程不加载用户代码）；子进程出错记 `error` 证据（判 `insufficient_evidence` 而非误判 `fail`） |
-| `_evidence_child.py` | `runpy` 加载基线/候选函数并校验定义文件与起始行；`kernel`：3 组确定性随机差分（解释路径 vs 内核）+ 12 组 fuzz（长度 0/1/2/3/7/31 + 6 种值模式）+ 5 组守卫正反例（float64 合法；float32/形状/非连续/list 拒绝并记原因）+ 同机 7 次交替中位基准（内核 4 次批量计时，阈值 1.2x）+ 9 次独立手动基准（新数组、内核 8 次批量，相对误差 ≤15%）；`patch`：基线 vs 候选同样差分/fuzz，基准 `not_applicable` |
+| `_evidence_child.py` | `runpy` 加载基线/候选函数并校验定义文件与起始行；`kernel`：3 组确定性随机差分（解释路径 vs 内核）+ 12 组 fuzz（长度 0/1/2/3/7/31 + 6 种值模式）+ 5 组守卫正反例（float64 合法；float32/形状/非连续/list 拒绝并记原因）+ 同机 7 次交替中位基准（内核 4 次批量计时，阈值 1.2x）+ 独立手动基准（新数组、9 次、内核 8 次批量，相对误差 ≤15%）；主/手动两通道按轮交错采样（D021/F015），避免共享机器负载漂移造成误判；`patch`：基线 vs 候选同样差分/fuzz，基准 `not_applicable` |
 | `evidence.py` 判决与渲染 | `compute_verdict`（硬失败 → `fail`；否则缺失/未完成 → `insufficient_evidence`；全通过 → `pass`）、`make_bundle`（`keel.m3.evidence.v1`，确定性 `bundle_id`）、`render_markdown`（摘要表 + Tests/Differential/Fuzz/Benchmark/Fallback/Reasons） |
 | `evidence.build_evidence` + CLI | `keel evidence SCRIPT [--out DIR] [--tests DIR] [--test-manifest FILE] [--kernel FILE | --candidate FILE] [--function NAME] [--line N] [--shapes JSON] [--cache-dir DIR] [--bench-reps N] [--manual-reps N] [--threshold X] [--seed N]`；未给候选时按 code hash + 硬件/平台从缓存取已验证内核计划；写出 `evidence.json` + `evidence.md` 并打印 markdown；退出码 `pass=0 / fail=1 / 用法或输入错误=2 / insufficient_evidence=3` |
 
 证据语义：测试保护清单中文件被修改或删除 → 测试检查 `rejected`、`protected=false`、不计入通过数且文件名进入 reasons（不参与判定）；只有全部硬检查通过才 `pass`。证据层不修改用户源码、不进入热路径、不调用 LLM。
 
-### 2.4 Agent 层（M4，可选，规划）
+### 2.4 Agent 层（M4 已实现，`agent.py`）
 
-- 输入：优化报告、verdict、失败样例、代码差异；
-- 输出：诊断说明、补丁分支、PR、补充测试、基准结果；
-- 权限三档：
-  - `advisory`：只写报告，不改任何文件；
-  - `pr`（默认）：在隔离分支/沙箱改，开 PR 待人审；
-  - `auto`（显式授权）：仅白名单低风险变换自动合入，走灰度与一键回滚。
-- 禁止：修改测试/期望值/策略来让结果变绿；改动工作区未提交内容；绕过证据直接合入。
+| 阶段/函数 | 职责 |
+|---|---|
+| `diagnose(record, bundle=, source_text=, agent_notes=)` | RunRecord（+ 可选 EvidenceBundle）→ 可读 markdown：基线运行状态/退出/耗时、异常、热点函数与文件:行号/占比、优化状态/后端/reason/加速比/阈值、运行时 `kernel_calls`/`fallback_calls` 与逐原因计数、证据 verdict/bundle_id/各检查状态、相关代码片段（从热点函数起始处取，不修改代码）、可选 Agent notes |
+| `validate_proposal(proposal, workspace=, tests_dir=, entry=)` | 校验 schema `keel.m4.proposal.v1`（`summary`/`transform`/`changes[].{path,content}` 完整文件内容；可选 `diagnosis`/`evaluation.{function,line,shapes}`）；拒绝路径逃逸/绝对路径/反斜杠、`.git`/`.keel`、`policy.py`/`docs/PLAN.md`/`docs/DECISIONS.md`、测试清单文件、修改/删除已有测试（`protected test file cannot be modified or deleted: <path>`）、在 tests 目录外新增测试命名文件、空改动/无改动；允许在 tests 目录新增测试（`existed=false`）；返回规范化提案（`changes[].existed`） |
+| `check_whitelist(transform, before, after)` | 按实际前后文件内容验证，不信任标签；`WHITELIST_TRANSFORMS=("local-annotation","loop-invariant-hoist","pure-specialization-marker")`；`local-annotation`：仅给局部变量增加注解（AST 去注解后与基线等价且注解数增加；参数/返回注解或语义变化拒绝）；`pure-specialization-marker`：只在顶层 `def` 正上方增加 `# keel: specialize` 行且其他文本不变；`loop-invariant-hoist`：`var = <纯不变量表达式>` 紧跟 `for` 循环，提升后把循环体内该变量替换回表达式可与基线 AST 等价还原且确新增提升；未知变换拒绝 |
+| `run_agent(script, mode=, proposal=, out=, tests=)` | 工作流编排：基线运行（`runner.run_script`）→ 诊断；校验提案；`advisory` 不应用；`pr`/`auto` 检查 git 仓库/干净工作区/分支 → 从缓存计划或 `evaluation` 推导 function/line/shapes → 快照测试清单 → `git worktree add -b keel/agent-<ts>-<token>` 隔离应用完整文件 → `evidence.build_evidence` 补丁候选（基线 vs 候选差分/fuzz + 测试保护）→ verdict `pass` 才在 worktree 提交，写 `pr.json`/`pr.md`；`auto` 仅单个入口脚本改动 + 白名单通过 + 干净工作区 head 未变才 `--no-ff` 合并并记录 `git revert -m 1 <merge>` 回滚；否则 `fallback_pr`；证据非 `pass` → 删除 worktree/分支、`blocked` 无 PR；拒绝 → `rejected`；所有事件写 `audit.jsonl` |
+| `load_proposal` / `ProposalRejected` / `render_summary` | 读取提案 JSON（非法 JSON/缺失 → `ProposalRejected`）；拒绝异常；单行终端摘要 |
 
-### 2.5 Skill（`skills/`，M4 起）
+权限三档（`--mode`）：
+- `advisory`：只运行基线并产出诊断；有提案时校验并记录 `proposal_validated`/`proposal_not_applied`（被保护提案仍拒绝），不应用、不建分支、不写证据/PR；
+- `pr`（默认）：仅在隔离分支/worktree 应用并评估；证据通过才提交并产出带证据包的本地 PR 记录，等人审；不合并主分支；
+- `auto`（显式授权）：在 `pr` 基础上，只对“单个入口脚本改动 + 实际内容通过白名单 + 证据 pass + 工作区仍干净且未移动”执行真实 merge 并记录回滚；任何不满足回退 `fallback_pr`（保留 PR 分支与证据，不合并）。
+
+禁止：修改测试/期望值/策略来让结果变绿；改动工作区未提交内容；绕过证据直接合入；LLM 进入热路径。外部编码 Agent 只读诊断、写提案 JSON，不直接编辑用户源码。
+
+### 2.5 Skill（`skills/keel/SKILL.md`，M4 已实现）
 
 给编码 Agent（Claude Code / Trae 等）的说明书：怎么运行 `keel run`、怎么读报告、哪些改动可以提、怎么跑证据、什么时候必须找人。**Skill 只是入口，不是产品本体**。
 
@@ -265,7 +272,21 @@ M1 不修改用户代码、不做自动加速、不调用 Agent、不提供网�
 - CLI 的 `--wall-ms/--cpu-ms/--mem-mb` 是管理员/平台配额覆盖；覆盖值仍须为正整数；没有网络/只读升级 UI（M1 不做）；
 - 默认配额来自 `Policy()`，记录在 `RunRecord.quota`，实际用量在 `quota_used`。
 
-## 4. 运行时序（M1 + M2 实际）
+### 3.4 Agent 产物（M4 已实现，`keel.m4.agent.v1` / `keel.m4.pr.v1` / `keel.m4.proposal.v1`）
+
+`keel agent <script>` 在 `--out DIR` 写出（先清理上次同名产物再写入本次）：
+
+- `agent.json`（schema `keel.m4.agent.v1`）：`status`（`report_only` | `pr_ready` | `merged` | `fallback_pr` | `blocked` | `rejected`）、`mode` 与 `mode_effective`（`advisory`/`pr`/`auto`）、`script`/`workspace`/`out`、`exit_code`、`reasons`、`diagnosis_path`、`audit_log`、`run`（基线 run_id/out/record/report 路径）、`evidence`（`bundle_id`/`verdict`/`path`/`markdown_path`/`reasons` 或 null）、`branch`/`base_branch`/`base_commit`/`head_commit`/`merge_commit`、`pr`（`json`/`markdown` 路径或 null）、`changed_files`、`transform`、`summary`、`whitelist`（`eligible`/`transform`/`reason`）、`rollback`（`strategy`/`command`/`base_commit`/`merge_commit`）。
+- `diagnosis.md`：可读诊断（含证据摘要与相关代码片段；有提案时含 Agent notes）。
+- `evidence.json` / `evidence.md`（`keel.m3.evidence.v1`）：补丁候选的证据包；`baseline.entry` 保持仓库相对入口名（通过 `build_evidence(baseline_entry=...)`），`candidate.kind="patch"`、`patch_sha` 为候选文件哈希、`checks.bench.status="not_applicable"`；仅证据评估后（或评估失败）存在。
+- `pr.json` / `pr.md`（schema `keel.m4.pr.v1`）：`title`、`status`、`summary`、`branch`/`base_branch`/`base_commit`/`head_commit`/`merge_commit`、`merged`、`changed_files`、`transform`、`whitelist`、`diagnosis_path`、`evidence`、`audit_log`、`rollback`、`reasons`；`pr.md` 引用证据包 markdown、诊断与回滚命令。仅在证据 `pass` 时生成。
+- `test-manifest.json`（`keel.m3.test-manifest.v1`）：校验通过后、建分支前对 `--tests`（默认 `<script_dir>/tests`）拍的测试哈希清单；用于证据评估时保护已有测试。
+- `audit.jsonl`：每行带 `ts`（UTC ISO）、`event`；事件序列覆盖 `agent_started`、`baseline_run`、`proposal_validated` / `proposal_rejected`、`proposal_not_applied`、`whitelist_checked`、`branch_created`、`changes_applied`、`evidence_built` / `evidence_error`、`proposal_blocked` / `commit_created`、`auto_merged` / `auto_fallback`、`pr_created`、`agent_finished`、`report_only`、`baseline_failed` 等，拒绝/阻断均写入原因。
+- `run/`：基线运行的 `runs.jsonl`、`report.md`、`profile.json`。
+
+`keel.m4.proposal.v1` 提案 JSON：`{"schema","summary","transform","diagnosis"?: str,"changes":[{"path","content"}],"evaluation"?: {"function","line","shapes"}}`；`changes[].content` 是完整文件内容（非 diff）。`auto` 白名单校验用实际 before/after 文本做 AST/行级等价验证，不信任 `transform` 标签。
+
+## 4. 运行时序（M1 + M2 + M3 + M4 实际）
 
 ```text
 keel run examples/hello_hotloop.py --out DIR
@@ -326,9 +347,41 @@ keel evidence examples/hello_hotloop.py --tests DIR [--test-manifest FILE]
   └─ 退出码：0 pass / 1 fail / 2 用法或输入错误 / 3 insufficient_evidence
 ```
 
-离线可完整运行：无网络依赖、无 LLM 调用、无租户/云端请求；准备阶段仅调用本机 C 编译器（失败自动降级为只报告 + 解释执行）。证据评估只读脚本、测试与缓存，不修改用户源码。
+### 4.2 `keel agent` 时序（M4 实际）
 
-## 5. 仓库结构（M1 + M2 + M3 实际）
+```text
+keel agent SCRIPT [--mode advisory|pr|auto] [--proposal FILE] [--out DIR] [--tests DIR]
+  │
+  ├─ CLI：脚本不存在 / 非法 mode → stderr + 退出 2；默认 mode=pr、tests=<script_dir>/tests
+  ├─ run_agent（workspace=cwd）：
+  │    - 清理 out 下旧产物，写 audit.jsonl 首事件 agent_started
+  │    - runner.run_script 基线运行（沙箱+配额+优化）→ run/；record.status != ok → blocked/report_only（退出 1）
+  │    - 诊断 = diagnose(record, source_text=基线脚本)
+  │    - 无提案 → report_only（退出 0，reasons 含 no proposal）
+  │    - 有提案：load_proposal → validate_proposal（保护测试/策略/路径/空改动）
+  │        ├─ 拒绝 → 审计 proposal_rejected + agent.json status=rejected（退出 1），工作区不动
+  │        ├─ advisory → proposal_not_applied + status=report_only，不应用/不建分支/无证据
+  │        └─ pr/auto：要求 git 仓库、干净已跟踪工作区、非 detached HEAD；
+  │           推导 evaluation（提案字段或缓存计划，缺则拒绝）→ check_whitelist 记录 whitelist_checked
+  │           → 快照 tests 写 test-manifest.json
+  │           → 临时目录 git worktree add -b keel/agent-<ts>-<token> <base_commit>
+  │           → 在 worktree 写入完整文件（原工作区不动）
+  │           → evidence.build_evidence(候选=worktree 脚本, tests=worktree tests, manifest)
+  │              写出 evidence.json/evidence.md；verdict != pass → 删除 worktree+分支
+  │              审计 proposal_blocked，status=blocked（退出 1），无 PR
+  │           → 证据 pass：worktree 内 git add -A + commit（分支 head）
+  │              · pr：status=pr_ready，保留分支，写 pr.json/pr.md，退出 0
+  │              · auto：仅单个入口脚本改动且白名单通过且主工作区仍干净/未移动 HEAD
+  │                      → git merge --no-ff（真实 merge commit），记录 git revert -m 1 回滚
+  │                      → status=merged / mode_effective=auto
+  │                      否则 → status=fallback_pr / mode_effective=pr（保留分支与 PR，不合并）
+  │           → 审计 pr_created、agent_finished；移除临时 worktree；stdout 打印 diagnosis + 摘要
+  └─ 退出码：0 report_only/pr_ready/merged/fallback_pr；1 rejected/blocked；2 用法/输入错误
+```
+
+离线可完整运行：无网络依赖、无 LLM 调用、无租户/云端请求；准备阶段仅调用本机 C 编译器（失败自动降级为只报告 + 解释执行）。证据评估只读脚本、测试与缓存，不修改用户源码。Agent 层只在隔离 worktree 写提案文件，主工作区仅在 `auto` 白名单且证据通过后由 `git merge` 改变并留下回滚命令；不依赖网络 PR 服务。
+
+## 5. 仓库结构（M1 + M2 + M3 + M4 实际）
 
 ```text
 keel/
@@ -337,7 +390,7 @@ keel/
 ├── python/
 │   ├── pyproject.toml        # 核心仅标准库；optimize 可选依赖 numpy
 │   └── src/keel/
-│       ├── cli.py            # status / plan / run
+│       ├── cli.py            # status / plan / run / evidence / manifest / agent
 │       ├── policy.py         # Policy 默认值与管理员配额覆盖
 │       ├── sandbox.py        # macOS sandbox-exec / Linux bwrap / none
 │       ├── runner.py         # 启动、监控、配额、缓存查询、优化编排、记录、报告
@@ -352,11 +405,12 @@ keel/
 │       ├── optflow.py        # 冷/热运行优化编排（父进程不执行用户代码）
 │       ├── evidence.py       # M3：测试保护/运行、评估编排、判决、EvidenceBundle/markdown
 │       ├── _evidence_child.py# M3：沙箱评估子进程（差分/fuzz/守卫/基准/手动校验）
+│       ├── agent.py          # M4：诊断、提案校验、白名单验证、隔离 worktree PR/auto 工作流、审计
 │       └── __main__.py
-├── tests/                    # 标准库 unittest（73 条）+ fixtures
+├── tests/                    # 标准库 unittest（102 条）+ fixtures；agent_helpers.py 临时 git 仓库夹具
 ├── examples/                 # hello_hotloop.py（热点/加速验收，numpy float64）、infinite_loop.py（配额验收）
 ├── runtime/                  # Go daemon 占位（D016：M2 评估后不抽离）
-├── skills/                   # Agent Skill 占位（M4）
+├── skills/                   # keel/SKILL.md（M4 编码 Agent 入口说明书）+ README.md
 ├── task_plan.md / findings.md / progress.md   # 执行工作记忆与实测证据
 └── .venv/                    # 本地开发 venv（gitignore）
 ```
@@ -368,6 +422,7 @@ keel/
 - 核心 runner 只用 Python 标准库；M2 优化需要 C 编译器（`cc`/clang/`KEEL_CC`）与可选 `numpy`（`optimize` extra），缺失时自动降级为“只报告 + 解释执行”并记录原因（D014）。
 - macOS 27 上不能调低 `RLIMIT_AS`/`RLIMIT_DATA`（F002），内存配额用父进程 RSS 轮询；CPU 用 `RLIMIT_CPU`；墙钟用父进程计时 + 进程组 `SIGKILL`。
 - 原生后端只覆盖受限数值归约 MVP；缓存 key 含 `code_hash/shape/pattern/hardware/platform`，删除条目或环境变化自动重建（D017）。
-- M3 证据层：测试/评估均在独立沙箱子进程执行；测试保护以 `keel manifest` 哈希清单为准；差分/fuzz 当前仅 1-D 形状、固定 12 组 fuzz + 5 组守卫；基准用交替重复中位数（离群处理）并另跑独立手动通道，误差超 15% 即失败；未安装 pytest 时自动用 unittest；pytest 与 Linux bwrap 路径待实机验证（D018/F012）。
-- 核心 runner 与 M3 证据层不引入新第三方依赖；pytest 仅作为已安装时的可选运行器。
+- M3 证据层：测试/评估均在独立沙箱子进程执行；测试保护以 `keel manifest` 哈希清单为准；差分/fuzz 当前仅 1-D 形状、固定 12 组 fuzz + 5 组守卫；基准用交替重复中位数（离群处理）并另跑同窗口交错的手动通道，误差超 15% 即失败；未安装 pytest 时自动用 unittest；pytest 与 Linux bwrap 路径待实机验证（D018/F012/D021）。
+- 核心 runner 与 M3/M4 层不引入新第三方依赖；pytest 仅作为已安装时的可选运行器；Agent 层只用标准库 + `git` 命令，不调用网络/LLM。
+- M4 Agent 层：“PR”是本地隔离分支 + `pr.json`/`pr.md` + 证据包/审计日志，不接网络托管平台；提案只能替换完整文件内容且必须改动入口脚本才可被差分评估；`auto` 白名单按实际内容做 AST/行级等价校验（`local-annotation`、`loop-invariant-hoist`、`pure-specialization-marker`），其余变换回退 PR；已有测试/测试清单/策略/越界路径/空改动/脏工作区拒绝；证据非 `pass` 阻断不建 PR（D020/F014）。
 - 网络与安装：PyPI 包名暂定 `keel-runtime`（发布前确认是否冲突），本地开发 `pip install -e python`。

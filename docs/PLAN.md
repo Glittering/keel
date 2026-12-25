@@ -1,6 +1,6 @@
 # Keel 规划
 
-> 状态（2026-12-25）：**M0 骨架完成（发布前事项待办）→ M1 安全运行与观察完成 → M2 自适应原生加速完成 → M3 自动证据与验收完成 → 下一步 M4**。
+> 状态（2026-12-25）：**M0 骨架完成（发布前事项待办）→ M1 安全运行与观察完成 → M2 自适应原生加速完成 → M3 自动证据与验收完成 → M4 Agent 闭环完成**。
 > 执行记录与测试证据见 `progress.md` / `findings.md`；测试代号见 `tests/`。
 
 ## 里程碑总览
@@ -11,7 +11,7 @@
 | M1 | 安全运行与观察 | `keel run` 沙箱 + 配额 + 运行记录 + 热点报告 | **完成**（26 条测试通过） |
 | M2 | 自适应原生加速 | 热点特化 → 原生内核 → 守卫 → 回退 → 缓存 → 基准 | **完成**（49 条测试通过） |
 | M3 | 自动证据与验收 | 测试套件接入、差分、fuzz、证据包与 verdict | **完成**（73 条测试通过） |
-| M4 | Agent 闭环 | 报告 → Agent 诊断/补丁/PR → 三档权限 → Skill | 未开始 |
+| M4 | Agent 闭环 | 报告 → Agent 诊断/补丁/PR → 三档权限 → Skill | **完成**（102 条测试通过） |
 | 以后 | 可选扩展 | C/Rust/Triton 后端、形式合同/证明插件、类型子集 DSL、自有 IR | — |
 
 ---
@@ -129,36 +129,54 @@
 4. [x] 报告中的加速比与手动基准误差在可接受范围（如 ±15%）：
    - 证据：`tests/test_evidence_evaluation.py::test_good_kernel_passes_differential_fuzz_guard_and_benchmark`（独立计时复测误差 ≤15%）；实测报告 111.67x vs 手动 116.80x，误差 4.39%（F012）。
 
-测试命令：`.venv/bin/python -m unittest discover -s tests -v`（73 条通过，约 16s）。
+测试命令：`.venv/bin/python -m unittest discover -s tests -v`（M3 完成时 73 条通过，约 16s；M4 完成后全量 102 条，含计时稳定性修正见 D021/F015）。
 
 **风险/局限**：
 - 差分/fuzz 输入生成当前仅支持 1-D 形状；更高维候选会得到评估错误并判 `insufficient_evidence`，不误判 `fail`。
 - fuzz 是固定 12 组有限组合（边界长度 + 值模式）+ 5 组守卫正反例，不是覆盖率门禁。
 - 测试保护只覆盖显式测试目录内的文件（清单哈希）；目录外配置/依赖改动不在保护范围。
 - 当前环境未安装 pytest：pytest 输出解析与运行器选择仅以合成输出 + mock 验证，未实机执行；Linux bwrap 沙箱同样待实机验证。
+- 共享机器负载漂移：M3 基准的主/手动通道已改为按轮交错采样（D021/F015），15% 手动误差与 1.2x 阈值未变；极端负载（load avg >5）下跨进程独立计时仍可能有噪声，相关测试用配对差中位数与有界重试（F015）。
 - 内核候选会启动测试与评估两个沙箱子进程；CLI 实测约 0.5s/次（含 7 次基准 + 9 次手动校验），不追求极低延迟，热路径不受影响。
 
 ---
 
-## M4：Agent 闭环
+## M4：Agent 闭环（完成，2026-12-25）
 
 **目标**：Agent 读报告，提出补丁/优化，按权限模式走审核；人只在需要决策时出现。
 
-范围（做）：
-- 诊断/补丁提示与工具：Agent 拿到报告、verdict、相关代码片段；
-- 三种模式：`advisory`（只报告）、`pr`（默认，开 PR/分支等人审）、`auto`（白名单低风险自动合 + 可回滚）；
-- 白名单示例：加本地注解、循环不变量外提、独立纯函数的 Numba 特化标记；
-- 禁止改测试/期望值/策略；所有 Agent 产物带证据包与审计日志；
-- Skill：`skills/keel/SKILL.md`，教编码 Agent 运行、读报告、提 PR。
+范围（全部完成）：
+- [x] 诊断/补丁提示与工具：`keel agent SCRIPT` 先跑基线并产出可读诊断（热点函数/文件行号、优化状态/后端/加速比、运行时回退原因、异常、证据摘要、相关代码片段），Agent 拿到诊断、verdict 与片段后提交结构化提案 `keel.m4.proposal.v1`（完整新文件内容 + 可选 evaluation）；LLM 始终在运行时之外；
+- [x] 三种模式：`advisory`（只报告，校验提案但不应用/不建分支）、`pr`（默认，隔离 `git worktree` + 新分支 `keel/agent-*` 应用改动 → 证据通过才提交并产出带证据包的本地 PR 记录 `pr.json`/`pr.md`）、`auto`（白名单低风险变换 + 证据通过才 `--no-ff` 合并，记录 `git revert -m 1` 回滚命令；越界或合并失败回退 `fallback_pr`）；
+- [x] 白名单示例（按实际 before/after AST/diff 验证，不信任标签）：`local-annotation`（只加局部变量注解）、`loop-invariant-hoist`（纯循环不变量提升并反向还原与基线 AST 等价）、`pure-specialization-marker`（只在顶层 `def` 正上方加 `# keel: specialize` 标记）。仅单个入口脚本改动且命中白名单才可 `auto` 合并；
+- [x] 禁止改测试/期望值/策略：提案修改已有测试文件、测试清单、`policy.py`、`.git/.keel`、越界路径或空改动一律拒绝（退出码 1）并把原因写入 `audit.jsonl`；允许在 `tests/` 下新增补充测试（计入 `added_tests`），但这会使 `auto` 越界回退 PR；脏工作区/非 git 仓库/detached HEAD 拒绝不改动；
+- [x] 所有 Agent 产物带证据包与审计日志：`agent.json`/`diagnosis.md`/`evidence.json`/`evidence.md`/`pr.json`/`pr.md`/`test-manifest.json`/`audit.jsonl`；证据未 `pass` 不提交、不开 PR、不合并并删除临时 worktree/分支（`blocked`）；
+- [x] Skill：`skills/keel/SKILL.md` 教编码 Agent 运行、读报告、写提案、权限模式、安全红线与何时找人；`skills/README.md` 索引。
 
-不做：让 LLM 进执行热路径；无人值守自动改核心逻辑/公共 API/数据布局/并发代码。
+不做（保持）：让 LLM 进执行热路径；无人值守自动改核心逻辑/公共 API/数据布局/并发代码；网络 PR 服务。
 
 **验收**：
-1. 运行 `keel run` → Agent 产出可读诊断，并生成一个带证据包的 PR；
-2. 任何模式下 Agent 不会静默修改工作区（`git status` 干净或仅分支改动）；
-3. 尝试改测试时被拒绝并记录原因；
-4. `auto` 模式只接受白名单变换，越界即回退到 PR 模式；
-5. 无 Agent/无网络环境下 M1–M3 功能不受影响。
+1. [x] 运行 `keel run` → Agent 产出可读诊断，并生成一个带证据包的 PR：
+   - 证据：`tests/test_agent_core.py::DiagnosisTests`（2 条：热点/优化/回退/证据/片段/异常）；`tests/test_agent_workspace.py::test_pr_mode_creates_branch_pr_artifacts_evidence_and_audit`（`diagnosis.md` 含 `dot` 与代码片段；`pr.json`/`pr.md` 引用 `evidence.json` 的 `bundle_id` 与 `pass`）；实测 `pr_ready`、bundle `e_1490e5effe2b`、tests 2/2、diff/fuzz `pass`、bench `not_applicable`（F014）。
+2. [x] 任何模式下 Agent 不会静默修改工作区（`git status` 干净或仅分支改动）：
+   - 证据：`tests/test_agent_workspace.py` 三条（`pr` 后 `main` 未动、干净、源码未改，改动只在 `keel/agent-*` 分支；`advisory` 与无提案不改动）；`tests/test_agent_auto.py::test_auto_with_out_of_scope_change_falls_back_to_pr`（回退 PR 不改 `main`）；实测 `pr` 后 `git status` 为空、`main` 源码未变（F014）。
+3. [x] 尝试改测试时被拒绝并记录原因：
+   - 证据：`tests/test_agent_core.py::test_modifying_existing_test_is_rejected_with_reason`；`tests/test_agent_workspace.py::test_proposal_modifying_existing_test_is_rejected_and_audited`（`rejected`、原因含路径与 `protected`、审计 `proposal_rejected`、无分支/无证据/无 PR、测试文件未变）；`tests/test_agent_cli_skill.py::test_advisory_rejects_test_modification_and_records_reason`；实测拒绝原因为 `protected test file cannot be modified or deleted: tests/test_sample.py`（F014）。
+4. [x] `auto` 模式只接受白名单变换，越界即回退到 PR 模式：
+   - 证据：`tests/test_agent_core.py::WhitelistTests`（3 条白名单通过 + 语义变化/错误使用/未知变换拒绝）；`tests/test_agent_auto.py::test_auto_merges_whitelisted_passing_change_and_records_rollback`（真实 merge commit、`git revert -m 1` 回滚实测生效）、`test_auto_accepts_pure_specialization_marker_whitelist`、`test_auto_with_out_of_scope_change_falls_back_to_pr`（标签声称 `loop-invariant-hoist` 但实际不是 → `fallback_pr`、不合并、保留 PR 分支）；`tests/test_agent_cli_skill.py::test_auto_falls_back_to_pr_when_proposal_adds_new_test`；实测越界原因 `auto-merge fallback: whitelist rejected: loop-invariant-hoist did not add a hoisted invariant assignment`（F014）。
+5. [x] 无 Agent/无网络环境下 M1–M3 功能不受影响：
+   - 证据：`agent.py` 仅标准库、无网络/LLM 调用；M1–M3 代码路径未依赖 `agent`；全量 102 条测试全部通过（含原 73 条 M1–M3 测试、M4 新增 28 条与计时稳定性修正 1 条，均不依赖外部网络）；`skills/keel/SKILL.md` 本身不进入运行时。
+
+测试命令：`.venv/bin/python -m unittest discover -s tests -v`（**102 条通过**，约 38–62s，随共享机器负载变化；新增 M4 测试 28 条：13 core + 5 workspace + 4 auto + 6 CLI/Skill；另加 1 条 D021 交错采样测试）。
+
+**风险/局限**：
+- “PR”是本地隔离分支 + `pr.json`/`pr.md` 记录与证据包，不调用网络托管平台（本仓库无 remote、`gh` 也未接入）；接 GitHub/GitLab 托管 PR 属于部署集成，不在离线核心内。
+- 提案只能完整替换文件内容（`changes[].content` 为完整文件）；证据差分仅针对入口脚本的函数，因此提案必须改动入口脚本，其他文件可作为补充改动一起进分支但不在差分覆盖内。
+- `auto` 白名单是保守的结构验证（AST 等价/标记位置），不是对所有语义优化的完备证明；不认识的变换一律只能走 PR。
+- `keel agent` 的评估需要缓存计划（`keel run` 预跑）或提案显式 `evaluation`（function/line/shapes）；无缓存且未给时拒绝并提示先 `keel run`。
+- 测试保护仅覆盖 `--tests` 目录下的已有测试文件；目录外新增测试文件若命名像测试会在 `validate_proposal` 被拒绝，但目录外非测试文件仍可进入 PR 分支（需人审）。
+- 脏工作区/未提交改动、非 git 仓库、detached HEAD 会在 `pr`/`auto` 下拒绝提案（先提交/切换分支）；`advisory` 仍只读诊断。
+- 沙箱范围/局限同 M1–M3（macOS `partial`、Linux bwrap 待实机验证、pytest 待实机验证）。
 
 ---
 

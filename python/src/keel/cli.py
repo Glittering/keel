@@ -13,7 +13,7 @@ from . import evidence
 from .policy import Policy
 from .runner import run_script
 
-STAGE = "M3 (automatic evidence & acceptance) — complete; next: M4"
+STAGE = "M4 (Agent loop) — complete; next: post-M4 (release preparation)"
 
 DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "DECISIONS.md"]
 
@@ -39,6 +39,7 @@ def cmd_status(_: argparse.Namespace) -> int:
     print("run: `keel run <script.py> [--out DIR]`")
     print("evidence: `keel evidence <script.py> --tests DIR [--test-manifest FILE] [--kernel FILE | --candidate FILE] [--out DIR]`")
     print("manifest: `keel manifest <tests_dir> [--out FILE]`")
+    print("agent: `keel agent <script.py> [--mode advisory|pr|auto] [--proposal FILE] [--out DIR] [--tests DIR]`")
     return 0
 
 

@@ -150,3 +150,32 @@
   3. 仅把采样改为交替 5+5 的 wall 中位数在持续压测下仍失败 2/10（尖峰落在不同侧）；改用 CPU 时间中位数后单测连续 10/10 通过、全量 4/4 轮通过（73/73）。
 - **决定**：`test_overall_warm_run_not_slower_than_baseline` 改为交替执行 5 次冷基线（各自独立缓存目录，`prepared`）与 5 次热缓存（`applied`），比较两者 `quota_used.cpu_ms` 中位数，仍要求 `warm <= baseline`（不放宽阈值、不改产品代码/验收语义）。wall 数据仍写入运行记录与报告；本决定只修正测试对共享机器调度噪声的敏感性。
 - **代价/边界**：CPU 时间不反映纯阻塞等待（本验收为纯 CPU 数值循环，适用）；测试运行时间略增（5+5 次子进程）；如未来机器长期高负载，全量套件耗时随负载变化，但该测试不再因调度尖峰翻转。
+
+## D020：M4 Agent 闭环——外部 Agent 结构化提案、确定性安全门、隔离 worktree 证据、本地 PR 与白名单 auto 合并
+
+- **背景**：`docs/PLAN.md` M4 要求 Agent 读报告/verdict/代码片段 → 诊断/补丁/PR，三档权限（`advisory`/`pr` 默认/`auto` 白名单低风险自动合 + 回滚），禁止改测试/期望值/策略，所有产物带证据包与审计日志，并交付 `skills/keel/SKILL.md`；验收要求 PR 带证据包、任何模式不静默改工作区、改测试被拒并记录原因、越界即回退 PR、无 Agent/网络时 M1–M3 不受影响。
+- **决定**：
+  1. **LLM 在运行时之外**：`agent.py` 只用标准库，不调用网络/LLM。外部编码 Agent 读 `diagnosis.md`/`evidence.md` 后提交提案 JSON（`keel.m4.proposal.v1`：`summary`/`transform`/`changes[].{path,content 完整文件}`，可选 `diagnosis`、`evaluation.{function,line,shapes}`）。`keel agent` 先基线运行并输出可读诊断（热点函数/文件:行号、优化状态/后端/加速比、运行时回退原因、异常、证据摘要、相关代码片段）。
+  2. **确定性安全门**：`validate_proposal` 在任何 git 操作前拒绝非 schema、路径逃逸/绝对路径/反斜杠、`.git`/`.keel`、`policy.py`/`docs/PLAN.md`/`docs/DECISIONS.md`、测试清单文件、修改或删除 `--tests` 目录已有测试（报 `protected test file ...`）、tests 目录外新增测试命名文件、空改动；允许在 tests 目录新增补充测试（记入 `added_tests`）。拒绝 → `status=rejected`、退出 1、写 `audit.jsonl`，工作区零改动。
+  3. **隔离分支与证据绑定 PR**：`pr`/`auto` 要求 git 仓库、干净已跟踪工作区、非 detached HEAD、缓存计划或提案 `evaluation` 可给出 `function/line/shapes`；在临时目录 `git worktree add -b keel/agent-<ts>-<token> <base_commit>` 中写入完整文件，对 `--tests`（默认 `<script_dir>/tests`）拍测试清单，调用 `evidence.build_evidence(baseline_entry=script_rel, candidate_path=worktree/script, tests_dir=worktree tests, test_manifest=...)` 生成补丁候选证据包（基线 vs 候选 3 组差分 + 12 组 fuzz + 测试保护；基准 `not_applicable`）。`evidence.build_evidence` 新增可选 `baseline_entry` 以在基线快照评估时保留仓库相对入口名。
+  4. **只有证据 `pass` 才提交/开 PR**：在 worktree 内 `git add -A` + commit（分支 `keel/agent-*`），写 `pr.json`/`pr.md`（schema `keel.m4.pr.v1`，附 `bundle_id`/verdict/证据路径、白名单结果、回滚信息），主工作区保持原分支原样；证据 `fail`/`insufficient_evidence`/评估异常 → 删除 worktree 与分支、`status=blocked`、退出 1、不写 PR、保留 `evidence.json`/`evidence.md` 与审计 `proposal_blocked`。
+  5. **`auto` 白名单按实际内容验证**：`check_whitelist(transform, before, after)` 不信任标签：`local-annotation` 仅允许局部变量类型注解（AST 去注解后与基线等价且注解增加）；`loop-invariant-hoist` 仅允许纯不变量赋值提升到 `for` 前且反向替换还原与基线 AST 等价；`pure-specialization-marker` 仅允许在顶层 `def` 正上方新增 `# keel: specialize` 行；未知变换拒绝。`auto` 只有“单个入口脚本改动 + 白名单通过 + 证据 `pass` + 工作区仍干净且 HEAD 未移动”才 `git merge --no-ff` 生成真实 merge commit 并记录 `git revert -m 1 <merge> --no-edit` 回滚；其他情况（含新增测试文件、标签与实际不符、合并失败）→ `status=fallback_pr`、`mode_effective=pr`、保留 PR 分支与证据、不合并、退出 0，审计 `auto_fallback`。
+  6. **`advisory` 与无提案**：`advisory` 校验提案并审计（被保护提案仍 `rejected` 退出 1），但不应用/不建分支/不写证据 PR，`status=report_only`；无提案时任何模式都只跑基线输出诊断（`mode_effective=advisory`、`status=report_only`、reasons 含 no proposal、退出 0）。
+  7. **产物与审计**：`agent.json`（`keel.m4.agent.v1`）、`diagnosis.md`、`evidence.json`/`evidence.md`、`pr.json`/`pr.md`、`test-manifest.json`（`keel.m3.test-manifest.v1`）、`audit.jsonl`（每事件带 UTC `ts`）、`run/`。CLI 退出码：0 仅报告/PR 就绪/已合并/回退 PR；1 `rejected`/`blocked`；2 用法/输入错误（脚本不存在、非法 mode 等）。
+  8. **Skill 与版本**：新增 `skills/keel/SKILL.md`（运行/读报告/提案 schema/模式/白名单/红线/产物/何时找人）与 `skills/README.md` 索引；版本 0.3.0 → **0.4.0**；`keel status` 标记 M4 完成并列出 `agent` 用法。
+- **代价/边界**：PR 是本地分支 + 记录/证据，不接 GitHub/GitLab 托管（仓库无 remote，`gh` 未接入；离线可完整验证）；提案必须改动入口脚本才进入差分评估，其他文件只随分支进 PR；白名单是保守的结构等价验证而非任意语义优化证明；`keel agent` 评估依赖 `keel run` 预热缓存或显式 `evaluation`；脏工作区/非 git/detached HEAD 下 `pr`/`auto` 拒绝而非冒险 stash/commit；测试保护只覆盖 `--tests` 目录；`auto` 合并后保留 `keel/agent-*` 分支供审/回滚。
+- **证据**：F014；`tests/test_agent_core.py`（13 条）、`tests/test_agent_workspace.py`（5 条）、`tests/test_agent_auto.py`（4 条）、`tests/test_agent_cli_skill.py`（6 条）；全量 **101/101 通过**（约 38s）。
+
+## D021：M3 计时验收抗共享机器负载漂移——bench/manual 交错采样、配对差中位数与有界重试
+
+- **背景**：M4 收尾全量回归（2026-12-25，共享 macOS 开发机 load avg ~4–5.2，后台 node/WindowServer 持续占用 CPU）暴露 M2/M3 计时验收测试在重载下偶发失败（F015）：M3 flow 的手动基准误差 16.48%–16.62% > 15%；M2 验收 #5 比较独立中位数时 warm 148.62ms > baseline 141.08ms；M3 跨进程“独立手动基准”检查与报告加速比偏差 16.58%–22.28%。根因是环境负载在前后两个测量阶段之间漂移，而非产品正确性/性能回归（同批运行输出/守卫/加速比均正常；空载/轻载下全部通过）。
+- **证据**（F015）：
+  1. 顺序双阶段模拟漂移（每次计时负载线性上升）：规范 `_benchmark` 主通道 108x vs 手动 128x，误差 15.625% → 有效内核被误判 `fail`；
+  2. 直接探测真实内核 ×10 次：7/9 次采样 1/10 失败（最大 15.9%）；11/13、15/15、21/21、31/31 在轻载窗口 0/10；
+  3. M2 失败样本配对差中位数为 −32.43ms（≤0），但两个独立中位数因单侧尖峰翻转（baseline median 141.08 vs warm 148.62）。
+- **决定**（不放宽任何产品阈值/验收语义；产品手动误差仍为 ≤15%，加速比阈值仍 1.2x，M2 仍要求 warm ≤ baseline）：
+  1. **产品** `_evidence_child._benchmark`：主通道与手动通道改为**按轮次交错采样**（每轮按 `reps`/`manual_reps` 是否到期执行，主/手动通道谁先测按轮次奇偶交替；通道内部 baseline/kernel 顺序仍交替；两通道保留各自独立输入数组、样本数、内核批量 4/8 与中位数计算）。这样环境负载漂移同时作用于两通道，减少误判 `fail`；`bench.reps`/`manual.reps` 字段不变。
+  2. **M2 验收 #5 测试**：冷基线/热缓存交替各测 7 次（顺序也按轮次奇偶交替），比较**相邻配对 CPU 时间差的中位数** ≤ 0（`statistics.median(warm_i - baseline_i) ≤ 0`），保持“热运行 CPU 时间不高于基线”的验收含义，避免独立中位数被单侧尖峰翻转。
+  3. **M3 测试**：`test_evidence_flow` 用 `--bench-reps 11 --manual-reps 13`、`test_evidence_evaluation` 配置 11/13；`test_good_kernel...` 的额外跨进程独立检查（产品自身 manual 仍每次严格断言 `within_tolerance`）在偏差 >15% 时**整对重测**最多 3 次，仍要求某次有效窗口内误差 ≤15%；独立计时自身从 9 次增至 15 次。`test_cli_manifest_and_passing_kernel_evidence` 不再存在跨阶段比较，直接断言产品的交错手动检查。
+- **代价/边界**：单次 `_benchmark` 采样仍为 O(reps) 次 Python 循环（每 rep 主/手动各一次基线 ~13ms + 内核 ~0.1ms），默认 7/9 不变；重载机器上测试耗时增加（有界重试最多 3 次，独立计时 15 次）；极端 load avg >5 时仍可能因持续漂移触发重测，但产品误判率已显著降低；本决定不改变报告格式、阈值或验收标准。
+- **验证**：新增 `test_benchmark_interleaves_main_and_manual_channels_under_load_drift` 先红（旧顺序实现 108x vs 128x，15.625% fail）后绿；三个计时测试连续 8/8 轮通过（load avg ~3.7，约 9.2s/轮）；全量 **102/102 通过** 连续 2 轮（46.8s、62.5s，load avg 3.1–3.7）；此前 101 条全量在 load avg 4.1–5.2 下 3 轮中 2 轮计时失败，修复后未再出现。
