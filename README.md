@@ -4,7 +4,7 @@
 
 写的时候是普通 Python；`keel build` 摸底并预编译，`keel run` 直接跑（自动命中内核）；不符合条件的自动退回纯 Python，结果永远一致。
 
-**状态（2026-12-25）：M6 字节码特化引擎完成（v0.12.0）** —— 主命令仍只有两条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）与 `keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）。除 M5 的 numpy 数值模式外，**普通 Python 的 list 循环（如 `for x in xs: total += x * x`）现在也会在 `keel build`/首次 `keel run` 时被字节码追踪、特化成原生 C 内核并缓存**，热启动直接命中缓存；M6-P1 已补齐 while/break/continue/if-else/min-max/索引循环/`range(len)`/`enumerate`/多返回/元组返回/嵌套循环等控制流（兼容 Python 3.13 与 3.14 字节码），并在生成 C 前执行 IR 优化 pass（常量折叠、复写传播、强度削减、LICM、可证明边界检查外提、DCE），优化内核实测无回退；**S7 容器特化**把 `list[dict]` 字段求和 / `list[tuple]` 解包自动编译成列式影子 SoA（实测业务函数 9.5x–34.1x，容器变更安全重打包）；**S8 向量化与并行**对大输入归约生成对齐/`restrict`/4-lane 向量化 C 并支持多核分片（相对 `clang -O3 -ffp-contract=off` 单线程 C 基准几何平均单线程 ~1.09x、多核 ~2.8x，`KEEL_PARALLEL=0` 可关并行，可用 `KEEL_PARALLEL_SHARDS` 调分片）；类型/元素/溢出不符时守卫自动回退纯 Python 并把原因写进报告。**S9 AI 字节码优化闭环**已完成：`keel build <script> --fix` 在字节码热点上把 trace + IR + `arg_spec` + 基准数据打包成提示词；无 `--agent-cmd` 时只写 `agent/prompt.md`（工作区零改动），加 `--agent-cmd "<命令>"` 则回收 `keel.m6.ai.v1` 候选包（IR pass 配置 / 新 C 内核 / 源码改写），经静态白名单 + 测试保护 + 沙箱差分/fuzz/基准证据门禁后采纳，多候选按实测加速比自动选最快，其余写 `not_selected` 原因；非白名单/不安全候选写 `candidate_rejected` 原因；内核候选只写缓存不改工作区（`ai_candidate`/`ai_context` + 审计事件），源码候选仍走 M4 证据与 PR/白名单合并。**S10 性能回归门禁与度量**（`keel bench`）已落地：5 类样例（纯数值 / `list[dict]` 业务 / 字符串 / 嵌套循环 / I/O 混合）+ 单线程 `clang -O3` C 参考，输出可复现 JSON 报告（几何平均加速比、编译覆盖率、回退率、冷/热启动、缓存命中），`--check bench/baseline.json` 与 `bench/run_ci.sh` 在加速回退、覆盖率下降、回退率升高、验证不一致或缓存失效时返回失败。完整计划与实现记录见 [docs/PLAN_M6.md](docs/PLAN_M6.md)；下一阶段规划见 [docs/PLAN_M7.md](docs/PLAN_M7.md)（M7 端到端可用性与性能补齐；S1–S5 已完成，S6 待实施）。对 M5 数值热点（numpy），`--fix` 仍生成原 M5 提示词并让 Agent 提案走「校验 → 隔离分支 → 证据 → PR/白名单合并」闭环（`--auto` 仅对白名单低风险改动自动合并并记录回滚；Keel 自身不联网、不内置模型）。可自动编译的写法覆盖索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
+**状态（2026-12-25）：M6 字节码特化引擎完成（v0.12.0）** —— 主命令为三条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）、`keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）与 `keel optimize`（多轮 AI 优化闭环：打包上下文给外部 Agent，逐轮验收候选，仅采用实测最快的内核并保留回滚命令）。除 M5 的 numpy 数值模式外，**普通 Python 的 list 循环（如 `for x in xs: total += x * x`）现在也会在 `keel build`/首次 `keel run` 时被字节码追踪、特化成原生 C 内核并缓存**，热启动直接命中缓存；M6-P1 已补齐 while/break/continue/if-else/min-max/索引循环/`range(len)`/`enumerate`/多返回/元组返回/嵌套循环等控制流（兼容 Python 3.13 与 3.14 字节码），并在生成 C 前执行 IR 优化 pass（常量折叠、复写传播、强度削减、LICM、可证明边界检查外提、DCE），优化内核实测无回退；**S7 容器特化**把 `list[dict]` 字段求和 / `list[tuple]` 解包自动编译成列式影子 SoA（实测业务函数 9.5x–34.1x，容器变更安全重打包）；**S8 向量化与并行**对大输入归约生成对齐/`restrict`/4-lane 向量化 C 并支持多核分片（相对 `clang -O3 -ffp-contract=off` 单线程 C 基准几何平均单线程 ~1.09x、多核 ~2.8x，`KEEL_PARALLEL=0` 可关并行，可用 `KEEL_PARALLEL_SHARDS` 调分片）；类型/元素/溢出不符时守卫自动回退纯 Python 并把原因写进报告。**S9 AI 字节码优化闭环**已完成：`keel build <script> --fix` 在字节码热点上把 trace + IR + `arg_spec` + 基准数据打包成提示词；无 `--agent-cmd` 时只写 `agent/prompt.md`（工作区零改动），加 `--agent-cmd "<命令>"` 则回收 `keel.m6.ai.v1` 候选包（IR pass 配置 / 新 C 内核 / 源码改写），经静态白名单 + 测试保护 + 沙箱差分/fuzz/基准证据门禁后采纳，多候选按实测加速比自动选最快，其余写 `not_selected` 原因；非白名单/不安全候选写 `candidate_rejected` 原因；内核候选只写缓存不改工作区（`ai_candidate`/`ai_context` + 审计事件），源码候选仍走 M4 证据与 PR/白名单合并。**S10 性能回归门禁与度量**（`keel bench`）已落地：5 类样例（纯数值 / `list[dict]` 业务 / 字符串 / 嵌套循环 / I/O 混合）+ 单线程 `clang -O3` C 参考，输出可复现 JSON 报告（几何平均加速比、编译覆盖率、回退率、冷/热启动、缓存命中），`--check bench/baseline.json` 与 `bench/run_ci.sh` 在加速回退、覆盖率下降、回退率升高、验证不一致或缓存失效时返回失败。完整计划与实现记录见 [docs/PLAN_M6.md](docs/PLAN_M6.md)；下一阶段规划见 [docs/PLAN_M7.md](docs/PLAN_M7.md)（M7 端到端可用性与性能补齐；S1–S6 已完成，S7 待实施）。对 M5 数值热点（numpy），`--fix` 仍生成原 M5 提示词并让 Agent 提案走「校验 → 隔离分支 → 证据 → PR/白名单合并」闭环（`--auto` 仅对白名单低风险改动自动合并并记录回滚；Keel 自身不联网、不内置模型）。可自动编译的写法覆盖索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
 
 ---
 
@@ -89,14 +89,22 @@ cat .keel-out/report.md     # 固定两栏：## 已加速 / ## 没加速（原�
 #    加 --auto 只对白名单低风险改动（local-annotation / loop-invariant-hoist / pure-specialization-marker）自动合并并给回滚命令
 #    没给 --agent-cmd 时只写 .keel-out/agent/prompt.md，不改工作区任何文件
 
-# 5) 性能回归门禁（CI / 优化前后对比）：跑 5 类样例并对照基线，失败退出码 1
+# 5) 一条命令让 AI 多轮优化（离线；不内置模型，接入你自己的编码 Agent）
+.venv/bin/keel optimize examples/hello_hotloop.py --out .keel-out
+#    没有 --agent-cmd 时只写 .keel-out/optimize/prompt.md 与 plan.json，工作区零改动、不写缓存
+.venv/bin/keel optimize examples/hello_hotloop.py --out .keel-out --rounds 2 --agent-cmd "<你的编码 Agent 命令>"
+#    外部 Agent 从 KEEL_OPTIMIZE_CONTEXT / KEEL_OPTIMIZE_ROUND / KEEL_OPTIMIZE_OUT 读取任务并返回 keel.m6.ai.v1 候选包
+#    Keel 逐轮跑白名单 + 测试保护 + 差分/fuzz + 基准，逐轮择优；只把最终最佳安装进缓存，报告 .keel-out/optimize.json / optimize.md 含回滚命令
+#    加 --json 只输出机器可读的 optimize.json 摘要（适合脚本/CI 调用）
+
+# 6) 性能回归门禁（CI / 优化前后对比）：跑 5 类样例并对照基线，失败退出码 1
 bench/run_ci.sh
 .venv/bin/keel bench --only numeric_sum,strings --out /tmp/keel-bench.json
 .venv/bin/keel bench --check bench/baseline.json --out /tmp/keel-bench.json
 .venv/bin/keel bench --workloads --out /tmp/keel-e2e.json   # 端到端真实负载（整进程墙钟）与门禁
 KEEL_WORKLOADS_CI=1 bench/run_ci.sh                        # 同时跑内核套件与真实负载门禁
 
-# 6) AI / 验收流水线（普通人一般不用；旧写法 keel evidence/manifest/agent 仍兼容）
+# 7) AI / 验收流水线（普通人一般不用；旧写法 keel evidence/manifest/agent 仍兼容）
 .venv/bin/keel internal manifest tests --out .keel-test-manifest.json
 .venv/bin/keel internal evidence examples/hello_hotloop.py --tests tests --out .keel-out
 .venv/bin/keel internal agent examples/hello_hotloop.py --out .keel-out/agent
@@ -172,7 +180,7 @@ keel/
 
 ## 下一步
 
-M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6-P0 字节码特化最小闭环完成（v0.9.0）；M6-P1 完成（v0.10.0：S5 控制流扩展 + Python 3.14 操作码兼容、S6 IR 优化 pass）；M6-P2 完成（v0.11.0：S7 容器特化与数据布局、S8 向量化与并行）；M6-P3 完成（v0.12.0：S9 AI 字节码优化闭环（`keel build --fix` 候选包、白名单+差分+fuzz+测试+基准门禁、多候选自动选优、缓存采纳与审计）+ S10 性能回归门禁（`keel bench`、5 类样例、C 参考、`bench/baseline.json`、`bench/run_ci.sh`）；详见 [docs/PLAN_M6.md](docs/PLAN_M6.md) D033/D034、F027/F028）。M6 计划内步骤全部完成；M7 进行中：S1–S5 已完成（端到端度量基线、业务行投影列与 watcher hub、嵌套循环位精确特化与小输入旁路、常见写法覆盖：列表推导/条件过滤推导/zip 容器循环与不支持写法的中文建议、字符串/文本逐字符循环编译与 ASCII 计数快路径 + 热启动瘦身，D036–D040/F029–F033）；S6 `keel optimize` AI 多轮闭环待实施。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
+M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6-P0 字节码特化最小闭环完成（v0.9.0）；M6-P1 完成（v0.10.0：S5 控制流扩展 + Python 3.14 操作码兼容、S6 IR 优化 pass）；M6-P2 完成（v0.11.0：S7 容器特化与数据布局、S8 向量化与并行）；M6-P3 完成（v0.12.0：S9 AI 字节码优化闭环（`keel build --fix` 候选包、白名单+差分+fuzz+测试+基准门禁、多候选自动选优、缓存采纳与审计）+ S10 性能回归门禁（`keel bench`、5 类样例、C 参考、`bench/baseline.json`、`bench/run_ci.sh`）；详见 [docs/PLAN_M6.md](docs/PLAN_M6.md) D033/D034、F027/F028）。M6 计划内步骤全部完成；M7 进行中：S1–S5 已完成（端到端度量基线、业务行投影列与 watcher hub、嵌套循环位精确特化与小输入旁路、常见写法覆盖：列表推导/条件过滤推导/zip 容器循环与不支持写法的中文建议、字符串/文本逐字符循环编译与 ASCII 计数快路径 + 热启动瘦身、`keel optimize` 多轮 AI 闭环，D036–D041/F029–F034）；S7 启动剖析与 AOT 预编译待实施。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
 
 ## License
 

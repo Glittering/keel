@@ -153,7 +153,23 @@ class OptimizeClosedLoopTests(unittest.TestCase):
         self.assertTrue((out / "optimize" / "round-1" / "candidates.json").is_file())
         self.assertTrue((out / "optimize" / "round-1" / "context.json").is_file())
         self.assertTrue((out / "optimize" / "round-1" / "evidence.json").is_file())
-        self.assertTrue((out / "optimize" / "round-1" / "audit.jsonl").is_file())
+        audit_path = out / "optimize" / "round-1" / "audit.jsonl"
+        self.assertTrue(audit_path.is_file())
+        events = [
+            json.loads(line).get("event")
+            for line in audit_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        for name in (
+            "agent_started",
+            "candidate_received",
+            "whitelist_checked",
+            "evidence_built",
+            "candidate_adopted",
+            "agent_finished",
+        ):
+            self.assertIn(name, events)
+        self.assertTrue((out / "optimize" / "round-1" / "result.json").is_file())
         self.assertIn("ir-fast", markdown)
 
         entries = self.repo.ai_entries()
@@ -238,6 +254,13 @@ class OptimizeClosedLoopTests(unittest.TestCase):
                         {"path": "tests/test_sample.py", "content": "tampered\n"},
                     ],
                 },
+                {
+                    "id": "bad-path",
+                    "kind": "source",
+                    "summary": "write outside workspace",
+                    "transform": "local-annotation",
+                    "changes": [{"path": "../escape.py", "content": "x = 1\n"}],
+                },
             ]
         )
         template = self.repo.write_template(bundle, "bad.json")
@@ -247,7 +270,7 @@ class OptimizeClosedLoopTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
         self.assertEqual(report["status"], "rejected")
         self.assertEqual(report["exit_code"], 1)
-        self.assertEqual(len(report["rejected"]), 3)
+        self.assertEqual(len(report["rejected"]), 4)
         reasons = {item["id"]: item["reason"] for item in report["rejected"]}
         self.assertIn("magic-pass", reasons["bad-ir"])
         self.assertTrue(
@@ -256,6 +279,11 @@ class OptimizeClosedLoopTests(unittest.TestCase):
             or "whitelist" in reasons["bad-c"].lower()
         )
         self.assertIn("test", reasons["bad-src"].lower())
+        low_path = reasons["bad-path"].lower()
+        self.assertTrue(
+            "workspace" in low_path or "outside" in low_path or "../" in reasons["bad-path"],
+            reasons["bad-path"],
+        )
         self.assertTrue(markdown)
         self.assertEqual(self.repo.ai_entries(), [])
         self.assertEqual(self.repo.status(), "")

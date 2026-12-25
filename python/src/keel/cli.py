@@ -4,6 +4,7 @@ M5 surface (what a normal user sees):
 
     keel run <script.py>      # run in sandbox, auto-accelerate, 4-line summary
     keel build <script.py>    # analyze + precompile + plain-language report (+ --fix AI loop)
+    keel optimize <script.py> # multi-round AI optimize loop (prompt-only without --agent-cmd)
     keel bench                # benchmark suite + performance regression gate (CI)
     keel bench --workloads    # end-to-end workload suite (whole-process wall clock)
     keel internal ...         # AI / acceptance pipeline (manifest, evidence, agent)
@@ -52,7 +53,8 @@ def cmd_status(_: argparse.Namespace) -> int:
         print(f"  [{'x' if path.exists() else ' '}] {name}")
     print()
     print("run:   `keel run <script.py> [--out DIR] [--verbose]`")
-    print("build: `keel build <script.py> [--out DIR]`")
+    print("build: `keel build <script.py> [--out DIR] [--fix] [--agent-cmd CMD]`")
+    print("optimize: `keel optimize <script.py> [--out DIR] [--agent-cmd CMD] [--rounds N] [--json]`")
     print("bench:  `keel bench [--only a,b] [--check bench/baseline.json] [--out FILE]`")
     print("internal (AI/acceptance): `keel internal manifest|evidence|agent ...`")
     return 0
@@ -145,6 +147,47 @@ def cmd_build(args: argparse.Namespace) -> int:
         if not fixer.is_accepted(fix):
             return 1
     return 0 if result.record.get("status") == "ok" else 1
+
+
+def cmd_optimize(args: argparse.Namespace) -> int:
+    from . import optimize
+
+    rounds = int(getattr(args, "rounds", optimize.DEFAULT_ROUNDS))
+    if rounds < 1 or rounds > optimize.MAX_ROUNDS:
+        print(
+            f"keel optimize: --rounds must be between 1 and {optimize.MAX_ROUNDS}",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        policy = _policy_from_args(args)
+    except ValueError as exc:
+        print(f"keel optimize: invalid policy: {exc}", file=sys.stderr)
+        return 2
+    out_dir = Path(args.out) if args.out else (Path.cwd() / "keel-optimize")
+    try:
+        report = optimize.run_optimize(
+            args.script,
+            out_dir=out_dir,
+            agent_cmd=getattr(args, "agent_cmd", None),
+            rounds=rounds,
+            tests=getattr(args, "tests", None),
+            auto=bool(getattr(args, "auto", False)),
+            policy=policy,
+        )
+    except FileNotFoundError:
+        print(f"keel optimize: file not found: {args.script}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as exc:
+        print(f"keel optimize: {exc}", file=sys.stderr)
+        return 2
+    report.setdefault("out_dir", str(out_dir.resolve()))
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(optimize.render_summary(report))
+    sys.stdout.flush()
+    return int(report.get("exit_code", 1))
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
@@ -475,6 +518,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_quota_args(p_build)
     p_build.set_defaults(func=cmd_build)
+
+    p_optimize = sub.add_parser(
+        "optimize",
+        help="multi-round AI optimization: write a prompt, run --agent-cmd, gate candidates and keep the fastest",
+    )
+    p_optimize.add_argument("script", help="Python entry script")
+    p_optimize.add_argument(
+        "--agent-cmd",
+        help="external coding-agent command; receives KEEL_OPTIMIZE_CONTEXT/ROUND/OUT/... env vars",
+    )
+    p_optimize.add_argument(
+        "--rounds",
+        type=int,
+        default=2,
+        help="max optimization rounds (1..5, default 2)",
+    )
+    p_optimize.add_argument(
+        "--tests", help="existing tests directory (default: workspace/tests or <script_dir>/tests)"
+    )
+    p_optimize.add_argument(
+        "--auto",
+        action="store_true",
+        help="with source candidates: auto-merge low-risk whitelisted changes that pass evidence",
+    )
+    p_optimize.add_argument(
+        "--json", action="store_true", help="print the optimize.json report to stdout"
+    )
+    _add_quota_args(p_optimize)
+    p_optimize.set_defaults(func=cmd_optimize)
 
     p_bench = sub.add_parser(
         "bench",

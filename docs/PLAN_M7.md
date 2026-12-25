@@ -1,6 +1,6 @@
 # Keel M7 计划：端到端可用性与性能补齐
 
-> 状态：**计划敲定（2026-12-25）；S1–S5 完成，S6–S8 待实施（M7-P0 发版 v0.13.0，M7-P1 发版 v0.14.0，M7-P2 发版 v0.15.0）**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 更新记录**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步。
+> 状态：**计划敲定（2026-12-25）；S1–S6 完成，S7–S8 待实施（M7-P0 发版 v0.13.0，M7-P1 发版 v0.14.0，M7-P2 发版 v0.15.0）**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 更新记录**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步。
 
 ## 1. 背景与目标
 
@@ -106,6 +106,8 @@ M6（v0.12.0）已经完成字节码特化引擎的闭环：热点 trace → 类
 
 ### S6 `keel optimize` 一条命令 AI 闭环（`optimize.py` + `cli.py`；`tests/test_m7_optimize.py`）
 
+- **状态：完成（2026-12-25）** —— 红测 `5969e7e`，7 条测试全绿（prompt-only 零缓存零工作区改动、单轮采纳/审计/缓存、多轮 A→B 淘汰 A + 第 3 轮不更优停止、非法 4 类拒绝、空包退出 1、--json）；`keel optimize` 已入主命令，D041/F034。
+
 - **先写测试**：
   1. `keel optimize <script> --out DIR`（无 `--agent-cmd`）只写提示词/优化计划，`status="prompt_ready"`，工作区零改动，无缓存条目。
   2. 桩 Agent 适配器（`--agent-cmd` 可接收 `KEEL_OPTIMIZE_CONTEXT/ROUND/OUT` 并返回候选包）：单轮返回合法候选 → 跑现有白名单/差分/fuzz/测试/基准门禁 → 采纳、写缓存、`optimize.json` 记录 `rounds/adopted/rejected/evidence/rollback`；审计完整。
@@ -188,3 +190,5 @@ M6（v0.12.0）已经完成字节码特化引擎的闭环：热点 trace → 类
 - 2026-12-25（S4）：常见写法覆盖。先提交红测 `f177efb`（`tests/test_m7_coverage.py` 13 条）。实现列表推导 PEP 709 内联融合、两参数 `zip` 容器迭代 IR/代码生成、生成器表达式/任意调用/属性访问明确 NotCompilable；`optflow.py`/`runner.py`/`advice.py`/`bytecode_opt.py` 打通字节码不支持原因与次要热点中文建议并修复 M5 `dot_int` 建议回归。**实测**：`test_m7_coverage` 13 条全绿（IR、位精确差分、zip 不等长/混合/坏输入、7 写法 ≥5x、中文建议、覆盖率基线豁免）；全量回归 275 条 → 274 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）；bench suite vs Python 25.25x / vs C 1.37x，覆盖率 80%、回退 0%、缓存 4/4/0；workloads 覆盖率 80%（S4-eligible 4/4=100%）、热几何 1.83x、冷 0.39x、内核 21.97x、回退 0%、缓存 4/4/0；`bench/baseline.json` 已刷新（真实完整报告 + `kind=baseline` + 原 gate）且 `--check` 通过；workloads 检查旧基线门禁通过（未刷新 workloads 基线，F032 记录原因）。D039/F032。
 
 - 2026-12-25（S5）：字符串/文本循环（D040/F033）。先提交红测 `9f2e58c`（`tests/test_m7_strings.py` 10 条）。实现：`bytecode_ir.py` 增加 `str_iter`/`char` 类型与 `str_iter_init/next`、`str_len`、`str_char`，单字符常量比较降为码点整数，字符串方法在 `LOAD_ATTR`/`LOAD_METHOD` 处报 `unsupported string method <name>() (LOAD_ATTR)`；`bytecode_codegen.py` 生成 `keel_str_*` CPython Unicode C 帮手（ASCII 字节快路径 + `PyUnicode_READ` 通用码点，`PyUnicode_CheckExact` 守卫，子类/bytes 回退）与精确 6-block ASCII count 快路径（整数计数后转 double，位精确）；`bytecode_passes.py`/`bytecode_opt.py`/`_bc_verify.py`/`cache.py`/`advice.py`/`optflow.py` 接入参数规格（str len）、差分池（中文/emoji/组合/空白/长串）、建议与原因保留；`cli.py`/`_bootstrap.py`/`runner.py` 做热启动懒加载与 RSS 探测间隔自适应；`tests/test_m7_coverage.py` 覆盖率断言更新为 S5 后 5/5 编译，`tests/test_m6_regression.py` 的 bench 子集更新为 2/2 编译。**实测**：`test_m7_strings` 10 条在 3.13.15 与 3.14.7 全绿；`strings` 81.43x vs Python / 5.42x vs C；`text_clean` 端到端热 2.34x / 冷 0.42x / 内核 66.70x；bench suite 5/5 编译、vs Python 35.7333x、vs C 1.3588x、冷 602.22ms → 热 191.84ms；workloads 覆盖率 100%、热几何 3.0816x、冷 0.3723x、内核 29.4206x、缓存 5/5/0、回退 0；两份基线均用真实报告刷新并通过 `--check`（suite 采用 load 9–10 的新真实报告，替换 C 子进程受扰的 1.95x 离群基线）。**回归**：首轮 285 条 26 失败（`optflow` 懒加载作用域 bug 等，修复后解决；`test_m6_ir` 消息补 `LOAD_ATTR`；`test_m6_regression` 预期更新）；第二轮全量 load 9–10 下 285 条 → 282 通过，3 失败 = 已知 `test_cpu_quota_kills_and_marks_cpu_limit` + 2 个 load 敏感计时测试（CI gate 在基线刷新后单测 3/3 通过、vector bench 单独复跑通过，`test_m6_regression` 11 条全量通过）。
+
+- 2026-12-25（S6）：`keel optimize` 多轮 AI 闭环（D041/F034）。红测 `5969e7e`（`tests/test_m7_optimize.py` 7 条）。实现 `python/src/keel/optimize.py`（隔离缓存 baseline build → `bytecode_ai.prepare_context` → 每轮写 `out/optimize/round-N/{context.json,prompt.md,candidates.json,stdout,stderr,audit,evidence,result}` → 外部 Agent 经 `KEEL_OPTIMIZE_CONTEXT/ROUND/OUT/...` 返回 `keel.m6.ai.v1` → `run_bundle` 白名单/测试保护/差分/fuzz/基准门禁 → staging 缓存按实测加速严格择优 + 每轮胜者快照 → 结束后只把最佳快照 `cache.store_entry` 装入真实缓存并清理同函数旧字节码条目）；无 Agent 时 `status=prompt_ready`、仅写提示词/计划、工作区零改动、真实缓存零条目；源码候选走既有 M4 PR/`--auto` 流程；`cli.py` 新增 `optimize` 子命令（`--agent-cmd/--rounds 1..5 默认 2/--tests/--out/--auto/--json` + 配额参数，非法 rounds 退出 2）。**实测**：`tests.test_m7_optimize` 7/7 OK（约 18.6s），与 `tests.test_m5_cli_surface` 合并 12/12 OK，`tests.test_m5_fix tests.test_m6_ai tests.test_m5_build` 23/23 OK（M5/M6 `--fix` 不破坏）；多轮 stub 实测 `ir-slow`→`ir-fast` 替换并记录 `superseded` 原因、第 3 轮 `not_better` 停止、最终缓存 1 条且工作区干净。

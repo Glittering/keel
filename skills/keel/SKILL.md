@@ -31,6 +31,25 @@ keel build path/to/script.py --out .keel-out --fix --agent-cmd "<你的编码 Ag
 结果写入 `<out>/fix.json`，并在 `report.md` 追加：`## AI 建议（未执行）` /
 `## AI 建议（已通过证据）`（分支、`pr.md`、回滚命令）/ `## AI 建议（被拒绝：原因）`。
 
+## 一条命令多轮 AI 优化（M7-S6 `keel optimize`）
+
+```sh
+# 只写提示词/计划：<out>/optimize/prompt.md、plan.json；工作区零改动，不写缓存
+keel optimize path/to/script.py --out .keel-out
+
+# 接入任意编码 Agent 做最多 N 轮（默认 2，最大 5）：
+keel optimize path/to/script.py --out .keel-out --rounds 2 --agent-cmd "<你的编码 Agent 命令>"
+```
+
+Agent 契约：每轮读环境变量 `KEEL_OPTIMIZE_CONTEXT`（context JSON）、`KEEL_OPTIMIZE_ROUND`（1 起）、
+`KEEL_OPTIMIZE_OUT`（候选包写入路径），可选 `KEEL_OPTIMIZE_PROMPT` / `KEEL_OPTIMIZE_REPORT`；
+把 `keel.m6.ai.v1` 候选包写入 `KEEL_OPTIMIZE_OUT`（或打印到 stdout）。Keel 对每轮候选跑白名单 +
+测试保护 + 差分/fuzz + 基准证据门禁，只在 staging 缓存中比较，实测加速比严格更优才替换最佳；
+最终只把最佳内核安装进工作区缓存。完整记录在 `<out>/optimize.json` 与 `optimize.md`（`rounds` /
+`adopted` / `rejected` / `evidence` / `rollback`），每轮证据在 `<out>/optimize/round-N/`。
+退出码：0 = 至少采纳或已是最优（无 Agent 的 prompt_ready 也返回 0）；1 = 候选全部失败/空包；
+2 = 用法/输入错误。`--json` 只输出机器可读报告；`--auto` 仅对源码候选走 M4 白名单合并。
+
 ## 标准流程
 
 1. **先跑基线并读报告**（不经过 Agent 改任何文件）：
