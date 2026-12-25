@@ -221,6 +221,7 @@ def render_markdown(record: dict[str, Any]) -> str:
         f"- **Status**: `{record.get('status')}`",
         f"- **Entry**: `{record.get('entry')}`",
         f"- **Code hash**: `{record.get('code_hash')}`",
+        f"- **Hotspot source**: `{record.get('hotspot_source', 'profile')}`",
         (
             f"- **Exit**: code `{exit_info.get('code')}`, "
             f"signal `{exit_info.get('signal')}`, "
@@ -274,6 +275,10 @@ def render_markdown(record: dict[str, Any]) -> str:
         )
     elif profile.get("available"):
         lines.append("_Profile collected, but no hotspot rows were reported._")
+    elif profile.get("skipped"):
+        lines.append(
+            "_Cached plan hit: cProfile was skipped for a faster warm start (hotspot source: cached plan)._"
+        )
     else:
         lines.append(
             "_No profile data available (the process ended before the profile was written)._"
@@ -334,6 +339,8 @@ def _verbose_summary_lines(record: dict[str, Any]) -> list[str]:
                 f"    {index}. {row.get('func')} ({_location(row)}) "
                 f"self {row.get('self_ms')} ms, calls {row.get('calls')}"
             )
+    elif profile.get("skipped"):
+        lines.append("  top hotspots: (skipped — cached plan hit)")
     else:
         lines.append("  top hotspots: (no profile data)")
 

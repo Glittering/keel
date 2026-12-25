@@ -24,7 +24,7 @@ from .policy import Policy
 from .report import render_build_summary
 from .runner import run_script
 
-STAGE = "M5-P0 (experience) — complete (v0.6.0); next: P1 speed, P2 AI fix loop"
+STAGE = "M5-P1 (speed) — complete (v0.7.0); next: P2 AI fix loop"
 INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
 
 DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "PLAN_M5.md", "DECISIONS.md"]
@@ -98,7 +98,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         print(f"keel build: invalid policy: {exc}", file=sys.stderr)
         return 2
     try:
-        result = run_script(args.script, policy=policy, out_dir=args.out)
+        result = run_script(args.script, policy=policy, out_dir=args.out, force_profile=True)
     except FileNotFoundError:
         print(f"keel build: file not found: {args.script}", file=sys.stderr)
         return 2

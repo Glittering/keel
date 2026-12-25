@@ -602,6 +602,56 @@ def _explain_hotspot(
     if compilable:
         # The function matches the compilable pattern but the run did not use a kernel.
         lowered = (internal or "").lower()
+        if not internal:
+            try:
+                pattern_dict = extract_pattern(node).to_dict()
+            except Exception:
+                pattern_dict = {}
+            accs = pattern_dict.get("accumulators") or []
+            if any(isinstance(a, dict) and a.get("kind") == "int" for a in accs):
+                base["category"] = "int_accumulator"
+                base["reason"] = (
+                    "累加器初值是整数（如 s = 0）：浮点数组请把初值改成 0.0；"
+                    "如果数据本来就是整数，转成 np.int64 连续数组就能直接编译"
+                )
+                advice = _int_accumulator_advice(node, source)
+                advice["summary"] = (
+                    "浮点数据求和把 `= 0` 改成 `= 0.0` 就能自动加速；"
+                    "如果数据本来就是整数，转成 np.int64 连续数组也能直接编译。"
+                )
+                base["suggestion"] = advice
+                return base
+            base["category"] = "not_selected"
+            base["reason"] = (
+                "这个函数本身符合编译条件，但一次 keel build 只优化耗时最高的那个热点；"
+                "再跑一次 keel build 就会继续编译它"
+            )
+            base["suggestion"] = _suggestion(
+                "再运行一次 keel build（或把它的调用占比提上来），就会自动编译成 C 内核。",
+                before=before,
+                after=before,
+                est_gain="高",
+            )
+            return base
+        if "int64" in lowered and "dtype" in lowered:
+            try:
+                pattern_dict = extract_pattern(node).to_dict()
+            except Exception:
+                pattern_dict = {}
+            accs = pattern_dict.get("accumulators") or []
+            if any(isinstance(a, dict) and a.get("kind") == "int" for a in accs):
+                base["category"] = "int_accumulator"
+                base["reason"] = (
+                    "累加器初值是整数（如 s = 0），但传进来的是浮点数组："
+                    "浮点求和请把初值改成 0.0；如果数据本来就是整数，转成 int64 连续数组也能直接编译"
+                )
+                advice = _int_accumulator_advice(node, source)
+                advice["summary"] = (
+                    "浮点数据求和把 `= 0` 改成 `= 0.0` 就能自动加速；"
+                    "如果数据本来就是整数，转成 np.int64 连续数组也能直接编译。"
+                )
+                base["suggestion"] = advice
+                return base
         if "no observed call" in lowered:
             base["category"] = "input_not_eligible"
             base["reason"] = "热点函数可以编译，但基线运行里没有观察到它的实际调用，无法确定输入形状"
@@ -615,10 +665,11 @@ def _explain_hotspot(
         base["category"] = "input_not_eligible"
         base["reason"] = (
             "热点函数可以编译，但本次运行传进来的输入不符合内核要求"
-            "（目前只接受 numpy 连续（C-contiguous）float64 一维数组）"
+            "（只接受 numpy 连续（C-contiguous）一维 float64 数组；整数累加器要 int64 数组）"
         )
         base["suggestion"] = _suggestion(
-            "调用前把输入转成 numpy 连续 float64 数组：a = np.ascontiguousarray(a, dtype=np.float64)，再调用即可命中 C 内核。",
+            "调用前把输入转成 numpy 连续数组：浮点写法用 np.ascontiguousarray(a, dtype=np.float64)，"
+            "整数写法用 np.ascontiguousarray(a, dtype=np.int64)，再调用即可命中 C 内核。",
             before=before,
             after=before,
             est_gain="高",
@@ -726,21 +777,32 @@ def build_advice(
     ws = _workspace(record, workspace)
     profile = record.get("profile") or {}
     baseline_ok = record.get("status") == "ok"
-    available = bool(profile.get("available")) and baseline_ok
+    optimization = record.get("optimization")
+    opt = optimization if isinstance(optimization, dict) else {}
+    opt_status = opt.get("status")
+    opt_func = opt.get("function")
+    # M5-P1: a warm run that hit a cached plan skips cProfile, so there may be
+    # no profile rows; the optimization record itself is enough for advice.
+    warm_result = bool(opt) and opt_status in (
+        "prepared",
+        "applied",
+        "fallback",
+        "discarded",
+        "not_supported",
+        "error",
+    )
+    available = baseline_ok and (bool(profile.get("available")) or warm_result)
     advice: dict[str, Any] = {
         "schema": SCHEMA,
         "available": available,
+        "hotspot_source": record.get("hotspot_source"),
         "accelerated": [],
         "not_accelerated": [],
     }
     if not available:
         return advice
 
-    hotspots = select_hotspots(record, workspace=ws, top_n=top_n)
-    optimization = record.get("optimization")
-    opt = optimization if isinstance(optimization, dict) else {}
-    opt_status = opt.get("status")
-    opt_func = opt.get("function")
+    hotspots = select_hotspots(record, workspace=ws, top_n=top_n) if profile.get("available") else []
 
     # Which hotspot (if any) the optimizer acted on.
     opt_hotspot: dict[str, Any] | None = None
@@ -841,7 +903,7 @@ def _explain_against_optimization(
         entry["internal_reason"] = detail or internal
         before = entry.get("suggestion", {}).get("before", "") if isinstance(entry.get("suggestion"), dict) else ""
         entry["suggestion"] = _suggestion(
-            "保持传入 numpy 连续 float64 数组（如 np.ascontiguousarray(a, dtype=np.float64)），就能继续命中 C 内核。",
+            "保持输入类型与内核要求一致、且为 numpy 一维连续数组（浮点：np.ascontiguousarray(a, dtype=np.float64)；整数：dtype=np.int64），就能继续命中 C 内核。",
             before=before,
             after=before,
             est_gain="高",

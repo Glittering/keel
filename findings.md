@@ -193,3 +193,11 @@
   - `keel build examples/hello_hotloop.py`：`已加速 1 个 dot 110.1x（缓存命中）`；`keel run` 终端 4 行摘要（含 2 行脚本输出），`--verbose` 保留旧详细输出；`keel --help` 只列 `status/plan/run/build/internal`。
 - 注意：热点必须在 cwd 工作区内（`_is_user_source` 过滤）；`test_cpu_quota_kills_and_marks_cpu_limit` 本机 `RLIMIT_CPU` 不强制执行，仍失败且与改动无关；全量 115 条 → 114 通过。
 - 结论：P0 达成；给出真实边界——目前仍只自动编译 zip 型 float 累加（P1 扩面）。
+
+## F018：M5-P1 —— 模式扩展与热启动实测
+
+- 模式扩展后（`tests/test_m5_patterns.py` 9 条全通过）：索引循环 `dot_index` 实测 141.8x（`examples/optimize_me.py`），多累加器/abs/max/条件表达式/min-max 归约在 0~5000 长度随机数组上与 Python 完全一致（含空数组、NaN）；int64 内核与 Python 一致，构造 2^62×2 触发 int64 加法溢出后 `KernelAborted` 被守卫捕获并回退 Python（结果一致，`fallback_calls=1`）。
+- `examples/optimize_me.py`：`keel build` 输出「已加速 1 个（dot_index 141.8x，缓存已写入）/ 没加速 2 个（dot_int 初值整数、total_price 字典字段，均带改法与改后代码）」。
+- 热启动（`examples/hello_hotloop.py`，`keel run` 3 次中位数）：冷（空缓存，cProfile）719.4 ms → 热（缓存命中，跳过 cProfile）126.6 ms（17.6%，验收 <50% 通过）；热运行 `profile.skipped=true`、`hotspot_source=cached plan`、`optimization.status=applied`、加速比仍 ~105x。
+- 已知边界：一次 build 只编译一个热点（其余可编译热点给 `not_selected`）；int64 乘法回绕遵循 numpy（不触发回退），加法溢出触发回退；混合 int/float 累加器不支持。
+- 全量测试：124 条 → 123 通过（唯一失败 `test_cpu_quota_kills_and_marks_cpu_limit` 为本机 `RLIMIT_CPU` 不生效的环境限制）。

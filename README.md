@@ -4,7 +4,7 @@
 
 写的时候是普通 Python；`keel build` 摸底并预编译，`keel run` 直接跑（自动命中内核）；不符合条件的自动退回纯 Python，结果永远一致。
 
-**状态（2026-12-25）：M5-P0 完成（v0.6.0）** —— 主命令只有两条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，终端 4 行摘要）与 `keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）。M1–M4 的能力（安全执行、自适应原生内核、证据验收、Agent 闭环）继续保留，收进 `keel internal manifest|evidence|agent`（旧顶层命令仍可用，只是帮助里不显示）。M5 三阶段计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
+**状态（2026-12-25）：M5-P1 完成（v0.7.0）** —— 主命令只有两条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）与 `keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）。可自动编译的写法已扩展到索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力仍保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 三阶段计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
 
 ---
 
@@ -90,17 +90,34 @@ cat .keel-out/report.md     # 固定两栏：## 已加速 / ## 没加速（原�
 
 ### 当前能自动加速的写法
 
+一个函数满足以下形式即可被自动编译成 C 内核（运行前会差分/基准验证：实测 ≥1.2x 才启用并缓存）：
+
 ```python
 def dot(a, b):              # 1~2 个位置参数；不带装饰器 / 默认值 / *args
-    total = 0.0             # 必须是 float 初值（写 0 会给出改成 0.0 的建议）
-    for x, y in zip(a, b):  # 或 for x in a
-        total += x * y      # 循环体只有一条累加：只含 + - * 与循环变量
+    total = 0.0             # 浮点累加器（初值写 0 会被提示改成 0.0）
+    for x, y in zip(a, b):  # 或 for x in a，或索引循环 for i in range(len(a))
+        total += x * y      # 支持 + - *、abs(x)、max(x, 0.0)、x if x > 0 else 0.0
+    return total            # 多累加器用元组返回：return s, sq
+
+def peak(a):                # min/max 归约同样可以编译
+    m = -1.0
+    for x in a:             # 或 m = max(m, x) / m = min(m, x)
+        if x > m:
+            m = x
+    return m
+
+def isum(a, b):             # 整数累加器（输入必须是 int64 数组）
+    total = 0
+    for x, y in zip(a, b):
+        total += x * y
     return total
 ```
 
-- 输入必须是 **numpy 连续（C-contiguous）float64** 一维数组；条件不满足时自动退回纯 Python（`fallback`），结果始终与 Python 一致；
-- 首次 `keel run` / `keel build` 会编译 + 差分/基准验证，实测 ≥1.2x 才启用并缓存；再次运行直接命中（`applied`）；
-- 不符合的写法不会静默跳过：报告「没加速」写明函数、位置、白话原因，并尽量给出改前/改后代码（当前覆盖：差一点就能编——整数初值、下标循环；字典/属性访问→numpy 向量化；循环里调函数；热点在入口脚本之外等）。
+- 输入必须是 **numpy 连续（C-contiguous）一维数组**：浮点内核要 `float64`，整数内核要 `int64`；条件不满足时自动退回纯 Python（`fallback`），结果始终与 Python 一致；
+- 索引循环的两种写法都行：`for i in range(len(a))` 或 `n = len(a)` 后 `for i in range(n)`；要求所有输入数组等长；
+- 整数内核溢出处（C `int64` 加法）会中止内核并自动退回 Python，不会给出错误的数；
+- 首次 `keel run` / `keel build` 编译 + 验证 + 写缓存；再次运行命中缓存（`applied`），且 `keel run` 跳过 cProfile 热启动更快（实测 ~0.72s → ~0.13s）；
+- 不符合的写法不会静默跳过：报告「没加速」写明函数、位置、白话原因，并尽量给出改前/改后代码；示例见 `examples/optimize_me.py`（1 个可编 + 2 个差一点/需向量化）。
 
 默认输出目录为 `~/.keel`（可用 `KEEL_HOME` 覆盖）；`--out DIR` 指定本次输出目录：
 - `runs.jsonl`：每次运行追加一条 `RunRecord`（含 `sandbox.strength`、`exit`、`quota_used`、`profile`、`exception`、`optimization`、`advice`、`artifacts`）；
@@ -123,7 +140,7 @@ def dot(a, b):              # 1~2 个位置参数；不带装饰器 / 默认值 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 系统架构、组件、数据对象、运行时序
 - [docs/PLAN.md](docs/PLAN.md) —— 里程碑、范围、验收标准、风险
 - [docs/PLAN_M5.md](docs/PLAN_M5.md) —— M5 三阶段计划（体验收口 / 真加速 / AI 闭环产品化）
-- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D024）
+- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D025）
 - `task_plan.md` / `findings.md` / `progress.md` —— 执行工作记忆、实测发现与执行日志
 
 ## 仓库结构
@@ -131,7 +148,7 @@ def dot(a, b):              # 1~2 个位置参数；不带装饰器 / 默认值 
 ```text
 keel/
 ├── python/src/keel/     # CLI、策略、沙箱、runner、观察、优化器/内核/守卫/缓存/验证、建议引擎(advice)、证据与验收、Agent 诊断/PR/auto、记录与报告
-├── tests/               # 标准库 unittest（单元 + 集成 + 证据流 + Agent 闭环 + M5 build/CLI + fixtures）
+├── tests/               # 标准库 unittest（124 条：单元 + 集成 + 证据流 + Agent 闭环 + M5 build/CLI/patterns + fixtures）
 ├── examples/            # hello_hotloop.py、infinite_loop.py
 ├── runtime/             # Go daemon 占位（M2 评估后不抽离，见 D016）
 ├── skills/              # 编码 Agent 入口说明书 keel/SKILL.md（M4）
@@ -140,7 +157,7 @@ keel/
 
 ## 下一步
 
-M0–M4 已完成；M5-P0（体验收口：`keel build`、人话报告、命令收敛）完成于 v0.6.0。接下来按 [docs/PLAN_M5.md](docs/PLAN_M5.md)：P1 扩大可编译模式 + 缓存命中免 profile；P2 `keel build --fix` 接外部编码 Agent 自动改代码并走证据/PR。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
+M0–M4 已完成；M5-P0（体验收口：`keel build`、人话报告、命令收敛）完成于 v0.6.0，M5-P1（真加速：索引循环/多累加器/表达式/min-max/整数内核 + 缓存命中免 profile）完成于 v0.7.0。M5-P0（v0.6.0）与 P1（v0.7.0）已完成；接下来 P2：`keel build --fix` 接外部编码 Agent 自动改代码并走证据/PR（见 [docs/PLAN_M5.md](docs/PLAN_M5.md)）。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
 
 ## License
 

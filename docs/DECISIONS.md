@@ -207,3 +207,9 @@
 - **背景**：用户反馈现有 Keel 用法乱（六个平级子命令）、加速面窄（只认一种模式）、没加速时只给英文内部原因、没有「先编译好再用」的 build 体验。要求：`keel run`/`build` 极简，能编译的热点自动编译成 C，没加速的标注原因、给改后代码与收益。
 - **决定**：（1）主命令只保留 `run` / `build`，内部流水线收进 `keel internal manifest|evidence|agent`，旧顶层命令保留为隐藏兼容别名；（2）热点选择过滤 `<module>`/builtin/框架帧，只选用户源码里的真实 `def`；（3）新增离线确定性建议引擎 `advice.py`（`keel.m5.advice.v1`），报告固定「已加速 / 没加速（原因+改前改后+预计收益）」；（4）M5 分三阶段：P0 体验收口（v0.6.0）、P1 扩大原生模式 + 缓存命中免 cProfile（v0.7.0）、P2 `keel build --fix` 接外部编码 Agent 走证据/PR（v0.8.0）；（5）边界：不做全量静态编译、不改用户源码、LLM 不进热路径、失败一律守卫回退。
 - **验证**：`docs/PLAN_M5.md` P0 验收记录；`tests/test_m5_build.py`、`tests/test_m5_cli_surface.py`；全量 114/115（唯一失败 `test_cpu_quota_kills_and_marks_cpu_limit` 为本机 `RLIMIT_CPU` 不生效的环境问题）。
+
+## D025：M5-P1 —— 模式扩展用自描述 v2 内核 ABI，缓存命中免 profile（v0.7.0 起）
+
+- **决定**：（1）pattern v2 保留 legacy 字段（`accumulator/init_value/expression/loop_kind/loop_vars/iter_args`）以便旧测试、旧缓存与 `hello_hotloop` 的 C 源码完全不变；新模式走 v2；（2）v2 内核库导出 `keel_abi()`（如 `v2|in=f|out=f,i|n=0`），加载器读它决定输入/输出类型与循环长度来源；单项 float 累加且旧 loop 形式仍用旧 ABI；（3）多输出/整数用 out 指针 + `status` 状态字；int64 加法溢出（`__builtin_add_overflow`，编译加 `-fwrapv`）返回非 0 → 运行守卫回退 Python，保证结果与 Python 完全一致；（4）索引循环要求所有输入等长（否则 `not_supported`），`range(len(a))` 与 `n = len(a); range(n)` 都识别；（5）命中缓存计划的 `keel run` 跳过 cProfile（`KEEL_PROFILE_SKIP=1`），`keel build` 强制 profile 以便继续报告未加速热点；（6）建议引擎在无 profile 时仍可由优化记录产出「已加速」，并新增 `not_selected` 提示。
+- **代价/边界**：一次 `keel build` 只优化耗时最高的一个热点（其余可编译热点提示 `not_selected`，再跑一次继续编译）；int64 乘法溢出按 numpy int64 二补数回绕语义（与 Python 基线一致），加法溢出触发回退；混合 int/float 累加器不支持。
+- **验证**：`tests/test_m5_patterns.py`（9 条，含索引循环/多累加器/表达式/min-max/int64 与溢出回退/热启动免 profile/`optimize_me.py` 集成）；全量 124 条 → 123 通过（`test_cpu_quota_kills_and_marks_cpu_limit` 为本机环境限制）；热启动实测 719.4 ms → 126.6 ms（17.6%）。

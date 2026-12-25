@@ -35,6 +35,17 @@ def _timed_ms(callable_obj) -> float:
 
 
 def _same_output(python_value, kernel_value) -> bool:
+    if isinstance(python_value, (tuple, list)) or isinstance(kernel_value, (tuple, list)):
+        if not isinstance(python_value, (tuple, list)) or not isinstance(kernel_value, (tuple, list)):
+            return False
+        if len(python_value) != len(kernel_value):
+            return False
+        return all(_same_output(a, b) for a, b in zip(python_value, kernel_value))
+    if isinstance(python_value, (int, bool)) or isinstance(kernel_value, (int, bool)):
+        try:
+            return int(python_value) == int(kernel_value)
+        except (TypeError, ValueError):
+            return False
     try:
         left = float(python_value)
         right = float(kernel_value)
@@ -45,10 +56,31 @@ def _same_output(python_value, kernel_value) -> bool:
     return left == right
 
 
-def _verification_cases(shapes: list[list[int]], seed: int):
+def _pattern_int_mode(pattern) -> bool:
+    if not isinstance(pattern, dict):
+        return False
+    accs = pattern.get("accumulators")
+    if not isinstance(accs, list):
+        return False
+    return any(isinstance(acc, dict) and acc.get("kind") == "int" for acc in accs)
+
+
+def _verification_cases(shapes: list[list[int]], seed: int, int_mode: bool = False):
     import numpy as np
 
     cases = []
+    if int_mode:
+        for offset, (low, high) in enumerate(((-5, 6), (-50, 51), (0, 10))):
+            rng = np.random.default_rng(seed + offset)
+            arrays = [
+                np.ascontiguousarray(
+                    rng.integers(low, high, size=tuple(int(dim) for dim in shape)),
+                    dtype=np.int64,
+                )
+                for shape in shapes
+            ]
+            cases.append(arrays)
+        return cases
     for offset, (low, high) in enumerate(((-2.0, 2.0), (-6.0, 6.0), (-1.0, 1.0))):
         rng = np.random.default_rng(seed + offset)
         arrays = [
@@ -103,8 +135,9 @@ def _verify_child(config: dict) -> dict:
 
     fn = _load_function(script, function, line)
     kernel = codegen.load_kernel(kernel_path, len(shapes))
+    int_mode = _pattern_int_mode(config.get("pattern"))
 
-    cases = _verification_cases(shapes, seed)
+    cases = _verification_cases(shapes, seed, int_mode=int_mode)
     for index, arrays in enumerate(cases):
         python_value = fn(*arrays)
         kernel_value = kernel(arrays)

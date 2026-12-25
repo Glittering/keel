@@ -186,6 +186,7 @@ def run_script(
     *,
     policy: Policy | None = None,
     out_dir: str | Path | None = None,
+    force_profile: bool = False,
 ) -> RunResult:
     policy = policy or Policy()
     entry_arg = str(entry)
@@ -227,6 +228,11 @@ def run_script(
             opt_config_path = tmp_dir / "opt_config.json"
             optflow.write_child_config(opt_config_path, warm_plans)
             env["KEEL_OPT_CONFIG"] = str(opt_config_path)
+            # M5-P1: a cached plan means we already know the hotspot; skip
+            # cProfile so warm runs are as fast as possible. `keel build`
+            # asks for force_profile to still report the remaining hotspots.
+            if not force_profile:
+                env["KEEL_PROFILE_SKIP"] = "1"
 
         cpu_soft_seconds = max(1, math.ceil(policy.cpu_ms / 1000.0))
         started = time.monotonic()
@@ -295,7 +301,8 @@ def run_script(
             payload_profile = parsed.get("profile")
             if isinstance(payload_profile, dict):
                 profile = {
-                    "available": True,
+                    "available": bool(payload_profile.get("available", False)),
+                    "skipped": bool(payload_profile.get("skipped", False)),
                     "total_ms": payload_profile.get("total_ms", 0.0),
                     "top": payload_profile.get("top", []),
                 }
@@ -336,6 +343,11 @@ def run_script(
         "exit": exit_info,
         "status": status,
         "profile": profile,
+        "hotspot_source": (
+            "cached plan"
+            if (warm_plans and status == "ok")
+            else ("profile" if profile.get("available") else "none")
+        ),
         "trace_digest": trace_digest,
         "exception": exception,
         "artifacts": artifacts,

@@ -81,3 +81,5 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - **P0 体验收口（v0.6.0）：完成** —— [x] CLI 只剩 `status/plan/run/build/internal`；[x] 热点只选用户 `def`（过滤 `<module>`）；[x] 报告「已加速 / 没加速（白话原因 + 改前改后代码 + 预计收益）」；[x] 离线建议引擎 `advice.py`（6+ 类）；[x] 测试 115 条（114 通过，`test_cpu_quota_*` 为本机环境限制）；README/ARCHITECTURE/DECISIONS(D024)/SKILL/PLAN_M5 更新；版本 0.6.0 发布 PyPI `keel-rt`。
 - P1 真加速（v0.7.0）：待实施（索引循环、多累加器、更多表达式、int64 溢出回退；缓存命中免 profile；`examples/optimize_me.py`）。
 - P2 AI 闭环产品化（v0.8.0）：待实施（`keel build --fix --agent-cmd ...` 走 M4 提案/证据/PR）。
+- **P1 真加速（v0.7.0）：完成** —— [x] 模式扩展：索引循环（`range(len(a))` / `n = len(a); range(n)`）、多累加器（元组返回）、`abs/max/min/条件表达式`、min/max 归约（`if x > m: m = x`、`m = max(m, x)`）、int64 整数归约（溢出回退）；[x] 缓存命中免 profile（`keel run` 冷 719ms → 热 127ms）；[x] 建议引擎扩展（`not_selected`、int64 文案）；[x] `examples/optimize_me.py`；[x] 测试 124 条（123 通过，环境限制 1 条）；[x] 版本 0.7.0 发布 PyPI/GitHub。
+- P2 AI 闭环产品化（v0.8.0）：待实施。

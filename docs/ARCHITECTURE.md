@@ -407,7 +407,7 @@ keel/
 │       ├── _evidence_child.py# M3：沙箱评估子进程（差分/fuzz/守卫/基准/手动校验）
 │       ├── agent.py          # M4：诊断、提案校验、白名单验证、隔离 worktree PR/auto 工作流、审计
 │       └── __main__.py
-├── tests/                    # 标准库 unittest（115 条）+ fixtures；agent_helpers.py 临时 git 仓库夹具
+├── tests/                    # 标准库 unittest（124 条）+ fixtures；agent_helpers.py 临时 git 仓库夹具
 ├── examples/                 # hello_hotloop.py（热点/加速验收，numpy float64）、infinite_loop.py（配额验收）
 ├── runtime/                  # Go daemon 占位（D016：M2 评估后不抽离）
 ├── skills/                   # keel/SKILL.md（M4 编码 Agent 入口说明书）+ README.md
@@ -425,5 +425,6 @@ keel/
 - M3 证据层：测试/评估均在独立沙箱子进程执行；测试保护以 `keel manifest` 哈希清单为准；差分/fuzz 当前仅 1-D 形状、固定 12 组 fuzz + 5 组守卫；基准用交替重复中位数（离群处理）并另跑同窗口交错的手动通道，误差超 15% 即失败；未安装 pytest 时自动用 unittest；pytest 与 Linux bwrap 路径待实机验证（D018/F012/D021）。
 - 核心 runner 与 M3/M4 层不引入新第三方依赖；pytest 仅作为已安装时的可选运行器；Agent 层只用标准库 + `git` 命令，不调用网络/LLM。
 - M4 Agent 层：“PR”是本地隔离分支 + `pr.json`/`pr.md` + 证据包/审计日志，不接网络托管平台；提案只能替换完整文件内容且必须改动入口脚本才可被差分评估；`auto` 白名单按实际内容做 AST/行级等价校验（`local-annotation`、`loop-invariant-hoist`、`pure-specialization-marker`），其余变换回退 PR；已有测试/测试清单/策略/越界路径/空改动/脏工作区拒绝；证据非 `pass` 阻断不建 PR（D020/F014）。
+- M5-P1 加速层：`optimizer.py` 的 pattern v2（`accumulators`/`returns`/`loop_kind=index`，兼容旧字段）；`codegen.py` 自描述 v2 ABI（导出 `keel_abi()`，`void keel_kernel(const T* a..., T* out..., int64_t* status, int64_t n)`，T=double/int64，`status!=0` 表示 int64 溢出回退）与旧单 float ABI 并存；`runtime_opt.py` 按 pattern 选 float64/int64 守卫；`_verify.py` 按 pattern 生成用例并比较整数/元组；命中缓存计划时 `keel run` 设 `KEEL_PROFILE_SKIP=1` 跳过 cProfile（`keel build` 仍 profile）；记录 `hotspot_source`。
 - M5-P0 体验层：用户主命令为 `keel run`（4 行摘要，`--verbose` 看细节）与 `keel build`（基线运行 + 优化 + 报告）；`advice.py` 从 profile 过滤 `<module>`/内置/框架帧后选真实 `def` 热点，输出 `keel.m5.advice.v1`（`accelerated` / `not_accelerated`：中文原因 + 改前/改后代码 + 预计收益），`report.py` 置顶渲染「已加速 / 没加速」；`manifest/evidence/agent` 收进 `keel internal`（顶层旧名保留为隐藏兼容别名）。
 - 网络与安装：PyPI 发行名 `keel-rt`（`keel`/`keel-runtime`/`keelpy`/`keelrun` 已被占用，D022/D023；0.4.0 及以前为 `keel-runtime-py`），导入包与 CLI 仍为 `keel`；仓库 `https://github.com/Glittering/keel`；许可证 MIT；本地开发 `pip install -e python`。

@@ -66,11 +66,13 @@ def guard_arrays(args: tuple, plan: dict):
     except Exception as exc:  # only when numpy is absent
         return False, f"numpy unavailable for guard: {type(exc).__name__}: {exc}"
 
+    expected_np = _expected_dtype(np, plan)
+    expected_name = "int64" if expected_np is np.int64 else "float64"
     for index, (arg, expected) in enumerate(zip(args, expected_shapes)):
         if type(arg) is not np.ndarray:
             return False, f"arg{index}: type {type(arg).__name__} != numpy.ndarray"
-        if arg.dtype != np.float64:
-            return False, f"arg{index}: dtype {arg.dtype} != float64"
+        if arg.dtype != expected_np:
+            return False, f"arg{index}: dtype {arg.dtype} != {expected_name}"
         if arg.ndim != 1:
             return False, f"arg{index}: ndim {arg.ndim} != 1"
         try:
@@ -84,23 +86,24 @@ def guard_arrays(args: tuple, plan: dict):
     return True, None
 
 
+def _expected_dtype(np, plan: dict):
+    """float64 for float kernels, int64 for integer kernels (M5-P1)."""
+    pattern = plan.get("pattern") if isinstance(plan, dict) else None
+    if isinstance(pattern, dict):
+        accs = pattern.get("accumulators")
+        if isinstance(accs, list) and any(
+            isinstance(acc, dict) and acc.get("kind") == "int" for acc in accs
+        ):
+            return np.int64
+    return np.float64
+
+
 def _load_kernel(path: str, nargs: int):
-    import ctypes
+    # Lazy import keeps warm startup cheap; codegen knows both the legacy and
+    # the self-describing v2 kernel ABI.
+    from . import codegen
 
-    library = ctypes.CDLL(path)
-    function = getattr(library, "keel_kernel")
-    double_ptr = ctypes.POINTER(ctypes.c_double)
-    function.argtypes = [double_ptr] * nargs + [ctypes.c_int64]
-    function.restype = ctypes.c_double
-
-    def call(arrays):
-        pointers = [array.ctypes.data_as(double_ptr) for array in arrays]
-        n = min(int(array.shape[0]) for array in arrays) if arrays else 0
-        return float(function(*pointers, ctypes.c_int64(n)))
-
-    # Keep the shared library alive for as long as the cached closure exists.
-    call._keel_lib = library
-    return call
+    return codegen.load_kernel(path, nargs)
 
 
 def _get_kernel(path: str, nargs: int):
@@ -184,8 +187,8 @@ def _describe_call(args: tuple, kwargs: dict) -> dict:
                 "ndim": int(arg.ndim),
                 "c_contiguous": bool(arg.flags.c_contiguous),
             }
-            if dtype != "float64":
-                issues.append(f"arg{index}: dtype {dtype} != float64")
+            if dtype not in ("float64", "int64"):
+                issues.append(f"arg{index}: dtype {dtype} != float64/int64")
             elif arg.ndim != 1:
                 issues.append(f"arg{index}: ndim {arg.ndim} != 1")
             elif not arg.flags.c_contiguous:
@@ -202,12 +205,15 @@ def _describe_call(args: tuple, kwargs: dict) -> dict:
         issues.append("arguments have different lengths (zip truncates); not supported")
 
     shapes = None
+    dtypes = None
     if not issues:
         shapes = [entry["shape"] for entry in described]
+        dtypes = [entry["dtype"] for entry in described]
     return {
         "ok": not issues,
         "reason": "; ".join(issues) if issues else None,
         "shapes": shapes,
+        "dtypes": dtypes,
         "args": described,
     }
 

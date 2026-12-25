@@ -196,11 +196,13 @@ def main(argv: list[str] | None = None) -> int:
         tree = None
         changed = False
 
-    profiler = cProfile.Profile()
+    skip_profile = os.environ.get("KEEL_PROFILE_SKIP") == "1"
+    profiler = None if skip_profile else cProfile.Profile()
     exit_code = 0
     exception = None
 
-    profiler.enable()
+    if profiler is not None:
+        profiler.enable()
     try:
         if changed and tree is not None:
             _exec_tree(script, tree)
@@ -225,18 +227,29 @@ def main(argv: list[str] | None = None) -> int:
             "traceback": trace,
         }
     finally:
-        profiler.disable()
+        if profiler is not None:
+            profiler.disable()
 
-    total_ms, top = _hotspots(profiler, top_n)
+    if profiler is None:
+        profile_payload = {
+            "available": False,
+            "skipped": True,
+            "total_ms": 0.0,
+            "top": [],
+        }
+    else:
+        total_ms, top = _hotspots(profiler, top_n)
+        profile_payload = {
+            "available": True,
+            "skipped": False,
+            "total_ms": total_ms,
+            "top": top,
+        }
     payload = {
         "script": script,
         "exit_code": exit_code,
         "exception": exception,
-        "profile": {
-            "available": True,
-            "total_ms": total_ms,
-            "top": top,
-        },
+        "profile": profile_payload,
     }
     runtime_module = sys.modules.get("keel.runtime_opt")
     if runtime_module is not None:

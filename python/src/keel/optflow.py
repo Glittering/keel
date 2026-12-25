@@ -228,6 +228,27 @@ def cold_optimization(
             status="not_supported",
             reason="observed input shapes are incomplete; stays interpreted",
         )
+    accs = pattern.get("accumulators") if isinstance(pattern.get("accumulators"), list) else []
+    pattern_int = any(isinstance(acc, dict) and acc.get("kind") == "int" for acc in accs)
+    expected_dtype = "int64" if pattern_int else "float64"
+    dtypes = signature.get("dtypes")
+    if isinstance(dtypes, list):
+        for index, dtype in enumerate(dtypes):
+            if dtype != expected_dtype:
+                return _base(
+                    analysis,
+                    status="not_supported",
+                    reason=(
+                        f"observed inputs are not eligible (arg{index}: dtype {dtype} != "
+                        f"{expected_dtype}); stays interpreted"
+                    ),
+                )
+    if pattern.get("loop_kind") == "index" and len({tuple(shape) for shape in shapes}) > 1:
+        return _base(
+            analysis,
+            status="not_supported",
+            reason="index loop requires all inputs to have the same length; stays interpreted",
+        )
 
     build_dir = Path(tempfile.mkdtemp(prefix="keel-opt-"))
     try:
@@ -282,6 +303,7 @@ def cold_optimization(
                 "line": int(analysis["line"]),
                 "kernel_path": str(entry / kernel_path.name),
                 "shapes": shapes,
+                "pattern": pattern,
                 "threshold": DEFAULT_THRESHOLD,
                 "reps": DEFAULT_REPS,
                 "seed": DEFAULT_SEED,

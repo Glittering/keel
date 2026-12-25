@@ -1,6 +1,6 @@
 # Keel M5 规划：从「Agent 验收工具」到「一键加速器」
 
-> 状态：**P0 完成（v0.6.0，2026-12-25）；P1、P2 待实施**。执行时每完成一步勾选。
+> 状态：**P0 完成（v0.6.0）、P1 完成（v0.7.0，2026-12-25）；P2 待实施**。执行时每完成一步勾选。
 > 上游：`docs/VISION.md`（定位不变）、`docs/PLAN.md`（M0–M4 已完成）、`docs/DECISIONS.md`。
 > 本阶段要解决的用户原话：「现在的 keel 不是太好用……最简单的，不应该是用 keel run，或者 build 一下，
 > 然后 ai 就把代码给改好了，能够加速，能够用 C 等编译的地方都给处理好了。如果有些因为代码写的问题
@@ -92,26 +92,35 @@ keel build app.py    # 体检 + 预编译：分析热点 → 生成/验证 C 内
 
 ### 步骤
 
-1. **模式扩展**（`optimizer.extract_pattern` + `codegen.py` + `runtime_opt.py` 守卫；每模式独立测试类）
+1. [x] **模式扩展**（`optimizer.extract_pattern` + `codegen.py` + `runtime_opt.py` 守卫；每模式独立测试类）
    - S1 索引循环：`for i in range(len(a)): acc += a[i]*b[i]`（单参数 `range(n)` 同理）。
    - S2 多累加器 / 更多表达式：`acc1 += …; acc2 += …`；`acc += x*x`、`abs(x)`、`max(x,0)`、`x if x>0 else 0`。
    - S3 min/max 归约：`if x > m: m = x` 或 `m = max(m, x)` 的单循环。
    - S4 整数归约：int 累加器，C 侧 int64 + 溢出检测（越界即走守卫回退 Python 大整数）。
    - 每个模式必须过：3 组差分 + 12 组 fuzz + 守卫正反例 + 同机基准 ≥1.2x，才写缓存；
      编译通过但没到 1.2x 或未通过验证 → 报告写「已尝试，未启用」及原因，不静默丢失。
-2. **缓存命中免 profile**（`optflow.py` / `runner.py`）
+2. [x] **缓存命中免 profile**（`optflow.py` / `runner.py`）
    - 工作区缓存里有当前代码哈希的计划时，子进程跳过 cProfile、直接带守卫执行；
      报告标 `hotspot source: cached plan`，摘要/报告不再打印 cProfile 热点表。
    - 验收：`examples/hello_hotloop.py` 冷 / 热两次 `keel run` 的 wall 对比（热 startup < 冷 50%），
      `dot` 仍 applied 且加速比 ≥100x，输出一致。
-3. **建议引擎扩展**
+3. [x] **建议引擎扩展**
    - list/zip 归约直接生成 numpy 版本（含 dtype/shape 注意事项）；
    - 报告附「当前能被自动编译的写法清单」，让用户知道边界在哪。
-4. **演示样例**：新增 `examples/optimize_me.py`（3 个热点：1 个可编、1 个差一点、1 个需向量化）供 `keel build` 演示。
-5. **测试与验收**：每模式红→绿；全量测试；`keel build examples/optimize_me.py` 报告同时出现「已加速 1 / 没加速 2（带改法）」；
+4. [x] **演示样例**：新增 `examples/optimize_me.py`（3 个热点：1 个可编、1 个差一点、1 个需向量化）供 `keel build` 演示。
+5. [x] **测试与验收**：每模式红→绿；全量测试；`keel build examples/optimize_me.py` 报告同时出现「已加速 1 / 没加速 2（带改法）」；
    热启动耗时实测写入 `findings.md`。
 
 ---
+
+
+**P1 实施/验收记录（2026-12-25，v0.7.0）**：
+- 模式：`optimizer.py` 重写为 v2 模式（保留旧单累加器兼容字段）；支持索引循环（`range(len(a))` 与 `n = len(a); range(n)`）、多累加器（返回元组）、`abs/max/min/条件表达式`、`if x > m: m = x` 与 `m = max(m, x)` 的 max/min 归约、整数累加器（int64 输入 + `__builtin_add_overflow` 溢出回退 Python；`-fwrapv`）；`codegen.py` 新增自描述 v2 ABI（`keel_abi()`）+ 兼容旧 ABI；`runtime_opt.py` 按 pattern 选 float64/int64 守卫；`_verify.py` 按 pattern 生成 int/float 用例并比较元组/整数；`optflow.py` 校验观测 dtype、索引循环要求等长输入；
+- 缓存命中免 profile：`runner.py` 在命中缓存计划且非 `build` 时设 `KEEL_PROFILE_SKIP=1`，`_bootstrap.py` 跳过 cProfile 写 `profile.skipped=true`；记录 `hotspot_source="cached plan"`，报告标 Hotspot source 并说明跳过 profile；`keel build` 仍强制 profile 以继续报告剩余热点；建议引擎在无 profile 时用优化记录生成「已加速」；
+- 建议引擎：可编译但非本次目标的热点给 `not_selected` 提示；int 初值遇 float 输入仍给 `int_accumulator`；`input_not_eligible`/`guard_fallback` 文案补充 int64；
+- 样例 `examples/optimize_me.py`：`keel build` → 已加速 1（`dot_index` 索引循环，实测 141.8x）/ 没加速 2（`dot_int` 初值整数、`total_price` 字典字段）；
+- 实测热启动（`hello_hotloop.py`，3 次中位数）：冷 719.4 ms → 热 126.6 ms（17.6%，验收 <50% 通过）；`dot` 仍 applied；
+- 测试：新增 `tests/test_m5_patterns.py` 9 条（索引循环两种写法、多累加器、abs/max/条件表达式、min/max 归约 3 种、int64 正确性与溢出回退、守卫 dtype、optimize_me 集成、热启动免 profile、int64 端到端）；全量 124 条 → 123 通过（唯一失败仍是本机 `RLIMIT_CPU` 环境限制的 `test_cpu_quota_kills_and_marks_cpu_limit`）。
 
 ## 3. M5-P2：AI 闭环产品化（v0.8.0）
 

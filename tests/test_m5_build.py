@@ -49,7 +49,7 @@ def dot_idx(a, b):
     total = 0.0
     n = len(a)
     for i in range(n):
-        total += a[i] * b[i]
+        total += (a[i] * b[i]) / 2.0
     return total
 
 
