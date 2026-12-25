@@ -68,6 +68,8 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 ### S3 真实负载扩展与度量基线（`bench/workloads/`、`e2e.py`、`bench/workloads/baseline.json`、`tests/test_m8_workloads.py`）
 
+- **状态：已完成（2026-12-25）** —— 红测 `tests/test_m8_workloads.py` 10 条（先红后绿，红测提交见 `progress.md`）；新增 `call_chain.py`/`group_filter.py`/`io_batch.py`，`e2e.WORKLOADS` 扩为 8 个；`evaluate_e2e_gate` 支持 `expected_uncompiled`（须显式标记+原因、不得与 `compiled=true` 并存）、旧基线缺新负载给出 refresh 迁移提示；真实全量报告刷新 `bench/workloads/baseline.json` 并 `--check` 通过；旧 5 负载无回退。证据：D049、F041。
+
 - **先写测试**：
   1. 新增 3 个确定性负载脚本：
      - `call_chain.py`：热点函数内部调用 1–2 个纯 Python leaf helper（如 `scale(x)`、`bias(x)`）处理 40000 个 float，另有 `CALLS` 次外层调用；输出固定 `RESULT ...`。
@@ -161,3 +163,4 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 - 2026-12-25（S1）：红测 `tests/test_m8_platform_compile.py`；实现 canonical loop 修复（`bytecode_codegen.py`）；本机 3 通过 + 1 GNU gcc skip；全量 309 条 → 307 通过、1 skip、2 失败（已知 quota + 高负载 evidence 计时噪声）；D045/F037；待推送后 Ubuntu Actions 验证 GCC 真编译。
 - 2026-12-25（S1 续）：CI run `51813329034` Ubuntu 3.14 实测无 GCC `error:`，但 `test_generated_c_contains_vector_parallel_aligned_and_restrict` 因去掉 omp simd 失败；改为 canonical 谓词 `_i < end - 3` / `_j < _len - 3` 并保留 omp simd（`_fast_pragmas()` 恢复原样）；本地 5 条 S1 + 3 条 vector analysis 通过（1 GNU gcc skip）；待新 CI run 确认。
 - 2026-12-25（S2 续）：run `51818009842`/`51818876587`/`51820004233` Ubuntu 3.12/3.13/3.14 全绿；macOS 暴露计时敏感用例（optimize JSON、AOT cache、manual benchmark），按 D048 显式 `@perf_gate` 标记共享 CI runner 计时耦合用例（约 20 条，本地不带 CI 仍执行），并修复 Python 3.12 trace/comprehension 与 GCC chunked shard omp simd、增加 profile 丢失用户热点时截断 trace 兜底（红测 `ab89730`，实现 `3d598a8`）。run `51825809597` 六矩阵 6/6 `success`（macOS 3.12/3.13 曾排队取消，rerun failed 后通过）。**S2 完成**，下一步 S3 真实负载扩展。
+- 2026-12-25（S3）：新增 `call_chain.py`/`group_filter.py`/`io_batch.py`；`tests/test_m8_workloads.py` 10 条全绿；真实 8 负载基线 `/tmp/keel_m8_s3_full1.json`（6/8 编译，`group_filter` 已编译 7.61x，`call_chain`/`io_batch` 如实 `expected_uncompiled=true`），`--check` 真实复跑通过（`/tmp/keel_m8_s3_check.log`）；相关 `test_m7_e2e`/`test_m7_coverage`/`test_m8_workloads` 27 条 OK。**S3 完成**，下一步 S4 跨函数内联。

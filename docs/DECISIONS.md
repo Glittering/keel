@@ -434,3 +434,15 @@
   4. `bytecode_opt._select_job` 在 profile top 匹配不到入口脚本时，若恰有一条属于入口脚本且 `truncated=True` 的 trace，则选它返回 `trace_truncated` 原因而不是 `no_hotspot`；红测 `ab89730`，实现 `3d598a8`。
 - **验证**：GitHub Actions run `51825809597` 六个矩阵任务全部 `success`（macOS/Ubuntu × Python 3.12/3.13/3.14）；其中 macOS 任务因 runner 容量排队被取消后 `gh run rerun --failed` 重跑成功，最终 run conclusion `success`。本地 `tests.test_m8_ci_portability` + `tests.test_m6_trace` 21 条通过；`tests.test_m6_runtime.BytecodeJitTests.test_trace_truncated_gets_reason_and_category` 通过。
 - **代价/边界**：CI 共享 runner 上约 20 条时序/基准断言被显式跳过（有固定原因，本机/专用主机仍执行）；Linux 保留 `-march=native`，macOS 不加；不改变生成语义、不放松安全/差分/基准阈值逻辑。
+
+## D049：M8-S3 —— 真实负载扩展、expected_uncompiled 基线语义与旧基线迁移提示
+
+- **背景/证据**：M7 只有 5 个真实负载，S4/S5 需要 call_chain/group_filter/io_batch 作为目标；新负载在 S3 尚未实现对应优化，必须如实记录未编译状态，不能伪造 `compiled=true`，也要让旧 5 负载基线在检查 8 负载报告时给出明确迁移提示。
+- **决定**：
+  1. 新增 `bench/workloads/call_chain.py`（40000 float、`scale(x)`/`bias(x)` leaf helper、外层 `CALLS=120`，确定性 `RESULT -?N.N`）、`group_filter.py`（list[dict] `qty >= 3` 过滤 + `price * qty` 聚合，`CALLS=700`）、`io_batch.py`（TMPDIR 多行数值文本写入/读取/删除，hot `clean_parse_sum` strip+float+sum，`CALLS=250`）；`e2e.WORKLOADS` 扩为 8，schema 保持 `keel.m7.e2e.v1`（向后兼容）。
+  2. `evaluate_e2e_gate`：新增 `expected_uncompiled` 基线语义——基线未编译项必须 `expected_uncompiled=true` 且有非空 `reason`，且不得同时 `compiled=true`；当前报告缺少基线中的负载仍失败；当前报告出现基线没有的新负载 id 时失败并提示 `baseline missing workload: ... refresh baseline with keel bench --workloads --out bench/workloads/baseline.json`。
+  3. 真实运行 8 负载刷新 `bench/workloads/baseline.json`：`group_filter` 编译（7.61x e2e，内核 30.49x），`call_chain` 未编译（unsupported CALL to 'scale'）和 `io_batch` 未编译（不支持的累加器循环体）都标记 `expected_uncompiled=true` 且记录原因；覆盖率 75%≥0.6、旧 5 负载全部编译缓存命中。
+  4. `call_chain` 的 `CALLS` 定为 120：在默认 `cpu_ms=10000` 配额下，cProfile 对每元素两次 Python 调用开销约 10x，`CALLS=350` 会让冷构建 profiling 触发 cpu_limit，导致状态非 ok；120 时冷构建约 4s 内完成并如实给出 unsupported CALL 原因。S4 需在实现跨函数内联的同时解决高调用负载冷剖析成本/配额或按证据调整验收（已记 F041）。
+  5. 更新既有 `tests/test_m7_coverage.py::WorkloadCoverageTests`：断言原 5 负载全部编译且缓存命中，新增未编译项必须带 `expected_uncompiled=true`+原因（S4/S5 负责把它们变编译），不是放宽原 5 负载断言。
+- **验证**：`tests/test_m8_workloads.py` 10 条 OK（脚本确定性/类别特征、8 描述符、8 基线真实性、expected_uncompiled 各分支、旧基线迁移、新负载缺失、CLI 三新负载报告）；`tests.test_m7_e2e tests.test_m7_coverage tests.test_m8_workloads` 27 条 OK；真实 `keel bench --workloads --check bench/workloads/baseline.json` 退出 0 `门禁：通过`（`/tmp/keel_m8_s3_check.log`；编译 6/8，覆盖率 75%，回退率 0%，缓存 6/6/0）。
+- **代价/边界**：`expected_uncompiled` 仅用于已知且 S4/S5 待优化负载；S4/S5 达成后刷新基线时不得保留该标记；`call_chain` 未编译时热运行因无缓存每次重试冷剖析约 5.7s，属当前如实基线；不改变任何安全/差分/验证阈值。

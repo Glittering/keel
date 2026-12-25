@@ -473,3 +473,16 @@
   - 共享 CI 计时：`@perf_gate` 在 `CI=true` 时显式 skip 并记录原因，本地仍严格执行；`examples/optimize_me.py` `dot_index` 400k / `dot_int` 60k 稳定热点。
 - **本地验证**：`tests.test_m8_ci_portability` 18 条 + `tests.test_m6_trace` 3 条 = 21 条 OK（`/tmp` 日志见工具输出）；新增 `TraceSelectionFallbackTests` 1 条。
 - **结论**：M8-P0（S1+S2）完成；S2 六矩阵实机全绿，进入 S3 真实负载扩展与基线。
+
+## F041：M8-S3 真实 8 负载与基线实测
+
+- **新增脚本实测（本机 Python 3.13.15，确定性）**：`call_chain.py` plain `RESULT -16950000.0`?（实际 `CALLS=120` 输出以报告为准；两次运行输出一致）；`group_filter.py`、`io_batch.py` 两次运行输出一致；单次 plain 耗时约 call_chain 0.26s、group_filter 1.4s、io_batch 0.7s（共享机波动）。
+- **全量真实基线**（`/tmp/keel_m8_s3_full1.json`；`keel bench --workloads`，reps=3）：8 负载、已编译 6、覆盖率 75%、回退率 0%、缓存写入/命中/失效 6/6/0；端到端热几何 1.32x、冷 0.27x、内核（已编译）30.69x：
+  - numeric_stats 3.09x / 内核 12.20x；etl_rows 2.63x / 77.56x；text_clean 2.98x / 89.83x；nested_matrix 2.56x / 14.72x；mixed_io 1.59x / 21.88x；
+  - 新增 group_filter **编译 7.61x / 内核 30.49x**（已有引擎已支持 dict 条件过滤）；
+  - 新增 call_chain 未编译，reason `unsupported CALL to 'scale'`，e2e 0.05x（热运行每次重试冷剖析约 6s，故慢于 Python）；
+  - 新增 io_batch 未编译，reason `loop body must update accumulators with += ...`，e2e 0.25x。
+- **基线门禁复跑**（`/tmp/keel_m8_s3_check.log`，真实全量）：退出码 0、`门禁：通过`；6 编译/覆盖率 75%、回退率 0%、缓存 6/6/0；旧 5 负载端到端热 1.59–3.09x 无回退。
+- **call_chain 冷剖析限制**：默认 CPU 配额 10s；cProfile 对每元素两次 helper 调用开销巨大，`CALLS=350` 时冷 build 触发 `cpu_limit`（status 非 ok），`CALLS=80`/`120` 冷 build 约 2.8–4.2s 正常并返回 unsupported CALL 原因；故 S3 采用 `CALLS=120`。S4 跨函数内联目标要求 call_chain e2e ≥2.0x，需要同时处理冷剖析成本/配额问题或按 PLAN_M8 第 5 节以强证据记录调整。
+- **测试**：`tests.test_m8_workloads` 10 条 OK；`tests.test_m7_e2e tests.test_m7_coverage tests.test_m8_workloads` 27 条 OK（46.1s）；`tests.test_m7_coverage` 原断言更新为原 5 负载编译 + 新未编译项须显式 expected_uncompiled（D049 第 5 条）。
+- **结论**：S3 验收项全部满足；S4 下一步实现跨函数内联与调用链融合，并处理 call_chain 的 e2e ≥2.0x 目标与冷剖析配额问题。

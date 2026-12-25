@@ -256,3 +256,8 @@
 - 追加修复：Python 3.12 trace `f_trace_opcodes` 与 comprehension `STORE_FAST`+`LOAD_FAST` 兼容（红测 `12a431f` → `154cbeb`）；chunked dot/count shard guarded `#pragma omp simd`（红测 `0cdc4a1` → `fc9c866`）；`@perf_gate` 显式 CI 时序门禁跳过约 20 条（`7552bce`/`a0a3814`/`2694eec`/`3d7e49c`）；profile 丢失热点时单一截断 trace 兜底（红测 `ab89730` → 实现 `3d598a8`）；`examples/optimize_me.py` 热点规模稳定化。
 - 本地：`tests.test_m8_ci_portability` + `tests.test_m6_trace` 21 条 OK；`test_trace_truncated_gets_reason_and_category` OK。
 - 远端：GitHub Actions run `51825809597` 六矩阵全部 `success`（macOS/Ubuntu × 3.12/3.13/3.14；macOS 3.12/3.13 因 runner 排队取消后 rerun failed 成功）。证据 D048/F040。**M8-P0（S1+S2）完成，下一步 S3。**
+
+## M8-S3 完成（2026-12-25）
+- 红测 `tests/test_m8_workloads.py` 10 条（脚本确定性/类别特征、8 描述符、基线真实性、expected_uncompiled 分支、旧基线迁移提示、新负载缺失、CLI 三新负载报告）先提交。
+- 实现：新增 `bench/workloads/call_chain.py`（CALLS=120，避免默认 10s cpu_limit 下 cProfile 剖析超时）/`group_filter.py`/`io_batch.py`；`e2e.WORKLOADS` 8 项；`evaluate_e2e_gate` 增加 `expected_uncompiled` 语义（须显式标记+非空原因，不得与 compiled=true 并存）和 `baseline missing workload ... refresh baseline` 迁移提示；刷新 `bench/workloads/baseline.json`（6/8 编译，覆盖率 75%，group_filter 编译 7.61x；call_chain/io_batch 未编译且带 expected_uncompiled；`--check` 通过）。
+- 测试：`tests.test_m8_workloads` 10/10；`tests.test_m7_e2e tests.test_m7_coverage tests.test_m8_workloads` 27/27；真实复跑 `keel bench --workloads --check bench/workloads/baseline.json` 退出 0 `门禁：通过`（`/tmp/keel_m8_s3_check.log`）。证据 D049/F041。**M8-P1 进入 S4。**

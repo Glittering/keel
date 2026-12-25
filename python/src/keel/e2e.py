@@ -65,6 +65,27 @@ WORKLOADS: list[dict[str, Any]] = [
         "function": "sum_parsed",
         "description": "文件 I/O + 浮点解析 + 编译求和",
     },
+    {
+        "id": "call_chain",
+        "category": "call_chain",
+        "script": "call_chain.py",
+        "function": "call_chain",
+        "description": "热点循环调用纯 Python leaf helper（S4 跨函数内联目标）",
+    },
+    {
+        "id": "group_filter",
+        "category": "filter_aggregate",
+        "script": "group_filter.py",
+        "function": "filtered_total",
+        "description": "list[dict] 条件过滤 + 聚合（S5 过滤聚合目标）",
+    },
+    {
+        "id": "io_batch",
+        "category": "io_batch",
+        "script": "io_batch.py",
+        "function": "clean_parse_sum",
+        "description": "TMPDIR 多行数值文本批量清洗/解析/聚合（S5 批量 I/O 目标）",
+    },
 ]
 
 DEFAULT_GATE: dict[str, Any] = {
@@ -472,6 +493,32 @@ def evaluate_e2e_gate(
     for cid in sorted(base_cases):
         if cid not in cases:
             reasons.append(f"missing workload: {cid}")
+
+    for cid in sorted(cases):
+        if cid not in base_cases:
+            reasons.append(
+                f"baseline missing workload: {cid}; refresh baseline with "
+                "`keel bench --workloads --out bench/workloads/baseline.json` (old baseline migration)"
+            )
+
+    # A baseline may intentionally record a known-uncompiled workload, but it
+    # must be truthful: no compiled=true claim and an explicit reason; a case
+    # without the marker is treated as a regression.
+    for cid in sorted(base_cases):
+        base = base_cases[cid]
+        if not base.get("compiled"):
+            if base.get("expected_uncompiled") is not True:
+                reasons.append(
+                    f"baseline workload {cid} is uncompiled without expected_uncompiled=true"
+                )
+            elif not str(base.get("reason") or "").strip():
+                reasons.append(
+                    f"baseline workload {cid} is marked expected_uncompiled without a reason"
+                )
+        elif base.get("expected_uncompiled") is True:
+            reasons.append(
+                f"baseline workload {cid} cannot be both compiled=true and expected_uncompiled=true"
+            )
 
     if gate.get("require_status_ok", True):
         for cid in sorted(cases):

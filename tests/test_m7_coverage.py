@@ -439,18 +439,31 @@ class UnsupportedAdviceTests(unittest.TestCase):
 
 
 class WorkloadCoverageTests(unittest.TestCase):
-    def test_workload_baseline_compiles_all_five_after_s5(self):
+    def test_workload_baseline_compiles_original_five_after_s5(self):
         baseline = json.loads(
             (REPO / "bench" / "workloads" / "baseline.json").read_text(encoding="utf-8")
         )
         cases = baseline.get("cases") or []
         self.assertGreaterEqual(len(cases), 5, cases)
-        uncompiled = [c.get("id") for c in cases if not c.get("compiled")]
-        self.assertEqual(uncompiled, [], cases)
+        by_id = {str(c.get("id")): c for c in cases}
+        original = (
+            "numeric_stats",
+            "etl_rows",
+            "text_clean",
+            "nested_matrix",
+            "mixed_io",
+        )
+        for cid in original:
+            self.assertIn(cid, by_id, cases)
+            self.assertTrue(by_id[cid].get("compiled"), by_id.get(cid))
+            self.assertTrue(by_id[cid].get("hot_cache_hit"), by_id.get(cid))
+        # M8-S3 adds three workloads whose known-uncompiled baseline entries
+        # must be explicit; S4/S5 are responsible for making them compile.
+        uncompiled = [c for c in cases if not c.get("compiled")]
+        for case in uncompiled:
+            self.assertIs(case.get("expected_uncompiled"), True, case)
+            self.assertTrue(str(case.get("reason") or "").strip(), case)
         self.assertTrue(all(c.get("status") == "ok" for c in cases))
-        overall_coverage = sum(1 for c in cases if c.get("compiled")) / len(cases)
-        self.assertAlmostEqual(overall_coverage, 1.0, places=6)
-        self.assertTrue(all(c.get("hot_cache_hit") for c in cases), cases)
 
 
 if __name__ == "__main__":
