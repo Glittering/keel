@@ -201,8 +201,21 @@ def _ir_signature(ir: dict[str, Any]) -> str:
         "vars": ir.get("vars"),
         "entry": ir.get("entry"),
         "blocks": ir.get("blocks"),
+        "inlined_helpers": ir.get("inlined_helpers") or [],
     }
     return hashlib.sha256(_canonical(payload)).hexdigest()[:16]
+
+
+def _module_helpers(entry_abs: Path) -> dict[str, types.CodeType]:
+    """Compile entry source (no execution) and return top-level function codes."""
+    source = entry_abs.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(entry_abs))
+    module_code = compile(tree, str(entry_abs), "exec")
+    return {
+        const.co_name: const
+        for const in module_code.co_consts
+        if isinstance(const, types.CodeType)
+    }
 
 
 def _function_code(entry_abs: Path, function: str, line: int):
@@ -423,7 +436,8 @@ def cold_optimization(
 
     try:
         code = _function_code(entry_abs, function, line)
-        ir = bytecode_ir.build_ir(code, trace)
+        helpers = _module_helpers(entry_abs)
+        ir = bytecode_ir.build_ir(code, trace, helpers=helpers)
         ir = bytecode_passes.optimize_ir(ir)
     except bytecode_ir.NotCompilable as exc:
         return {
@@ -450,11 +464,14 @@ def cold_optimization(
         }
 
     signature = _ir_signature(ir)
+    inlined_helpers = ir.get("inlined_helpers") or []
     pattern = {
         "kind": "bytecode",
         "trace_signature": signature,
         "arg_spec": arg_spec,
     }
+    if inlined_helpers:
+        pattern["inlined_helpers"] = [h["name"] for h in inlined_helpers]
 
     issue = _arg_spec_issue(arg_spec)
     if issue is not None:
@@ -519,6 +536,7 @@ def cold_optimization(
             "pattern": pattern,
             "trace_signature": signature,
             "arg_spec": arg_spec,
+            "inlined_helpers": inlined_helpers,
             "hardware": hardware,
             "platform": platform_info,
             "created_at": _utc_now(),

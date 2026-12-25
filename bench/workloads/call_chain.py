@@ -1,6 +1,6 @@
 """M8 workload: hot loop calling pure-Python leaf helpers (S4 inlining target)."""
 
-CALLS = 120
+CALLS = 170
 
 
 def scale(x):

@@ -240,6 +240,38 @@ def _plan_from_entry(entry: Path) -> dict[str, Any] | None:
     trace_signature = meta.get("trace_signature")
     if not isinstance(trace_signature, str) or not trace_signature:
         return None
+    raw_helpers = meta.get("inlined_helpers")
+    inlined_helpers: list[dict[str, Any]] = []
+    if raw_helpers is not None:
+        if not isinstance(raw_helpers, list):
+            return None
+        for item in raw_helpers:
+            if not isinstance(item, dict):
+                return None
+            name = item.get("name")
+            code_sha = item.get("code_sha")
+            if not isinstance(name, str) or not name:
+                return None
+            if not isinstance(code_sha, str) or not code_sha:
+                return None
+            params = item.get("params")
+            if params is not None and (
+                not isinstance(params, list)
+                or not all(isinstance(p, str) for p in params)
+            ):
+                return None
+            line_info: int | None = None
+            raw_line = item.get("line")
+            if isinstance(raw_line, int) and not isinstance(raw_line, bool):
+                line_info = raw_line
+            inlined_helpers.append(
+                {
+                    "name": name,
+                    "code_sha": code_sha,
+                    "params": list(params or []),
+                    "line": line_info,
+                }
+            )
     return {
         "key": key,
         "code_hash": code_hash,
@@ -251,6 +283,7 @@ def _plan_from_entry(entry: Path) -> dict[str, Any] | None:
         "shapes": None,
         "arg_spec": arg_spec,
         "trace_signature": trace_signature,
+        "inlined_helpers": inlined_helpers,
         "nargs": len(arg_spec),
         "hardware": hardware,
         "platform": platform,

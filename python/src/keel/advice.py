@@ -616,7 +616,13 @@ def _explain_hotspot(
             + str(internal).strip()
             + "），为保证结果与纯 Python 一致，没有生成特化内核"
         )
-        if "generator expression" in lowered or "constant type code" in lowered:
+        if "not inlinable" in lowered or "不可内联" in lowered:
+            suggestion_text = (
+                "辅助函数目前只能自动内联只含参数、常量和算术运算并单一 return 的直线函数；"
+                "把辅助函数里的属性访问、额外函数调用或分支循环改写成内联表达式/移到循环外，"
+                "再跑一次 keel build 就能生成内核。"
+            )
+        elif "generator expression" in lowered or "constant type code" in lowered:
             suggestion_text = (
                 "把生成器表达式 `(x for x in xs)` 改写成列表推导 `[x for x in xs]` "
                 "或普通 for 循环（当前支持直接消费的结果循环），再跑一次 keel build。"
@@ -947,6 +953,9 @@ def build_advice(
                 "cache": "hit" if cache_info.get("hit") else "written",
                 "self_ms": opt_hotspot.get("self_ms", 0.0),
                 "share": opt_hotspot.get("share", 0.0),
+                "inlined_helpers": list(
+                    (opt.get("pattern") or {}).get("inlined_helpers") or []
+                ),
             }
         )
 

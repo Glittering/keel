@@ -22,6 +22,7 @@ from __future__ import annotations
 import copy
 import dis
 import heapq
+import inspect
 import types
 from typing import Any, Callable, Mapping
 
@@ -30,6 +31,9 @@ SCHEMA = "keel.m6.ir.v1"
 NUMERIC_TYPES = frozenset({"int", "float", "bool"})
 ALLOWED_GLOBALS = frozenset({"len", "range", "enumerate", "zip"})
 MAX_TUPLE = 4
+MAX_INLINE_DEPTH = 3
+MAX_HELPER_INSTRS = 64
+MAX_TOTAL_INLINE_INSNS = 512
 
 BINARY_KINDS = {
     "+": "add",
@@ -613,12 +617,22 @@ def _rewrite_inline_comprehensions(instructions: list[Any]) -> list[Any]:
     return result
 
 
-def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def build_ir(
+    fn: Any,
+    trace: Mapping[str, Any] | None = None,
+    *,
+    helpers: Mapping[str, Any] | None = None,
+    module_globals: Mapping[str, Any] | None = None,
+    _active_helpers: set[str] | None = None,
+    _inline_depth: int = 0,
+) -> dict[str, Any]:
     """Lower `fn`'s bytecode into `keel.m6.ir.v1` using S1 type feedback.
 
     `fn` may be a Python function or a bare code object (the parent optimizer
     compiles the entry source and extracts the code object without executing
-    user code).
+    user code). Pure leaf helpers (parameters/constants/arithmetic, single
+    return) referenced from the entry module are inlined into the caller IR;
+    their code fingerprints are recorded in `inlined_helpers`.
     """
     if isinstance(fn, types.CodeType):
         code = fn
@@ -628,6 +642,33 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if code is None:
             raise ValueError("build_ir expects a Python function or code object")
         display_name = getattr(fn, "__qualname__", getattr(fn, "__name__", "<unknown>"))
+        if module_globals is None:
+            module_globals = getattr(fn, "__globals__", None)
+
+    active_helpers = set(_active_helpers or ())
+    active_helpers.add(code.co_name)
+    inline_depth = int(_inline_depth)
+    inlined_meta: list[dict[str, Any]] = []
+    inline_budget = {"used": 0}
+
+    def _resolve_helper_code(name: str) -> types.CodeType | None:
+        obj: Any = None
+        found = False
+        if helpers is not None and name in helpers:
+            obj = helpers[name]
+            found = True
+        elif isinstance(module_globals, Mapping) and name in module_globals:
+            obj = module_globals[name]
+            found = True
+        if not found:
+            return None
+        if isinstance(obj, types.CodeType):
+            return obj
+        if callable(obj):
+            candidate = getattr(obj, "__code__", None)
+            if isinstance(candidate, types.CodeType):
+                return candidate
+        return None
 
     var_types = _var_types_from_trace(trace)
     arg_names = list(code.co_varnames[: code.co_argcount])
@@ -666,10 +707,196 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
     vars_table: dict[str, str] = dict(var_types)
 
     def new_temp(prefix: str, type_name: str) -> str:
+        if prefix not in counters:
+            counters[prefix] = 0
         name = f"{prefix}{counters[prefix]}"
         counters[prefix] += 1
         vars_table[name] = type_name
         return name
+
+    def _simple_operand(item: Mapping[str, Any], offset: int) -> Any:
+        if (
+            "values" in item
+            or "builtin" in item
+            or "helper" in item
+            or ("const" not in item and "name" not in item)
+        ):
+            raise NotCompilable(
+                f"unsupported helper argument ({item.get('type')!r}) at offset {offset}"
+            )
+        if "const" in item:
+            return {"const": item["const"]}
+        return item["name"]
+
+    def _map_helper_operand(value: Any, mapping: Mapping[str, str]) -> Any:
+        if isinstance(value, str):
+            return mapping.get(value, value)
+        if isinstance(value, dict):
+            return dict(value)
+        return value
+
+    def _inline_helper_call(
+        helper_name: str,
+        helper_code: types.CodeType,
+        args: list[dict[str, Any]],
+        instrs_out: list[dict[str, Any]],
+        stack: list[dict[str, Any]],
+        offset: int,
+    ) -> None:
+        if helper_name in active_helpers:
+            raise NotCompilable(
+                f"helper {helper_name!r} 不可内联：递归调用（recursive helper call）"
+            )
+        if inline_depth + 1 > MAX_INLINE_DEPTH:
+            raise NotCompilable(
+                f"helper {helper_name!r} exceeds inline depth budget {MAX_INLINE_DEPTH}（超过内联深度预算）"
+            )
+        if (
+            helper_code.co_kwonlyargcount
+            or helper_code.co_flags
+            & (
+                inspect.CO_VARARGS
+                | inspect.CO_VARKEYWORDS
+                | inspect.CO_GENERATOR
+                | inspect.CO_COROUTINE
+                | inspect.CO_ASYNC_GENERATOR
+            )
+        ):
+            raise NotCompilable(
+                f"helper {helper_name!r} is not inlinable（辅助函数不可内联：仅支持普通位置参数函数）"
+            )
+        h_args = list(helper_code.co_varnames[: helper_code.co_argcount])
+        if len(args) != len(h_args):
+            raise NotCompilable(
+                f"helper {helper_name!r} is not inlinable（辅助函数不可内联：调用参数个数不匹配）"
+            )
+        arg_operands: list[Any] = []
+        arg_types: list[str] = []
+        for arg in args:
+            atype = arg.get("type")
+            if atype not in ("int", "float"):
+                raise NotCompilable(
+                    f"helper {helper_name!r} is not inlinable（辅助函数不可内联：参数类型 {atype!r} 只支持 int/float）"
+                )
+            arg_operands.append(_simple_operand(arg, offset))
+            arg_types.append(atype)
+        synthetic_trace = {
+            "arg_names": h_args,
+            "arg_types": list(arg_types),
+            "locals_types": {n: [t] for n, t in zip(h_args, arg_types)},
+            "container_elem_types": {},
+            "container_layouts": {},
+        }
+        try:
+            helper_ir = build_ir(
+                helper_code,
+                synthetic_trace,
+                helpers=helpers,
+                module_globals=module_globals,
+                _active_helpers=active_helpers | {helper_name},
+                _inline_depth=inline_depth + 1,
+            )
+        except NotCompilable as exc:
+            raise NotCompilable(
+                f"helper {helper_name!r} is not inlinable（辅助函数不可内联：仅支持只含参数/常量/算术运算和单一 return 的直线函数）: {exc}"
+            ) from exc
+        hblocks = helper_ir.get("blocks") or []
+        if len(hblocks) != 1:
+            raise NotCompilable(
+                f"helper {helper_name!r} is not inlinable（辅助函数不可内联：只支持没有分支/循环的直线函数）"
+            )
+        hterm = hblocks[0].get("term") or {}
+        if hterm.get("op") != "return":
+            raise NotCompilable(
+                f"helper {helper_name!r} is not inlinable（辅助函数不可内联：只支持单一 return 的直线函数）"
+            )
+        h_instrs = hblocks[0].get("instrs") or []
+        if len(h_instrs) > MAX_HELPER_INSTRS:
+            raise NotCompilable(
+                f"helper {helper_name!r} exceeds inline size budget {MAX_HELPER_INSTRS} instructions（辅助函数过大，超过内联大小预算）"
+            )
+        inline_budget["used"] += len(h_instrs) + 1
+        if inline_budget["used"] > MAX_TOTAL_INLINE_INSNS:
+            raise NotCompilable(
+                f"inlined helpers exceed total size budget {MAX_TOTAL_INLINE_INSNS} instructions（内联总大小预算超限）"
+            )
+        for hi in h_instrs:
+            if hi.get("op") not in ("binop", "unary", "move"):
+                raise NotCompilable(
+                    f"helper {helper_name!r} is not inlinable（辅助函数不可内联：只支持参数/常量/算术和单一 return）: unsupported helper op {hi.get('op')!r}"
+                )
+        ret_type = hterm.get("type")
+        if ret_type not in ("int", "float"):
+            raise NotCompilable(
+                f"helper {helper_name!r} is not inlinable（辅助函数不可内联：返回值必须为 int/float 数值）: return type {ret_type!r}"
+            )
+        mapping: dict[str, str] = {}
+        for vname, vtype in (helper_ir.get("vars") or {}).items():
+            mapping[vname] = new_temp("h", vtype)
+        for pname, arg_op, atype in zip(h_args, arg_operands, arg_types):
+            instrs_out.append(
+                {
+                    "op": "move",
+                    "dst": mapping[pname],
+                    "src": arg_op,
+                    "type": atype,
+                }
+            )
+        for hi in h_instrs:
+            hop = hi["op"]
+            if hop == "move":
+                instrs_out.append(
+                    {
+                        "op": "move",
+                        "dst": mapping[hi["dst"]],
+                        "src": _map_helper_operand(hi["src"], mapping),
+                        "type": hi["type"],
+                    }
+                )
+            elif hop == "binop":
+                instrs_out.append(
+                    {
+                        "op": "binop",
+                        "dst": mapping[hi["dst"]],
+                        "kind": hi["kind"],
+                        "left": _map_helper_operand(hi["left"], mapping),
+                        "right": _map_helper_operand(hi["right"], mapping),
+                        "type": hi["type"],
+                    }
+                )
+            else:
+                instrs_out.append(
+                    {
+                        "op": "unary",
+                        "dst": mapping[hi["dst"]],
+                        "kind": hi["kind"],
+                        "src": _map_helper_operand(hi["src"], mapping),
+                        "type": hi["type"],
+                    }
+                )
+        result_temp = new_temp("t", ret_type)
+        instrs_out.append(
+            {
+                "op": "move",
+                "dst": result_temp,
+                "src": _map_helper_operand(hterm.get("value"), mapping),
+                "type": ret_type,
+            }
+        )
+        stack.append({"name": result_temp, "type": ret_type})
+
+        from .bytecode_trace import code_fingerprint
+
+        direct = {
+            "name": helper_name,
+            "code_sha": code_fingerprint(helper_code),
+            "params": list(h_args),
+            "line": int(helper_code.co_firstlineno),
+        }
+        for entry in [direct, *(helper_ir.get("inlined_helpers") or [])]:
+            key = (entry.get("name"), entry.get("code_sha"))
+            if all((x.get("name"), x.get("code_sha")) != key for x in inlined_meta):
+                inlined_meta.append(entry)
 
     # offset -> (entry stack, processed flag)
     states: dict[int, list[dict[str, Any]]] = {}
@@ -805,15 +1032,34 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                     stack.append({"name": name, "type": tname})
             elif op == "LOAD_GLOBAL":
                 name = ins.argval
-                stack.append({"builtin": name, "type": "builtin"})
+                if _resolve_helper_code(name) is not None:
+                    stack.append({"helper": name, "name": name, "type": "helper"})
+                else:
+                    stack.append({"builtin": name, "type": "builtin"})
             elif op == "CALL":
                 nargs = ins.arg if isinstance(ins.arg, int) else ins.argval
-                if nargs not in (1, 2):
+                if not isinstance(nargs, int) or nargs < 0 or nargs > 4:
                     raise NotCompilable(
                         f"unsupported CALL with {nargs} args at offset {offset}"
                     )
                 args = [pop(offset) for _ in range(nargs)][::-1]
                 target = pop(offset)
+                if target.get("type") == "helper":
+                    helper_name = target.get("helper")
+                    helper_code = _resolve_helper_code(helper_name)
+                    if helper_code is None:
+                        raise NotCompilable(
+                            f"helper {helper_name!r} is not inlinable（辅助函数不可内联：找不到函数定义）"
+                        )
+                    _inline_helper_call(
+                        helper_name, helper_code, args, instrs_out, stack, offset
+                    )
+                    idx += 1
+                    continue
+                if nargs not in (1, 2):
+                    raise NotCompilable(
+                        f"unsupported CALL with {nargs} args at offset {offset}"
+                    )
                 builtin = target.get("builtin") if target.get("type") == "builtin" else None
                 if builtin not in ALLOWED_GLOBALS:
                     raise NotCompilable(
@@ -1421,6 +1667,7 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
         "vars": vars_table,
         "entry": label(instructions[0].offset),
         "blocks": ordered_blocks,
+        "inlined_helpers": inlined_meta,
     }
 
 

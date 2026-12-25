@@ -151,6 +151,44 @@ def _bytecode_guard(args: tuple, plan: dict):
     return True, None
 
 
+def _inlined_helpers_ok(fn, plan: dict, fp_cache: dict):
+    helpers = plan.get("inlined_helpers")
+    if not helpers:
+        return True, None
+    if not isinstance(helpers, list):
+        return False, "inlined helper metadata is malformed"
+    globals_ = getattr(fn, "__globals__", None)
+    if not isinstance(globals_, dict):
+        return False, "function globals unavailable for inlined helper guard"
+    from .bytecode_trace import code_fingerprint
+
+    for item in helpers:
+        if not isinstance(item, dict):
+            return False, "inlined helper metadata is malformed"
+        name = item.get("name")
+        expected = item.get("code_sha")
+        if not isinstance(name, str) or not isinstance(expected, str):
+            return False, "inlined helper metadata is malformed"
+        current = globals_.get(name)
+        current_code = getattr(current, "__code__", None)
+        if current_code is None:
+            return False, (
+                f"内联辅助函数 `{name}` 已被重新定义或缺失（找不到函数代码）"
+            )
+        cache_key = id(current_code)
+        cached = fp_cache.get(cache_key)
+        if cached is not None and cached[0] is current_code:
+            actual = cached[1]
+        else:
+            actual = code_fingerprint(current_code)
+            fp_cache[cache_key] = (current_code, actual)
+        if actual != expected:
+            return False, (
+                f"内联辅助函数 `{name}` 已被重新定义/替换（源码指纹不一致）"
+            )
+    return True, None
+
+
 def _copy_metadata(wrapper, fn, name: str) -> None:
     wrapper.__name__ = getattr(fn, "__name__", name)
     wrapper.__qualname__ = getattr(fn, "__qualname__", getattr(fn, "__name__", name))
@@ -208,6 +246,8 @@ def wrap_with_kernel(fn, name: str, plans: list, stats: dict):
     single_positions = _plan_seq_positions(single_plan) if single_plan is not None else []
     single_nargs = single_plan.get("nargs") if single_plan is not None else None
 
+    helper_fp_cache: dict = {}
+
     def wrapper(*args, **kwargs):
         stats["calls"] = int(stats.get("calls", 0)) + 1
         if kwargs:
@@ -236,6 +276,8 @@ def wrap_with_kernel(fn, name: str, plans: list, stats: dict):
             )
             if is_bytecode:
                 ok, reason = _bytecode_guard(args, plan)
+                if ok:
+                    ok, reason = _inlined_helpers_ok(fn, plan, helper_fp_cache)
             else:
                 ok, reason = guard_arrays(args, plan)
             if not ok:

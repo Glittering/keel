@@ -97,8 +97,12 @@ def _advice_markdown(record: dict[str, Any]) -> list[str]:
             ]
         )
         for item in accelerated:
+            inlined = item.get("inlined_helpers") or []
+            func_label = f"`{item.get('function')}`"
+            if inlined:
+                func_label += f"（内联 {'、'.join(str(x) for x in inlined)}）"
             lines.append(
-                f"| `{item.get('function')}` | `{_pretty_location(record, item)}` | "
+                f"| {func_label} | `{_pretty_location(record, item)}` | "
                 f"{_fmt_num(item.get('baseline_ms'), 2)} | {_fmt_num(item.get('kernel_ms'), 2)} | "
                 f"{_fmt_num(item.get('speedup'), 2)}x | {_cache_label(item.get('cache'))} |"
             )
@@ -460,9 +464,13 @@ def render_build_summary(
     if accelerated:
         for index, item in enumerate(accelerated, start=1):
             speed = _fmt_num(item.get("speedup"), 1)
+            inlined = item.get("inlined_helpers") or []
+            inline_note = (
+                f"（已内联 {'、'.join(str(x) for x in inlined)}）" if inlined else ""
+            )
             lines.append(
                 f"  {index}. {item.get('function')}（{_pretty_location(record, item)}）"
-                f" 加速 {speed}x，缓存{_cache_label(item.get('cache'))}"
+                f" 加速 {speed}x{inline_note}，缓存{_cache_label(item.get('cache'))}"
             )
     else:
         lines.append("  （无）")
