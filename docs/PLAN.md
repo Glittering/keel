@@ -7,7 +7,7 @@
 
 | 阶段 | 目标 | 产出 | 状态 |
 |---|---|---|---|
-| M0 | 规划与骨架 | 文档、CLI 骨架、示例 | 完成（MIT；PyPI `keel-runtime-py`，D022） |
+| M0 | 规划与骨架 | 文档、CLI 骨架、示例 | 完成（MIT；PyPI `keel-py`，D023；原 `keel-runtime-py`，D022） |
 | M1 | 安全运行与观察 | `keel run` 沙箱 + 配额 + 运行记录 + 热点报告 | **完成**（26 条测试通过） |
 | M2 | 自适应原生加速 | 热点特化 → 原生内核 → 守卫 → 回退 → 缓存 → 基准 | **完成**（49 条测试通过） |
 | M3 | 自动证据与验收 | 测试套件接入、差分、fuzz、证据包与 verdict | **完成**（73 条测试通过） |
@@ -22,7 +22,7 @@
 - [x] `README.md` / `docs/VISION.md` / `docs/ARCHITECTURE.md` / `docs/DECISIONS.md`
 - [x] `keel` CLI（`status` / `plan` / `run`）
 - [x] `examples/hello_hotloop.py` 验收样例（输入构造已修正，使 `dot` 为真实热点，D013）
-- [x] 发布前补齐 LICENSE（MIT，`Copyright (c) 2026 Glittering`）与 PyPI 包名检查（`keel-runtime` 已被无关项目占用 → 发行名 `keel-runtime-py`，导入名/CLI 仍为 `keel`；仓库 `Glittering/keel`，D022/F016）
+- [x] 发布前补齐 LICENSE（MIT，`Copyright (c) 2026 Glittering`）与 PyPI 包名检查（`keel-runtime` 已被无关项目占用 → 发行名 `keel-runtime-py`，导入名/CLI 仍为 `keel`；仓库 `Glittering/keel`，D022/F016；0.5.0 起改为 `keel-py`，D023）
 
 **验收**：`pip install -e python && keel status` 可运行（已用 Python 3.13 venv 验证）。
 
@@ -201,5 +201,5 @@
 
 - ~~Go daemon 从 M1 就拆分，还是先纯 Python runner、再抽 daemon？~~ 已决定（D011）：M1 纯 Python runner，Go daemon 延后到 M2 评估；接口保持 CLI / JSONL / JSON 语言无关。
 - Numba 作为 M2 唯一后端是否足够验证闭环？倾向：先证明一条路，再加后端；实施前先验证 Python 3.13 环境兼容性。
-- ~~包名 `keel-runtime` 是否与 PyPI 现有包冲突？~~ 已查：PyPI `keel-runtime` 已被无关项目占用（0.3.0）；改发行名 `keel-runtime-py`（D022），导入名/CLI 不变。
+- ~~包名 `keel-runtime` 是否与 PyPI 现有包冲突？~~ 已查：PyPI `keel-runtime` 已被无关项目占用（0.3.0）；改发行名 `keel-runtime-py`（D022），导入名/CLI 不变；随后 `keel` 仍被占用（2018 年的 0.1 项目），0.5.0 起再改为 `keel-py`（D023）。
 - Linux `full` 沙箱（bwrap）需要 Linux 实机验证后才能作为已证实的隔离能力。

@@ -191,3 +191,11 @@
   4. 发布方式：在 `python/` 用 `python -m build` 产出 wheel 与 sdist，`twine check` 校验元数据；GitHub 用 `gh release create v0.4.0`（附构建产物）；PyPI 用 `twine upload` 上传（需要用户提供 PyPI API token，不写入仓库/日志）；发布后用干净临时 venv 从 wheel 安装并冒烟测试 `keel --version`/`keel status`/`keel run examples/infinite_loop.py`。
 - **代价/边界**：发行名与仓库名不同（`keel-runtime-py` vs `keel`），文档与 `pip install` 命令必须写清；`keel-runtime` 名称不可用；用户需为 PyPI 提供 API token 或自行上传；后续版本发布需先改版本号、重新构建、打新 tag。
 - **证据/验证**：F016（构建产物、`twine check`、102 条测试回归、wheel 安装冒烟、GitHub Release 与 PyPI 页面）。
+
+## D023：PyPI 发行名由 `keel-runtime-py` 改为 `keel-py`，版本 0.5.0
+
+- **背景**：用户觉得 `keel-runtime-py` 太长，要求直接改成 `keel`。
+- **证据**：2026-12-25 复查 PyPI JSON API：`keel` 仍返回 200（无关项目 `keel` 0.1，2018-06-06 上传，摘要 “Kill proccesses effectively and easily”，作者 Anguel Hristozov），无法占用；候选短名 `keel-py`、`keel-run`、`keelrt`、`keel-rt`、`keel-lang` 返回 404（可用），`keelpy`、`keel-cli`、`keel-core` 已被占用。`keel-py` 与现有 HTTP 包无冲突。
+- **决定**（用户确认）：PyPI 发行名改为 `keel-py`；导入包与 CLI 仍为 `keel`；`pyproject.toml` 与 `keel.__version__` 升至 `0.5.0`；README/ARCHITECTURE/PLAN 更新安装命令；旧名 `keel-runtime-py` 保留已发布的 0.4.0 不再更新，新版本发布到 `keel-py`。
+- **代价/边界**：PyPI 上换名等于新建项目，旧安装不会自动升级到 `keel-py`（需先 `pip uninstall keel-runtime-py` 再 `pip install keel-py`）；`keel` 名称不可用，除非向 PyPI 提交 PEP 541 名称申请（成功率低、周期长）；用户需自行用同一 PyPI 账号 `twine upload` 新发行名。
+- **验证**：`python -m build python` 产出 `keel_py-0.5.0-*.whl` / `.tar.gz`，`twine check` 通过；全新 venv 从 wheel 安装后 `keel --version` 输出 `keel 0.5.0`，`keel run` 冒烟通过；全量 102 条测试通过。

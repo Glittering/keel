@@ -3,8 +3,8 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "keel-runtime-py"
-version = "0.4.0"
+name = "keel-py"
+version = "0.5.0"
 description = "Keel: default-safe execution, adaptive native acceleration, and evidence-based acceptance for ordinary Python."
 readme = { text = "Keel: default-safe execution, adaptive native acceleration, and evidence-based acceptance for ordinary Python.", content-type = "text/markdown" }
 requires-python = ">=3.10"

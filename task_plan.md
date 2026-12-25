@@ -5,6 +5,8 @@
 
 ## 当前目标
 
+**PyPI 改名：`keel-runtime-py` → `keel-py`，版本 0.5.0（2026-12-25，D023）**：`keel` 仍被 2018 年无关项目占用；`keel-py` 可用。已改 `python/pyproject.toml`、`keel.__version__`、README/ARCHITECTURE/PLAN/DECISIONS，重新构建并 `twine check` 通过，新 wheel 干净 venv 冒烟通过（`keel 0.5.0`）；全量测试 101/102（唯一失败 `test_cpu_quota_kills_and_marks_cpu_limit`：本机当前不强制执行 `RLIMIT_CPU`，用 3 行独立脚本复现，与本次改名无关）。
+
 **M4 已完成（2026-12-25），并发布 v0.4.0（D022/F016）**：GitHub `Glittering/keel` 公开、GitHub Release + PyPI `keel-runtime-py`、MIT；`docs/PLAN.md` 规划内 M0–M4 全部完成，后续可选 Linux bwrap 与 pytest 实机验证、可选托管 PR 集成。
 
 M4 验收结果（docs/PLAN.md，全部通过；证据见 findings F014、D020）：

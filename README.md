@@ -144,7 +144,7 @@ keel/
 
 ## 下一步
 
-M1（安全运行与观察）、M2（自适应原生加速）、M3（自动证据与验收）与 M4（Agent 闭环）均已完成并通过 102 条测试。M4 的本地 PR/auto 合并、拒绝/回退、审计与 Skill 已端到端验证（见 `findings.md` F014）；共享机器高负载下的计时验收漂移已用交错采样与配对差中位数修正（D021/F015）。发布信息：GitHub `Glittering/keel`、PyPI `keel-runtime-py`、MIT（D022/F016）。后续可选：Linux bwrap 与 pytest 实机验证、接入托管 PR 服务。
+M1（安全运行与观察）、M2（自适应原生加速）、M3（自动证据与验收）与 M4（Agent 闭环）均已完成并通过 102 条测试。M4 的本地 PR/auto 合并、拒绝/回退、审计与 Skill 已端到端验证（见 `findings.md` F014）；共享机器高负载下的计时验收漂移已用交错采样与配对差中位数修正（D021/F015）。发布信息：GitHub `Glittering/keel`、PyPI `keel-py`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。后续可选：Linux bwrap 与 pytest 实机验证、接入托管 PR 服务。
 
 ## License
 
@@ -153,6 +153,7 @@ M1（安全运行与观察）、M2（自适应原生加速）、M3（自动证�
 ## 发布
 
 - GitHub: <https://github.com/Glittering/keel>（tag `v0.4.0` 起）
-- PyPI 发行名：`keel-runtime-py`（导入名与 CLI 仍为 `keel`；原 `keel-runtime` 已被无关项目占用）
-  - `pip install keel-runtime-py`
-  - `pip install "keel-runtime-py[optimize]"`（额外装 numpy，用于优化/加速示例）
+- PyPI 发行名：`keel-py`（导入名与 CLI 仍为 `keel`；`keel`、`keel-runtime` 已被无关项目占用，故 V0.5.0 起由 `keel-runtime-py` 改名）
+  - `pip install keel-py`
+  - `pip install "keel-py[optimize]"`（额外装 numpy，用于优化/加速示例）
+  - 旧发行名 `keel-runtime-py` 只发布到 0.4.0，之后的版本请使用 `keel-py`
