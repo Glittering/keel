@@ -5,6 +5,8 @@
 
 ## 当前目标
 
+**M7 计划已敲定（2026-12-25，D035）：端到端可用性与性能补齐（`docs/PLAN_M7.md`，S1–S8，三阶段 v0.13.0–v0.15.0）** —— S1 端到端度量与真实工作负载集 → S2 业务行校验优化 → S3 嵌套循环与小函数开销 → S4 常见写法覆盖 → S5 字符串/文本循环 → S6 `keel optimize` 一条命令 AI 闭环 → S7 启动剖析与 AOT 预编译缓存 → S8 平台自诊断/CI 矩阵/发布收尾。每步测试先行，严格按计划推进；S1 待实施。
+
 **M6 全部完成（S1–S10，2026-12-25），M6-P3 版本 v0.12.0**：S9 AI 字节码优化闭环（D033/F027）+ S10 性能回归门禁与度量（D034/F028）完成；`keel bench` 子命令、`bench/` 5 类样例与 C 参考、可执行 `bench/run_ci.sh`、`bench/baseline.json` 就绪；M6 十套件 107 条全绿；全量 238 条 → 237 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
 
 **PyPI 改名：`keel-runtime-py` → `keel-rt`，版本 0.5.0（2026-12-25，D023）**：`keel` 被占用，`keel-py` 被 PyPI ultranormalize 相似性规则拒绝（碰撞已有 `keelpy`），`keel-run` 碰撞 `keelrun`；`keel-rt` 上传成功 https://pypi.org/project/keel-rt/0.5.0/ ，已改 `python/pyproject.toml`、`keel.__version__`、README/ARCHITECTURE/PLAN/DECISIONS，重新构建并 `twine check` 通过，全新 venv 从 PyPI `pip install keel-rt` 后 `keel 0.5.0` 冒烟通过；全量测试 101/102（唯一失败 `test_cpu_quota_kills_and_marks_cpu_limit`：本机当前不强制执行 `RLIMIT_CPU`，用 3 行独立脚本复现，与本次改名无关）。

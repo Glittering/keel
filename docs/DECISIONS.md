@@ -309,3 +309,10 @@
   5. **`bench/run_ci.sh`**：自动定位仓库与 Python（`PYTHON` 环境变量 > `.venv/bin/python` > `python3`），`PYTHONPATH` 指向 `python/src`，输出默认 `bench/last-report.json`（已加入 `.gitignore`），可被 `KEEL_BENCH_OUT` 覆盖，固定 `--suite bench --check bench/baseline.json` 并透传额外参数。
 - **代价/边界**：模块级 `DATA` 在每次冷/热启动时都会构造（真实脚本本来也会构造输入，冷热启动指标包含这部分开销）；`strings` 样例按设计不编译（字符串逐字符循环不在字节码白名单内），用它的 20% 覆盖缺口度量“不可编译写法保持解释执行并给出原因”；C 参考是各自独立的手写 harness（确定性输入、预热 3 次、31/21 次中位数、checksum），与 keel 内核的计时边界大体一致但非逐指令同构（例如 `business_rows` 是 SoA 数组访问，对应 keel 影子布局）；40% 回归容差用于吸收共享开发机噪声，不是性能目标。
 - **验证**：`tests/test_m6_regression.py` 11 条全绿；完整 5 样例 CI 运行门禁通过（编译覆盖率 80%、vs Python 几何平均 23.04x、vs C 已编译 0.99x、全部 0.58x、回退率 0、缓存写入 4/命中 4/失效 0）；详见 F028。
+
+## D035：M7 计划敲定 —— 端到端可用性与性能补齐（S1–S8）
+
+- **背景**：M6 完成并发布 v0.12.0 后，实测证明单个热点内核相对 CPython 可加速 10–35x、相对单线程 C 约 0.99x，但缺少端到端（整脚本启动到结束）度量；`business_rows`（0.59x C，影子布局每调用校验成本）、`nested_loops`（0.81x C）是明确短板；字符串未编译，列表推导/`zip` 等常见写法未覆盖；`keel build --fix` 仍需手写外部 Agent 命令且单轮；热启动 238ms 主要是 Python 进程/加载开销；仅 macOS + 3.13/3.14 验证。
+- **决定**：按 `docs/PLAN_M7.md` 推进三阶段 S1–S8，阶段版本 v0.13.0（S1–S3：端到端度量、业务行校验优化、嵌套循环与小函数开销）、v0.14.0（S4–S6：常见写法覆盖、字符串循环、`keel optimize` 多轮 AI 闭环）、v0.15.0（S7–S8：启动剖析与 AOT 预编译缓存、平台自诊断/CI 矩阵/发布收尾）。每步测试先行→实现→全量回归→真实基线/文档→本地提交；偏差必须按 PLAN_M7 第 5 节留强证据记录。非目标明确排除完整 Python 静态编译器、新语言、GPU、Windows、描述符/元类完整语义、LLM 进热路径。
+- **验收主线**：真实热点负载端到端 ≥3x 且混合 I/O ≥1.5x；真实负载编译覆盖率 ≥90%；`business_rows` 与 `nested_loops` ≥1.0x C；`strings` 编译且 ≥5x Python；`keel optimize` 一条命令多轮闭环；热启动相对 S1 基线降 ≥30% 且热路径不调用编译器；Linux CI 矩阵与 `keel doctor`。
+- **代价/边界**：M7 不承诺整脚本静态二进制打包（仅内核 AOT + 启动优化，整脚本打包列为 backlog）；`keel optimize` 仍不内置模型/不联网，只编排外部 Agent；Linux 沙箱/内核验证依赖 CI 实机（本机无法本地验证时如实标注）；共享负载下计时抖动沿用复跑与配对中位数口径，不通过放松断言掩盖。
