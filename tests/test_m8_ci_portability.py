@@ -160,3 +160,14 @@ class TraceCompatibilityTests(unittest.TestCase):
         ir = build_ir(sum_rows, trace)
         self.assertEqual(ir.get("schema"), "keel.m6.ir.v1", ir)
         self.assertTrue(any(i.get("op") == "field_get" for b in ir["blocks"] for i in b["instrs"]), ir)
+
+
+class DotKernelVectorTests(unittest.TestCase):
+    def test_dot_fast_shard_emits_guarded_openmp_simd(self):
+        from tests.test_m6_vector import _make_kernel, dot_values
+
+        _kernel, source = _make_kernel(self, dot_values, [1.0, 2.0], [3.0, 4.0])
+        shard = source.split("static void keel_fast_1_shard", 1)[1]
+        self.assertIn(
+            "#if defined(_OPENMP)\n#pragma omp simd\n#endif", shard, shard[:4000]
+        )
