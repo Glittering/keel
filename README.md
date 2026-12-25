@@ -96,11 +96,17 @@ cat .keel-out/report.md     # 固定两栏：## 已加速 / ## 没加速（原�
 
 # 5) 一条命令让 AI 多轮优化（离线；不内置模型，接入你自己的编码 Agent）
 .venv/bin/keel optimize examples/hello_hotloop.py --out .keel-out
-#    没有 --agent-cmd 时只写 .keel-out/optimize/prompt.md 与 plan.json，工作区零改动、不写缓存
+#    没有 --agent-cmd 时依次读环境变量 KEEL_AGENT_CMD，再读项目配置 .keel/optimize.json 的 agent_cmd（字符串或数组）
+#    都未配置时只写 .keel-out/optimize/prompt.md 与 plan.json，工作区零改动、不写缓存，并输出单行“下一步”指引
+#    配置一次即可长期复用：
+#      export KEEL_AGENT_CMD='<你的编码 Agent 命令>'
+#      或写 .keel/optimize.json：{"agent_cmd": ["<命令>", "<参数1>", "<参数2>"]}
 .venv/bin/keel optimize examples/hello_hotloop.py --out .keel-out --rounds 2 --agent-cmd "<你的编码 Agent 命令>"
+#    显式 --agent-cmd 优先级最高，其次 KEEL_AGENT_CMD，最后 .keel/optimize.json 的 agent_cmd
 #    外部 Agent 从 KEEL_OPTIMIZE_CONTEXT / KEEL_OPTIMIZE_ROUND / KEEL_OPTIMIZE_OUT 读取任务并返回 keel.m6.ai.v1 候选包
 #    Keel 逐轮跑白名单 + 测试保护 + 差分/fuzz + 基准，逐轮择优；只把最终最佳安装进缓存，报告 .keel-out/optimize.json / optimize.md 含回滚命令
-#    加 --json 只输出机器可读的 optimize.json 摘要（适合脚本/CI 调用）
+#    加 --json 只输出机器可读的 optimize.json 摘要（适合脚本/CI 调用）；报告含 agent_config / next_step
+#    不可编译热点（如生成器表达式）的提示词会带中文类别、原因和改前/改后示例，Agent 可返回 source 改写走证据管线
 
 # 6) 性能回归门禁（CI / 优化前后对比）：跑 5 类样例并对照基线，失败退出码 1
 bench/run_ci.sh
@@ -153,7 +159,7 @@ def isum(a, b):             # 整数累加器（输入必须是 int64 数组）
 - 索引循环的两种写法都行：`for i in range(len(a))` 或 `n = len(a)` 后 `for i in range(n)`；要求所有输入数组等长；
 - 整数内核溢出处（C `int64` 加法）会中止内核并自动退回 Python，不会给出错误的数；
 - 首次 `keel run` / `keel build` 编译 + 验证 + 写缓存；再次运行命中缓存（`applied`），且 `keel run` 跳过 cProfile 热启动更快（实测 ~0.72s → ~0.13s）；
-- 不符合的写法不会静默跳过：报告「没加速」写明函数、位置、白话原因，并尽量给出改前/改后代码；示例见 `examples/optimize_me.py`（1 个可编 + 2 个差一点/需向量化）。
+- 不符合的写法不会静默跳过：报告「没加速」写明函数、位置、白话原因，并尽量给出改前/改后代码，同时给出“下一步”（手动按示例改或接入 Agent 自动改写）；示例见 `examples/optimize_me.py`（1 个可编 + 2 个差一点/需向量化）。
 - 字节码后端（普通 list/tuple/dict 数据，不要求 numpy）还支持 `for x in xs`、`for i in range(len(xs))`、`for i, x in enumerate(xs)`、`for x, y in zip(xs, ys)`、`list[tuple]` 解包/字段循环，以及 `for v in [x * x for x in xs if x > 0]: ...` 这类可直接融合的单层列表推导；生成器表达式、循环里的任意函数调用或属性访问不会被静默降级，会在「没加速」里给出明确的内部原因与中文改写建议。
 
 默认输出目录为 `~/.keel`（可用 `KEEL_HOME` 覆盖）；`--out DIR` 指定本次输出目录：

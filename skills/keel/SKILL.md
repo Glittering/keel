@@ -39,7 +39,17 @@ keel optimize path/to/script.py --out .keel-out
 
 # 接入任意编码 Agent 做最多 N 轮（默认 2，最大 5）：
 keel optimize path/to/script.py --out .keel-out --rounds 2 --agent-cmd "<你的编码 Agent 命令>"
+
+# 配置一次长期复用（无需每次写 --agent-cmd）：
+export KEEL_AGENT_CMD='<你的编码 Agent 命令>'
+# 或写项目配置 .keel/optimize.json：
+# {"agent_cmd": ["<命令>", "<参数1>", "<参数2>"]}   # 也可以是单个字符串命令
 ```
+
+Agent 命令优先级：显式 `--agent-cmd` > 环境变量 `KEEL_AGENT_CMD` > `.keel/optimize.json` 的 `agent_cmd`。
+全都未配置时命令返回 `status=prompt_ready`（退出码 0），在 stdout/JSON 的 `next_step` 给出单行可复制指引
+（`export KEEL_AGENT_CMD=...` 或 `keel optimize --agent-cmd ...`），真实缓存零条目、工作区零改动。
+报告 `optimize.json` 额外包含 `agent_config`（来源/命令/配置路径/issue）与 `next_step`。
 
 Agent 契约：每轮读环境变量 `KEEL_OPTIMIZE_CONTEXT`（context JSON）、`KEEL_OPTIMIZE_ROUND`（1 起）、
 `KEEL_OPTIMIZE_OUT`（候选包写入路径），可选 `KEEL_OPTIMIZE_PROMPT` / `KEEL_OPTIMIZE_REPORT`；
@@ -49,6 +59,9 @@ Agent 契约：每轮读环境变量 `KEEL_OPTIMIZE_CONTEXT`（context JSON）�
 `adopted` / `rejected` / `evidence` / `rollback`），每轮证据在 `<out>/optimize/round-N/`。
 退出码：0 = 至少采纳或已是最优（无 Agent 的 prompt_ready 也返回 0）；1 = 候选全部失败/空包；
 2 = 用法/输入错误。`--json` 只输出机器可读报告；`--auto` 仅对源码候选走 M4 白名单合并。
+不可编译热点（如生成器表达式）的提示词包含中文类别、原因与改前/改后示例；Agent 返回 `source` 候选时
+自动补全热点 `evaluation`，走测试保护 + 差分/fuzz + 基准证据管线；失败时报告中文原因且不破坏工作区。
+`keel build`/`keel run` 的没加速摘要与报告也会给出“下一步”（手动按改前/改后改，或接入 Agent 自动改写）。
 
 ## 平台自诊断（M7-S8 `keel doctor`）
 

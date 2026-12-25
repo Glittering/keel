@@ -493,3 +493,15 @@
   4. **按 PLAN_M8 第 5 节修订冷构建 20% 目标**：原目标“冷构建+首次运行相对 v0.15.0 同机降 ≥20%”在保留“每次新内核必须真实编译 + 沙箱差分/基准验证”前提下，被 macOS 新 dylib 首次 dlopen 校验（~283–297ms）与编译器固定成本（~140–170ms）锁定，无法通过合理优化达到；不采用跳过验证/缓存共用路径/降低编译级别的捷径。**新目标**：同机冷构建墙钟不回归（噪声内持平，当前 776.3ms vs 769.5ms），首次缓存运行与热启动达到相对降幅（首次 run -26.7%，整进程热启动同机 -16.2% / 文档口径 ≥42%，child wall 45.3ms 远低于 S7 基线 101.4ms 的 -10% 目标）；固定成本证据与原始目标保留在本记录与 F045，CI 共享 runner 仍按 D048 跳过计时门槛。
 - **验证**：`tests/test_m8_startup_aot.py` 8 条全绿（自动发现 `.keel-aot` 与 `keel.aot` 命中且 PATH 桩编译器调用 0；`--no-aot` 禁用自动发现但显式 `--aot`/`KEEL_AOT_DIR` 优先；篡改 sha256/缺文件/错 hardware/platform/schema/code_hash 全部拒绝并正确输出 `90000.000000`；启动剖析全阶段且 `aot_hit=true`；`import keel.cli` 不加载 `optflow/runner/evidence/agent/e2e/bench`；child/整进程 perf gate 通过）；`tests.test_policy_sandbox tests.test_m8_startup_aot tests.test_m7_startup` 25 条通过（20.8s）。
 - **代价/边界**：AOT 仍只含已验证内核、不含整脚本；自动发现仅查脚本目录与工作区根（不遍历任意子目录）；拒绝自动 AOT 后回退可能触发冷编译（与显式 AOT 同语义）；macOS 冷构建固定成本（dlopen 校验）由操作系统安全机制决定，Linux/其他平台按各自动态库加载策略；CLI/启动瘦身不改变任何用户可见语义与安全/性能门槛。
+
+
+## D054：M8-S7 —— `keel optimize` Agent 配置优先级与 source 候选状态判定
+
+- **背景/证据**：S7 计划要求 `keel optimize script.py` 无 `--agent-cmd` 时自动读 `KEEL_AGENT_CMD` 与 `.keel/optimize.json` 的 `agent_cmd`，同时验收条款明确“显式 `--agent-cmd` 覆盖配置”；计划实现方向一句写作“环境变量 > `.keel/optimize.json` > 显式缺失提示”，需统一优先级。另实测生成器表达式热点的 source 候选经 `bytecode_ai.run_bundle` → `agent.run_agent` 走完测试保护/差分/基准后返回 `status=merged/pr_ready/fallback_pr`，原 `optimize.py` 只接受 `raw_status == "adopted"`，把已通过的 source 候选误判为 rejected（测试 `test_m8_optimize` 首跑证据）。
+- **决定**：
+  1. Agent 命令优先级定为 **显式 `--agent-cmd` > 环境变量 `KEEL_AGENT_CMD` > 项目 `.keel/optimize.json` 的 `agent_cmd` > 未配置提示**；显式无效命令保持 `rejected`/退出 1；环境/配置非法或缺失给出中文 `issue` 后走 `prompt_ready`（退出 0），不崩溃、不污染工作区/缓存。`.keel/optimize.json` 的 `agent_cmd` 同时支持字符串（shell 解析）与非空字符串数组（`shlex.join`）。
+  2. 报告新增 `agent_config`（`source/command/argv/config_path/issue`）与 `next_step`；`prompt_ready` 的 `next_step` 为单行中文，包含 `export KEEL_AGENT_CMD=`、`.keel/optimize.json` 与 `keel optimize --agent-cmd ...` 可复制指引；build/run/optimize 中文摘要与报告 md 同步给出“下一步”。
+  3. `bytecode_ai.prepare_context` 从 record.advice 匹配同一 function/line 的不可编译建议写入 `context.advice`；`render_prompt` 输出中文类别/原因/改前/改后；`advice.py` 生成器分支用 `_rewrite_generator_example` 生成合法的 `(expr for ...)`→`[expr for ...]` 改后示例。
+  4. source 候选缺 `evaluation` 时由 context 注入 `function/line/arg_spec` 再走 `agent.validate_proposal` + worktree 证据管线；`optimize` 的内核/源码候选分派条件接受 `adopted`/`merged`/`fallback_pr`/`pr_ready`，避免已通过证据的 source 候选被误判 rejected。
+- **验证**：`tests.test_m8_optimize` 9 条全绿（含无 Agent 零缓存/零工作区、config 数组/字符串、env/显式优先级、env 配置两轮择优拒绝空包保留最佳与回滚、空候选 exit 1 保留报告、生成器不可编译 prompt 建议、source 改写证据通过、坏 source 拒绝且工作区不变）；`tests.test_m5_cli_surface` 5 条、`tests.test_m5_build/patterns/fix` + `test_m6_runtime` + `test_m7_platform` 39 条（1 skip）通过；全量回归见 F046。
+- **代价/边界**：不改变任何沙箱、配额、白名单、差分/fuzz/测试保护/基准阈值；配置无效只给 `prompt_ready` + 指引，不静默改命令；未白名单 source 改写（如 generator-to-list-comprehension）在 `--auto` 下保留 `fallback_pr` 分支由用户复核，不自动合并。

@@ -294,3 +294,12 @@
 - 文档：README/SKILL/ARCHITECTURE/PLAN_M8 更新自动发现与 `--no-aot`；D053、F045。
 - 回归：最终全量 `/tmp/keel_m8_s6_tests_final.log` 356 tests 308.1s，1 条计时敏感既有 `test_m7_coverage` 在连续负载后失败、冷却单跑 3.101s OK（见 F045）；基线门禁 `/tmp/keel_m8_s6_baseline_check.log` 退出 0（8/8 编译 100%、热几何 2.76x、内核 27.39x、缓存 8/8/0、门禁：通过）。
 - 下一步：S7 `keel optimize` 一键化与改写闭环（先写 `tests/test_m8_optimize.py`）。
+
+
+### M8-S7 完成（`keel optimize` 一键化与不可编译热点改写闭环）
+
+- 红测：新增 `tests/test_m8_optimize.py` 9 条，首跑 9/9 红，实现后 9/9 绿。
+- 实现：`optimize.resolve_agent_cmd`（显式 `--agent-cmd` > `KEEL_AGENT_CMD` > `.keel/optimize.json` `agent_cmd` string/array）、`agent_config`/`next_step` 报告字段与单行 prompt_ready 指引；`bytecode_ai` 提示词透传不可编译 advice（中文类别/原因/改前改后），source 候选自动补 `evaluation` 走 M4 证据管线；`optimize` 修复 source 结果状态误判；`advice` 生成器 before/after；`report` build/run 摘要与报告增加“下一步”。
+- 验证（`/tmp/keel_m8_s7_tests_full.log`）：全量 365 tests 282.593s OK (skipped=2)，含原 `test_m7_optimize` 7 条；`tests.test_m8_optimize` 9/9、`test_m5_cli_surface` 5/5 等 targeted 全绿；基线门禁 `/tmp/keel_m8_s7_baseline_check.log` 退出 0（8/8 编译 100%、热几何 2.74x、内核 24.30x、`门禁：通过`）。
+- 文档：README/SKILL/ARCHITECTURE/PLAN_M8 同步；D054/F046。
+- 下一步：S8 收尾（版本 0.18.0、文档/支持矩阵/已知限制、CI/基线检查、wheel/sdist 与发布实机记录）。
