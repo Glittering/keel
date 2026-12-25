@@ -314,4 +314,5 @@
 - 发布：wheel/sdist + twine + 全新 venv 冒烟通过；PyPI `keel-rt 0.18.0` 上传并验证；tag `v0.18.0`（`80243fa`）与 GitHub Release <https://github.com/Glittering/keel/releases/tag/v0.18.0> 已创建并附带构建产物。
 - 文档：`docs/RELEASE_v0.18.0.md`、`docs/PLAN_M8.md` 总目标证据表、`docs/DECISIONS.md` D055、`findings.md` F047、`progress.md`、`task_plan.md` 同步。
 - 发布后文档提交 `12c00c1` CI run `51848465700` macOS 3.12 单测 1 条因测试 fixture 过小（10µs 内核调用）被 1.2x 门禁抖动拒绝；仅放大该测试类 fixture 至 1.2M 元素（不改产品门禁/代码），重跑验证 `AotAutoDiscoveryTests` 4/4 + `AotCacheTests` 3/3。
+- 提交 `72c2f6d` CI run `51849844014` macOS 3.12 单条 layout 测试因共享 runner 计时（1.4053x < 测试额外 3.0x、产品 1.2x 门禁已 accepted）失败；按 D048/D056 在 `CI=1` 下关闭测试级额外计时断言（保留功能断言，本机严格），`CI=1` 模拟 45 tests OK (skipped=1)。
 - **M8 S1–S8 全部完成（v0.18.0 已发布）**。

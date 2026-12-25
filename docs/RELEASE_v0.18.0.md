@@ -36,7 +36,8 @@
   - `ubuntu-latest / Python 3.14` success
 - 每个矩阵任务均执行：单元测试（372 条）、`bench/run_ci.sh` 性能门禁、`keel doctor` 冒烟（校验 `keel.m7.doctor.v1` 与 `ok=true`）。
 - 历史基线（S2）：run `51825809597` 六矩阵 success；后续 CI 修复与发布重跑记录见 `findings.md` F047。
-- 发布后文档/CI 提交 `12c00c1`：run `51848465700` 中 5/6 success，macOS 3.12 仅 `test_m8_startup_aot.AotAutoDiscoveryTests` 的 fixture 过小导致共享 runner 计时抖动被 1.2x 门禁拒绝；修复仅放大该测试类负载（不降低产品门禁），后续提交 CI 以 GitHub Actions main 最新 run 为准。
+- 发布后文档/CI 提交 `12c00c1`：run `51848465700` 中 5/6 success，macOS 3.12 仅 `test_m8_startup_aot.AotAutoDiscoveryTests` 的 fixture 过小导致共享 runner 计时抖动被 1.2x 门禁拒绝；修复仅放大该测试类负载（不降低产品门禁）。
+- 提交 `72c2f6d`：run `51849844014` 5/6 success，macOS 3.12 仅 `test_m6_layout.LayoutBuildTests` 实测 1.4053x（产品 1.2x 门禁 `accepted=True`）低于测试额外 3.0x 断言；按 D048/D056 在 `CI=1` 共享 runner 上不执行测试级额外计时断言（保留全部功能/缓存/`accepted` 断言，本机仍严格），后续提交 CI 以 GitHub Actions main 最新 run 为准。
 
 ## 本地验证
 
