@@ -200,3 +200,4 @@
 - 用户确认：GitHub `Glittering/keel`（公开）、GitHub Release + PyPI、PyPI 发行名 `keel-runtime-py`、MIT 许可证。
 - 完成：根目录 `LICENSE`（MIT）与 `python/LICENSE`；`python/pyproject.toml` 元数据与 URL/classifiers；README/PLAN/ARCHITECTURE/task_plan 发布说明；`python -m build python` 产出 wheel（66 KB，23 文件含 agent/evidence）+ sdist（59 KB，31 文件含 LICENSE）；`twine check` PASSED；隔离 Python 3.13 venv 安装 wheel 冒烟通过（`keel --version` 0.4.0、`keel status` M4、`infinite_loop` 超时配额生效、`keel agent --help`）；全量 **102/102 通过**（39.164s）。
 - 已记录 F016、D022。
+- 后续（同日）：通过 BFace 在已登录 PyPI 创建 API token 并配置到本机 `~/.pypirc`（0600，不入库），`twine upload` 成功发布 `keel-runtime-py 0.4.0`（wheel + sdist）；PyPI JSON API 200 且从 PyPI 全新 venv 安装冒烟通过（`keel 0.4.0` + 超时配额生效）；GitHub Release 说明更新为 PyPI 可用。验证记录追加至 F016。
