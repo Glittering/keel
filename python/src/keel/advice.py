@@ -604,6 +604,9 @@ def _explain_hotspot(
             "unsupported builtin",
             "range() expects",
             "enumerate() expects",
+            "unsupported generator expression",
+            "unsupported constant type code",
+            "zip() expects",
         )
     ):
         base["category"] = "unsupported_bytecode"
@@ -612,10 +615,22 @@ def _explain_hotspot(
             + str(internal).strip()
             + "），为保证结果与纯 Python 一致，没有生成特化内核"
         )
-        base["suggestion"] = _generic_advice(
-            "把热点循环里不支持的调用/属性访问/容器操作移到循环外，或先用纯 Python 保留这段；"
-            "支持范围会随版本扩大。"
-        )
+        if "generator expression" in lowered or "constant type code" in lowered:
+            suggestion_text = (
+                "把生成器表达式 `(x for x in xs)` 改写成列表推导 `[x for x in xs]` "
+                "或普通 for 循环（当前支持直接消费的结果循环），再跑一次 keel build。"
+            )
+        elif "unsupported call" in lowered:
+            suggestion_text = (
+                "把循环里的函数调用（如 abs()/sum()）改写成内联表达式或移到循环外，"
+                "再跑一次 keel build 就能尝试生成内核。"
+            )
+        else:
+            suggestion_text = (
+                "把热点循环里不支持的调用/属性访问/容器操作移到循环外，或先用纯 Python 保留这段；"
+                "支持范围会随版本扩大。"
+            )
+        base["suggestion"] = _generic_advice(suggestion_text)
         return base
     if "unstable type" in lowered:
         base["category"] = "unstable_type"
@@ -816,11 +831,49 @@ def _optimization_file(record: dict[str, Any], ws: Path, hotspots: list[dict[str
     return str(entry) if entry is not None else None
 
 
+def _trace_not_compilable_reason(
+    bytecode_traces: list[dict[str, Any]] | None,
+    record: dict[str, Any],
+    ws: Path,
+    function: str,
+    line: int,
+) -> str | None:
+    """Best-effort bytecode NotCompilable reason for a non-selected hotspot."""
+    if not isinstance(bytecode_traces, list):
+        return None
+    job = None
+    for candidate in bytecode_traces:
+        if not isinstance(candidate, dict) or candidate.get("function") != function:
+            continue
+        trace = candidate.get("trace")
+        if not isinstance(trace, dict):
+            continue
+        lines = {candidate.get("line"), trace.get("firstlineno")}
+        if line in lines:
+            job = candidate
+            break
+    if job is None:
+        return None
+    entry = _resolve(record.get("entry"), ws)
+    if entry is None:
+        return None
+    try:
+        from . import bytecode_ir, bytecode_opt
+
+        code = bytecode_opt._function_code(entry, function, line)
+        bytecode_ir.build_ir(code, job["trace"])
+    except Exception as exc:
+        if type(exc).__name__ == "NotCompilable":
+            return f"bytecode not compilable: {exc}; stays interpreted"
+    return None
+
+
 def build_advice(
     record: dict[str, Any],
     *,
     workspace: str | Path | None = None,
     top_n: int = DEFAULT_TOP_N,
+    bytecode_traces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the structured advice attached to a RunRecord."""
     ws = _workspace(record, workspace)
@@ -906,7 +959,24 @@ def build_advice(
         if is_opt_target:
             entry = _explain_against_optimization(h, record, opt, ws=ws)
         else:
-            entry = _explain_hotspot(h, record, ws=ws, opt=None)
+            trace_reason = _trace_not_compilable_reason(
+                bytecode_traces, record, ws, h["function"], h["line"]
+            )
+            if trace_reason and opt.get("backend") == "bytecode-c":
+                entry = _explain_against_optimization(
+                    h,
+                    record,
+                    {
+                        "status": "not_supported",
+                        "function": h["function"],
+                        "line": h["line"],
+                        "backend": "bytecode-c",
+                        "reason": trace_reason,
+                    },
+                    ws=ws,
+                )
+            else:
+                entry = _explain_hotspot(h, record, ws=ws, opt=None)
         advice["not_accelerated"].append(entry)
 
     # Optimization outcome whose function is not among the hotspots (e.g. the

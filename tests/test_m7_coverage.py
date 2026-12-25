@@ -141,7 +141,10 @@ class CoverageIRTracingTests(unittest.TestCase):
             ops = [ins["op"] for block in ir["blocks"] for ins in block["instrs"]]
             terms = [block["term"]["op"] for block in ir["blocks"]]
             self.assertEqual(terms.count("iter_next"), 1, f"{fn.__name__} terms={terms}")
-            self.assertNotIn("list", json.dumps(ir.get("vars") or {}))
+            list_vars = [
+                name for name, tname in (ir.get("vars") or {}).items() if tname == "list"
+            ]
+            self.assertEqual(list_vars, ["xs"], ir.get("vars"))
             self.assertFalse(any("comp" in op for op in ops), ops)
         ir_filtered = _ir(comp_filtered_sum, [1.0, -2.0])
         terms = [block["term"] for block in ir_filtered["blocks"]]
@@ -252,7 +255,7 @@ class CoverageDifferentialTests(unittest.TestCase):
             ("comp_filtered_count", comp_filtered_count),
         ):
             kernel = self.kernels[name]
-            for bad in ([1.0, "bad"], [1.0, 2.0], 3.5, None, "abc"):
+            for bad in ([1.0, "bad"], [1.0, True], 3.5, None, "abc"):
                 ok, _ = kernel.call(bad)
                 self.assertFalse(ok, f"{name} accepted bad input {bad!r}")
 

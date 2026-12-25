@@ -383,3 +383,18 @@
 - 小输入旁路实测：`SMALL_INPUT_BYPASS_LEN=128`；小观测计划直接返回原 `fn`（`bypass_plans=1`，warm 中位数与纯 Python 比值 ≤1.10，n=0/1/2/8/64 通过）；大计划运行时 len<128 的 0/1/2/8/64/127 走旁路累计 `bypass_calls`、kernel_calls=0，128 与 32768 走内核；warm `keel run` 小输入脚本 `runs.jsonl` 的 `optimization.runtime.bypass_calls==100`，`report.md` 含 `bypass calls 100`/`bypassed plans`。
 - 回归与兼容：修复 `keel_num_get` 满槽固定驱逐导致的嵌套取两序列段错误（轮转 `num_evict`）；ABI v2 快速 call 入口（实例绑定 + 缓存 byref）减少约 0.3–0.5us 空调用开销；既有 M6 warm guard-failure 测试夹具改用 200 元素整数列表（超过 128 旁路阈值），继续保持守卫失败回退报告覆盖。相关测试 70 条全绿：`test_m7_nested` 12、`test_m7_rows` 8、`test_m7_e2e` 4、`test_m6_vector` 12、`test_m6_layout` 11、`test_m6_regression` 11、`test_m6_ai` 8、`test_m6_runtime` 7。
 - 边界：仅规范双层 float list/tuple sum（单/多 float 累加器）特化，内层带分支/break/早返/非 float 不改写；位精确顺序累加不提供超过 C 标量循环的吞吐，只做到“追平 C + 端到端消除 Python 解释开销”；`nested_loops` bench verifier 噪声仍按 F030 处理，基线暂未刷新；全量回归 262 条 → 261 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+
+
+## F032：M7-S4 —— 常见写法覆盖实测与建议链路修复
+
+- 测试：`tests/test_m7_coverage.py` 13 条（红测提交 `f177efb`，先红后绿）；实现 `bytecode_ir.py`/`bytecode_passes.py`/`bytecode_codegen.py` 的列表推导融合与 `zip` 容器迭代、`optflow.py`/`runner.py`/`advice.py`/`bytecode_opt.py` 的建议与参数资格修复。
+- 实测（Python 3.13.15，macOS M4 共享机，2026-12-25）：
+  - 新写法测试（3.13.15：`test_m7_coverage` 13/13 通过；另在 Python 3.14 下同一文件 13/13 通过，内联推导操作码差异已覆盖）：列表推导平方和/条件过滤求和/条件过滤计数、`zip` 求和、`enumerate` 加权、tuple 解包循环、`list[tuple]` 字段循环 7 种写法全部编译并通过 ≥5x 基准（测试每项 3 次尝试取最优）；位精确差分覆盖空/单值/负数/NaN/±0/大数/inf/0.1；`zip` 不等长、混合 list/tuple、坏元素/类型回退通过；生成器表达式/任意调用/属性访问均给出 NotCompilable 原因与中文建议。
+  - `keel bench --suite` 真实完整报告（/tmp/m7_s4_bench.json）：覆盖率 80%（4/5）、回退率 0%、缓存写入/命中/失效 4/4/0；`numeric_sum` vs Python 20.24x / vs C 1.64x、`business_rows` 68.46x / 1.46x、`strings` 未编译 1.00x / 0.10x、`nested_loops` 12.83x / 0.82x、`io_mix` 22.86x / 1.81x；几何平均 vs Python **25.25x**、vs C（已编译）**1.37x**、其余全部含未编译 0.81x；冷启动中位数 197ms → 热 94ms。
+  - `keel bench --workloads` 真实完整报告（/tmp/m7_s4_workloads.json）：覆盖率 **80%**（4/5；S4-eligible 除 `text_clean` 外 **4/4=100%**）、回退率 0%、缓存 4/4/0；`numeric_stats` 端到端热 **3.39x**（内核 10.16x）、`etl_rows` **3.80x**（内核 80.51x）、`text_clean` 未编译 **0.58x**、`nested_matrix` **2.19x**（内核 13.85x）、`mixed_io` **1.27x**（内核 20.55x）；端到端几何平均热 **1.83x** / 冷 **0.39x** / 内核 **21.97x**。
+  - 基线：`bench/baseline.json` 已按真实全量报告刷新（`kind=baseline` + 原 gate；vs Python 25.2465x、vs C 1.3714x、覆盖率 0.8、回退 0、缓存 4/4/0），随后 `keel bench --check bench/baseline.json` 退出 0、打印 `门禁：通过`。`bench/workloads/baseline.json` 未刷新（S4 验收只要求 suite baseline 更新；现有 workloads 基线门禁对本次真实报告 `evaluate_e2e_gate` 返回 True），workloads 旧基线仍为 S2 安静窗口数字；共享机噪声下热几何从 1.98x 到 1.83x 属波动，真实 4 个已编译负载仍全部编译且 S4-eligible 覆盖率 100%。
+- 修复的回归/细节：
+  1. `keel build` 只生成最热函数的 `optimization` 记录，`advice.py` 对次要热点原本回退到通用分析，导致 `attr_sum` 被标为 `field_access_in_loop`；接 `bytecode_traces.json` 重建 IR 后改为 `unsupported_bytecode`（仅 build 后端为 `bytecode-c` 时启用）。
+  2. 旧 `optflow` 仅在 reason 含 `unstable type`/`truncated`/`unsupported opcode` 时保留字节码原因，生成器表达式原因被 legacy reason 覆盖；补齐 `unsupported generator expression`/`unsupported constant type code`/`unsupported call`/`zip() expects` 标记。
+  3. `bytecode_opt` 原先在 IR 构建后才检查 `arg_spec`，numpy 的 `zip` 点积 `dot_int` 被字节码 trace 的 `unstable type` 覆盖掉 `int_accumulator` 建议；改为 IR 前检查参数资格，恢复 M5 行为。
+- 边界：列表推导仅融合单层源容器 + 直线型 consumer；`zip` 仅两参数 list/tuple 数值元素；运行时类型/长度变化守卫回退；`strings`/`text_clean` 仍未编译，留给 S5 字符串循环。全量回归见 progress.md。

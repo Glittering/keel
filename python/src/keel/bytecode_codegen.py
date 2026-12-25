@@ -1086,6 +1086,48 @@ static int keel_iter_next_b(KeelIter* it, int64_t* out) {
     return 1;
 }
 
+typedef struct { KeelIter a; KeelIter b; } KeelZip;
+
+static void keel_zip_init(KeelZip* z, PyObject* a, PyObject* b) {
+    keel_iter_init(&z->a, a, PyTuple_CheckExact(a) ? 1 : 0);
+    keel_iter_init(&z->b, b, PyTuple_CheckExact(b) ? 1 : 0);
+}
+
+static int keel_zip_peek(KeelZip* z, PyObject** a, PyObject** b) {
+    if (z->a.idx >= z->a.len || z->b.idx >= z->b.len) return 0;
+    *a = z->a.is_tuple
+        ? PyTuple_GET_ITEM(z->a.seq, z->a.idx)
+        : PyList_GET_ITEM(z->a.seq, z->a.idx);
+    *b = z->b.is_tuple
+        ? PyTuple_GET_ITEM(z->b.seq, z->b.idx)
+        : PyList_GET_ITEM(z->b.seq, z->b.idx);
+    return 1;
+}
+
+static int keel_obj_to_f(PyObject* item, double* out) {
+    if (!PyFloat_CheckExact(item)) return 0;
+    *out = PyFloat_AS_DOUBLE(item);
+    return 1;
+}
+
+static int keel_obj_to_i(PyObject* item, int64_t* out) {
+    if (!PyLong_CheckExact(item)) return 0;
+    int overflow = 0;
+    long long value = PyLong_AsLongLongAndOverflow(item, &overflow);
+    if (overflow || (value == -1 && PyErr_Occurred())) {
+        PyErr_Clear();
+        return 0;
+    }
+    *out = (int64_t)value;
+    return 1;
+}
+
+static int keel_obj_to_b(PyObject* item, int64_t* out) {
+    if (!PyBool_Check(item)) return 0;
+    *out = (item == Py_True) ? 1 : 0;
+    return 1;
+}
+
 static int keel_truth_i(int64_t v) { return v != 0; }
 static int keel_truth_f(double v) { return v != 0.0; }
 
@@ -1341,6 +1383,8 @@ def _ctype(type_name: str) -> str:
         return "KeelRecord"
     if type_name.startswith("iter<") or type_name.startswith("enum<"):
         return "KeelIter"
+    if type_name.startswith("zip<"):
+        return "KeelZip"
     if type_name == "range":
         return "KeelRange"
     raise BCCompileError(f"unsupported IR type {type_name!r}")
@@ -2685,6 +2729,11 @@ def generate_c(
                 f"{_cname(name)}.len = 0; {_cname(name)}.idx = 0; "
                 f"{_cname(name)}.is_tuple = 0;"
             )
+        elif tname.startswith("zip<"):
+            lines.append(
+                f"    KeelZip {_cname(name)}; memset(&{_cname(name)}, 0, "
+                f"sizeof({_cname(name)}));"
+            )
         elif tname == "range":
             lines.append(
                 f"    KeelRange {_cname(name)}; {_cname(name)}.cur = 0; "
@@ -2781,6 +2830,15 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
         src = _expr(instr["src"])
         return [
             f"    keel_iter_init(&{dst}, {src}, PyTuple_CheckExact({src}) ? 1 : 0);"
+        ]
+    if op == "zip_init":
+        dst = _cname(instr["dst"])
+        src_a = _expr(instr["src_a"])
+        src_b = _expr(instr["src_b"])
+        return [
+            f"    if (!PyList_CheckExact({src_a}) && !PyTuple_CheckExact({src_a})) KEEL_RET(1);",
+            f"    if (!PyList_CheckExact({src_b}) && !PyTuple_CheckExact({src_b})) KEEL_RET(1);",
+            f"    keel_zip_init(&{dst}, {src_a}, {src_b});",
         ]
     if op == "len":
         dst = _cname(instr["dst"])
@@ -3002,6 +3060,35 @@ def _gen_term(
         return [
             f"    {{ int _r = {fn_name}(&{it}, &{idx_dst}, &{dst}); "
             f"if (_r < 0) KEEL_RET(1); if (_r == 0) goto {term['if_done']}; }}",
+            f"    goto {cont};",
+        ]
+    if op == "zip_next":
+        helpers = {
+            "float": "keel_obj_to_f",
+            "int": "keel_obj_to_i",
+            "bool": "keel_obj_to_b",
+        }
+        ea = term.get("elem_a")
+        eb = term.get("elem_b")
+        fa = helpers.get(ea)
+        fb = helpers.get(eb)
+        if fa is None or fb is None:
+            raise BCCompileError(
+                f"unsupported zip element types {ea!r}, {eb!r}"
+            )
+        it = _cname(term["iter"])
+        dst_a = _cname(term["dst_a"])
+        dst_b = _cname(term["dst_b"])
+        cont = term.get("continue")
+        if cont is None:
+            cont = blocks[index + 1]["label"] if index + 1 < len(blocks) else None
+        if cont is None:
+            raise BCCompileError("zip_next has no continue target")
+        return [
+            "    { PyObject* _za = NULL; PyObject* _zb = NULL;",
+            f"      if (!keel_zip_peek(&{it}, &_za, &_zb)) goto {term['if_done']};",
+            f"      if (!{fa}(_za, &{dst_a}) || !{fb}(_zb, &{dst_b})) KEEL_RET(1);",
+            f"      {it}.a.idx++; {it}.b.idx++; }}",
             f"    goto {cont};",
         ]
     if op == "return":

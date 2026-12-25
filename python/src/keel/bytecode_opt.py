@@ -383,6 +383,29 @@ def cold_optimization(
                 ),
             }
 
+    # The bytecode backend only specializes list/tuple/scalar arguments. Reject
+    # top-level ndarray/other unsupported argument types before IR construction
+    # so inputs handled by the numeric ndarray backend (e.g. numpy zip dot
+    # products with an int accumulator) keep their numeric advice. Nested
+    # list/tuple element issues are still reported by IR construction (e.g.
+    # "unstable type" for a mixed list).
+    for index, spec in enumerate(arg_spec):
+        kind = spec.get("type") if isinstance(spec, dict) else None
+        if kind not in ("list", "tuple") and kind not in _SCALAR_KINDS:
+            return {
+                "attempted": True,
+                "optimization": _opt(
+                    function,
+                    line,
+                    status="not_supported",
+                    reason=(
+                        f"inputs are not eligible for bytecode kernel "
+                        f"(arg{index}: {kind}); stays interpreted"
+                    ),
+                    pattern={"kind": "bytecode", "arg_spec": arg_spec},
+                ),
+            }
+
     try:
         code = _function_code(entry_abs, function, line)
         ir = bytecode_ir.build_ir(code, trace)

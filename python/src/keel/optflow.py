@@ -217,7 +217,15 @@ def cold_optimization(
         reason_text = str(bc_opt.get("reason") or "").lower()
         if any(
             marker in reason_text
-            for marker in ("unstable type", "truncated", "unsupported opcode")
+            for marker in (
+                "unstable type",
+                "truncated",
+                "unsupported opcode",
+                "unsupported generator expression",
+                "unsupported constant type code",
+                "unsupported call",
+                "zip() expects",
+            )
         ):
             return bc_opt
         return numeric

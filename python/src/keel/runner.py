@@ -377,6 +377,7 @@ def run_script(
         "warnings": [sandbox_plan.warn] if sandbox_plan.warn else [],
     }
 
+    bytecode_traces_for_advice: list[dict[str, Any]] | None = None
     if warm_plans and status == "ok":
         runtime_payload = (
             payload_data.get("optimization_runtime")
@@ -414,13 +415,17 @@ def run_script(
                 entry_abs,
                 bytecode_traces=bytecode_traces if isinstance(bytecode_traces, list) else None,
             )
+            if isinstance(bytecode_traces, list):
+                bytecode_traces_for_advice = bytecode_traces
         except Exception as exc:  # optimization must never crash the run
             optimization = optflow.error_optimization(exc)
     rec["optimization"] = optimization
 
     # M5: human-readable advice (accelerated list + why not + how to fix).
     try:
-        rec["advice"] = _advice.build_advice(rec, workspace=workspace)
+        rec["advice"] = _advice.build_advice(
+            rec, workspace=workspace, bytecode_traces=bytecode_traces_for_advice
+        )
     except Exception as exc:  # advice must never crash the run
         rec["advice"] = {
             "schema": _advice.SCHEMA,

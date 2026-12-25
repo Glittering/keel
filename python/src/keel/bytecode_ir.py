@@ -28,7 +28,7 @@ from typing import Any, Callable, Mapping
 SCHEMA = "keel.m6.ir.v1"
 
 NUMERIC_TYPES = frozenset({"int", "float", "bool"})
-ALLOWED_GLOBALS = frozenset({"len", "range", "enumerate"})
+ALLOWED_GLOBALS = frozenset({"len", "range", "enumerate", "zip"})
 MAX_TUPLE = 4
 
 BINARY_KINDS = {
@@ -82,6 +82,10 @@ def _type_of_const(value: Any, offset: int) -> str:
         return "float"
     if isinstance(value, str):
         return "str"
+    if isinstance(value, types.CodeType):
+        raise NotCompilable(
+            f"unsupported generator expression (code object constant) at offset {offset}"
+        )
     raise NotCompilable(
         f"unsupported constant type {type(value).__name__} at offset {offset}"
     )
@@ -127,6 +131,7 @@ def _is_iter_type(type_name: Any) -> bool:
         (type_name.startswith("iter<") and type_name.endswith(">"))
         or type_name == "range"
         or (type_name.startswith("enum<") and type_name.endswith(">"))
+        or (type_name.startswith("zip<") and type_name.endswith(">"))
     )
 
 
@@ -244,6 +249,358 @@ def _record_layout_fields(
     )
 
 
+class _SyntheticIns:
+    """Minimal dis.Instruction stand-in for rewritten comprehension loops."""
+
+    __slots__ = ("offset", "opname", "arg", "argval", "argrepr")
+
+    def __init__(
+        self,
+        opname: str,
+        offset: int,
+        *,
+        arg: int | None = None,
+        argval: Any = None,
+        argrepr: str = "",
+    ) -> None:
+        self.opname = opname
+        self.offset = offset
+        self.arg = arg
+        self.argval = argval
+        self.argrepr = argrepr
+
+
+def _skip_not_taken(instructions: list[Any], idx: int) -> int:
+    while idx < len(instructions) and instructions[idx].opname in ("NOT_TAKEN", "NOP"):
+        idx += 1
+    return idx
+
+
+def _rewrite_inline_comprehensions(instructions: list[Any]) -> list[Any]:
+    """Fuse `for v in [expr for x in xs if cond]: body` (PEP 709 inline).
+
+    CPython 3.12+ inlines a list comprehension into the surrounding bytecode
+    as a temporary list builder loop followed by the consumer `for` loop.  For
+    the common reduction shape where that list is immediately consumed by a
+    straightforward for-loop body, materializing the list is pure overhead and
+    can be fused into one loop over the source container.  The rewrite is
+    semantics-preserving for the supported pure numeric subset; any shape that
+    does not match exactly is left untouched so the normal IR builder reports
+    the original unsupported loop with a clear reason.
+    """
+    if not instructions:
+        return instructions
+
+    result: list[Any] = []
+    idx = 0
+    max_offset = max(ins.offset for ins in instructions)
+    next_offset = max_offset + 32
+    by_original_offset = {ins.offset: i for i, ins in enumerate(instructions)}
+
+    def fresh() -> int:
+        nonlocal next_offset
+        off = next_offset
+        next_offset += 2
+        return off
+
+    while idx < len(instructions):
+        ins = instructions[idx]
+        if ins.opname != "GET_ITER":
+            result.append(ins)
+            idx += 1
+            continue
+
+        # Look for the PEP 709 inline-comprehension prologue immediately after
+        # the source GET_ITER.
+        look = idx + 1
+        if look >= len(instructions) or instructions[look].opname != "LOAD_FAST_AND_CLEAR":
+            result.append(ins)
+            idx += 1
+            continue
+        comp_var = instructions[look].argval
+        j = look + 1
+        if not (
+            j + 3 < len(instructions)
+            and instructions[j].opname == "SWAP"
+            and instructions[j].argval == 2
+            and instructions[j + 1].opname == "BUILD_LIST"
+            and instructions[j + 1].argval == 0
+            and instructions[j + 2].opname == "SWAP"
+            and instructions[j + 2].argval == 2
+        ):
+            result.append(ins)
+            idx += 1
+            continue
+        j += 3
+        if j < len(instructions) and instructions[j].opname == "GET_ITER":
+            j += 1
+        if j >= len(instructions) or instructions[j].opname != "FOR_ITER":
+            result.append(ins)
+            idx += 1
+            continue
+        comp_for_idx = j
+        comp_for_offset = instructions[comp_for_idx].offset
+        comp_done_offset = instructions[comp_for_idx].argval
+        if not isinstance(comp_done_offset, int) or comp_done_offset not in by_original_offset:
+            result.append(ins)
+            idx += 1
+            continue
+        j += 1
+        if j >= len(instructions) or instructions[j].opname != "STORE_FAST_LOAD_FAST":
+            result.append(ins)
+            idx += 1
+            continue
+        stf_names = instructions[j].argval
+        if not isinstance(stf_names, tuple) or len(stf_names) != 2 or stf_names[0] != comp_var:
+            result.append(ins)
+            idx += 1
+            continue
+        j += 1
+
+        # Find LIST_APPEND ending the comprehension body before the comp loop
+        # header target.
+        la_idx = None
+        k = j
+        while k < len(instructions):
+            off = instructions[k].offset
+            if off == comp_done_offset:
+                break
+            op = instructions[k].opname
+            if op == "LIST_APPEND":
+                la_idx = k
+                break
+            if op in ("FOR_ITER", "END_FOR", "RETURN_VALUE", "RETURN_CONST", "RERAISE"):
+                break
+            k += 1
+        if la_idx is None:
+            result.append(ins)
+            idx += 1
+            continue
+
+        # Parse optional single filter branch inside the comprehension body.
+        branch_positions = [
+            kk
+            for kk in range(j, la_idx)
+            if instructions[kk].opname in BRANCHES
+        ]
+        if len(branch_positions) > 1:
+            result.append(ins)
+            idx += 1
+            continue
+        has_filter = bool(branch_positions)
+        cond_ins: list[Any] = []
+        expr_ins: list[Any] = []
+        parsed = False
+        if not has_filter:
+            body_ins = [
+                instructions[kk]
+                for kk in range(j, la_idx)
+                if instructions[kk].opname not in ("NOT_TAKEN", "NOP")
+            ]
+            if all(
+                ii.opname not in JUMPS
+                and ii.opname not in BRANCHES
+                and ii.opname != "FOR_ITER"
+                for ii in body_ins
+            ):
+                expr_ins = body_ins
+                parsed = True
+        else:
+            b_pos = branch_positions[0]
+            branch = instructions[b_pos]
+            cond_candidate = [
+                instructions[kk]
+                for kk in range(j, b_pos)
+                if instructions[kk].opname not in ("NOT_TAKEN", "NOP")
+            ]
+            if all(
+                ii.opname not in JUMPS
+                and ii.opname not in BRANCHES
+                and ii.opname != "FOR_ITER"
+                for ii in cond_candidate
+            ):
+                # Branch successors: true/false target and fallthrough.
+                next_off = instructions[b_pos + 1].offset if b_pos + 1 < len(instructions) else None
+                target_off = branch.argval
+                if isinstance(target_off, int) and next_off is not None and target_off in by_original_offset:
+                    truth = BRANCHES[branch.opname]
+                    true_off, false_off = (target_off, next_off) if truth else (next_off, target_off)
+                    expr_start = None
+                    skip_ok = False
+                    for succ_off in (true_off, false_off):
+                        if not isinstance(succ_off, int) or succ_off not in by_original_offset:
+                            continue
+                        kk = _skip_not_taken(instructions, by_original_offset[succ_off])
+                        if kk >= len(instructions):
+                            continue
+                        if instructions[kk].opname in JUMPS:
+                            if (
+                                instructions[kk].opname in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+                                and instructions[kk].argval == comp_for_offset
+                            ):
+                                skip_ok = True
+                            continue
+                        # Candidate expression arm: linear instructions up to
+                        # LIST_APPEND, no control flow.
+                        arm: list[Any] = []
+                        kk2 = kk
+                        saw_append = False
+                        while kk2 < len(instructions):
+                            op2 = instructions[kk2].opname
+                            if op2 in ("NOT_TAKEN", "NOP"):
+                                kk2 += 1
+                                continue
+                            if op2 == "LIST_APPEND":
+                                saw_append = True
+                                break
+                            if (
+                                op2 in JUMPS
+                                or op2 in BRANCHES
+                                or op2 in ("FOR_ITER", "END_FOR", "RETURN_VALUE", "RETURN_CONST", "RERAISE")
+                            ):
+                                break
+                            arm.append(instructions[kk2])
+                            kk2 += 1
+                        if saw_append and kk2 == la_idx:
+                            expr_start = arm
+                    if expr_start is not None and skip_ok:
+                        cond_ins = cond_candidate
+                        expr_ins = expr_start
+                        parsed = True
+        if not parsed:
+            result.append(ins)
+            idx += 1
+            continue
+
+        # Verify the LIST_APPEND is followed by a jump back to the comp header.
+        after_la = _skip_not_taken(instructions, la_idx + 1)
+        if (
+            after_la >= len(instructions)
+            or instructions[after_la].opname not in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+            or instructions[after_la].argval != comp_for_offset
+        ):
+            result.append(ins)
+            idx += 1
+            continue
+
+        # Parse comprehension epilogue + consumer for-loop header.
+        comp_done_idx = by_original_offset[comp_done_offset]
+        if instructions[comp_done_idx].opname != "END_FOR":
+            result.append(ins)
+            idx += 1
+            continue
+        e = _skip_not_taken(instructions, comp_done_idx + 1)
+        if e < len(instructions) and instructions[e].opname in ("POP_TOP", "POP_ITER"):
+            e += 1
+        e = _skip_not_taken(instructions, e)
+        if not (
+            e < len(instructions)
+            and instructions[e].opname == "SWAP"
+            and instructions[e].argval == 2
+        ):
+            result.append(ins)
+            idx += 1
+            continue
+        e += 1
+        e = _skip_not_taken(instructions, e)
+        if not (
+            e < len(instructions)
+            and instructions[e].opname == "STORE_FAST"
+            and instructions[e].argval == comp_var
+        ):
+            result.append(ins)
+            idx += 1
+            continue
+        e += 1
+        e = _skip_not_taken(instructions, e)
+        if e < len(instructions) and instructions[e].opname == "GET_ITER":
+            e += 1
+        if e >= len(instructions) or instructions[e].opname != "FOR_ITER":
+            result.append(ins)
+            idx += 1
+            continue
+        cons_for_idx = e
+        cons_for_offset = instructions[cons_for_idx].offset
+        cons_done_offset = instructions[cons_for_idx].argval
+        e += 1
+        if e >= len(instructions) or instructions[e].opname != "STORE_FAST":
+            result.append(ins)
+            idx += 1
+            continue
+        cons_var = instructions[e].argval
+        if not isinstance(cons_done_offset, int) or cons_done_offset not in by_original_offset:
+            result.append(ins)
+            idx += 1
+            continue
+        cons_body_start = e + 1
+
+        # Support straight-line consumer body (no inner control flow), ending
+        # in JUMP_BACKWARD back to the consumer header.
+        cons_body: list[Any] = []
+        kk = cons_body_start
+        body_end_idx = None
+        while kk < len(instructions):
+            op2 = instructions[kk].opname
+            if op2 in ("NOT_TAKEN", "NOP"):
+                kk += 1
+                continue
+            if op2 in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT"):
+                if instructions[kk].argval == cons_for_offset:
+                    body_end_idx = kk
+                break
+            if (
+                op2 in JUMPS
+                or op2 in BRANCHES
+                or op2 in ("FOR_ITER", "END_FOR", "RETURN_VALUE", "RETURN_CONST", "RERAISE")
+            ):
+                break
+            cons_body.append(instructions[kk])
+            kk += 1
+        if body_end_idx is None:
+            result.append(ins)
+            idx += 1
+            continue
+
+        # Build fused loop: xs iterator -> filter -> comprehension expr ->
+        # consumer loop variable -> consumer body.
+        result.append(ins)  # original GET_ITER on the source container
+        loop_off = fresh()
+        store_x_off = fresh()
+        load_x_off = fresh()
+        store_cons_off = fresh()
+        jump_off = fresh()
+        branch_off = fresh() if has_filter else None
+        result.append(
+            _SyntheticIns("FOR_ITER", loop_off, argval=int(cons_done_offset))
+        )
+        result.append(_SyntheticIns("STORE_FAST", store_x_off, argval=comp_var))
+        result.append(_SyntheticIns("LOAD_FAST", load_x_off, argval=comp_var))
+        if has_filter:
+            result.extend(cond_ins)
+            assert branch_off is not None
+            result.append(
+                _SyntheticIns(
+                    "POP_JUMP_IF_FALSE",
+                    branch_off,
+                    argval=loop_off,
+                )
+            )
+        result.extend(expr_ins)
+        result.append(_SyntheticIns("STORE_FAST", store_cons_off, argval=cons_var))
+        result.extend(cons_body)
+        result.append(
+            _SyntheticIns(
+                "JUMP_BACKWARD",
+                jump_off,
+                argval=loop_off,
+            )
+        )
+        # Continue after consumer loop's JUMP_BACKWARD; the original consumer
+        # END_FOR bookkeeping and rest of function remain unchanged.
+        idx = body_end_idx + 1
+    return result
+
+
 def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Lower `fn`'s bytecode into `keel.m6.ir.v1` using S1 type feedback.
 
@@ -272,6 +629,7 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
     instructions = list(dis.get_instructions(code))
     if not instructions:
         raise NotCompilable("empty code object")
+    instructions = _rewrite_inline_comprehensions(instructions)
     by_offset = {ins.offset: idx for idx, ins in enumerate(instructions)}
     offsets = [ins.offset for ins in instructions]
     instruction_offsets = set(offsets)
@@ -292,7 +650,7 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
     def label(offset: int) -> str:
         return f"b{offset}"
 
-    counters = {"t": 0, "it": 0, "rg": 0, "en": 0}
+    counters = {"t": 0, "it": 0, "rg": 0, "en": 0, "zp": 0}
     vars_table: dict[str, str] = dict(var_types)
 
     def new_temp(prefix: str, type_name: str) -> str:
@@ -436,74 +794,119 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                 stack.append({"builtin": name, "type": "builtin"})
             elif op == "CALL":
                 nargs = ins.arg if isinstance(ins.arg, int) else ins.argval
-                if nargs != 1:
+                if nargs not in (1, 2):
                     raise NotCompilable(
                         f"unsupported CALL with {nargs} args at offset {offset}"
                     )
-                arg = pop(offset)
+                args = [pop(offset) for _ in range(nargs)][::-1]
                 target = pop(offset)
                 builtin = target.get("builtin") if target.get("type") == "builtin" else None
                 if builtin not in ALLOWED_GLOBALS:
                     raise NotCompilable(
                         f"unsupported CALL to {builtin!r} at offset {offset}"
                     )
-                if builtin == "len":
-                    if arg.get("type") not in ("list", "tuple") or "values" in arg:
+                if builtin == "zip":
+                    if nargs != 2:
                         raise NotCompilable(
-                            f"len() expects list/tuple at offset {offset}: {arg.get('type')!r}"
+                            f"zip() expects 2 arguments at offset {offset}"
                         )
-                    dst = new_temp("t", "int")
-                    instrs_out.append(
-                        {
-                            "op": "len",
-                            "dst": dst,
-                            "src": operand(arg, offset),
-                            "container": arg["type"],
-                            "type": "int",
-                        }
-                    )
-                    stack.append({"name": dst, "type": "int"})
-                elif builtin == "range":
-                    if arg.get("type") not in ("int", "bool") or "values" in arg or "builtin" in arg:
+                    arg_a, arg_b = args
+                    for arg in (arg_a, arg_b):
+                        if arg.get("type") not in ("list", "tuple") or "values" in arg:
+                            raise NotCompilable(
+                                f"zip() expects list/tuple at offset {offset}: "
+                                f"{arg.get('type')!r}"
+                            )
+                        if "name" not in arg:
+                            raise NotCompilable(
+                                f"zip() expects a container variable at offset {offset}"
+                            )
+                    ea = container_elems.get(arg_a["name"])
+                    eb = container_elems.get(arg_b["name"])
+                    if ea is None or eb is None:
                         raise NotCompilable(
-                            f"range() expects an int argument at offset {offset}: {arg.get('type')!r}"
-                        )
-                    dst = new_temp("rg", "range")
-                    instrs_out.append(
-                        {
-                            "op": "range_init",
-                            "dst": dst,
-                            "stop": operand(arg, offset),
-                            "type": "range",
-                        }
-                    )
-                    stack.append({"name": dst, "type": "range"})
-                else:  # enumerate
-                    if arg.get("type") not in ("list", "tuple") or "values" in arg:
-                        raise NotCompilable(
-                            f"enumerate() expects list/tuple at offset {offset}: {arg.get('type')!r}"
-                        )
-                    if "name" not in arg:
-                        raise NotCompilable(
-                            f"enumerate() expects a container variable at offset {offset}"
-                        )
-                    elem = container_elems.get(arg["name"])
-                    if elem is None:
-                        raise NotCompilable(
-                            f"missing or unstable container element type for enumerate() "
+                            f"missing or unstable container element type for zip() "
                             f"at offset {offset}"
                         )
-                    dst = new_temp("en", f"enum<{elem}>")
+                    ztype = f"zip<{ea},{eb}>"
+                    dst = new_temp("zp", ztype)
                     instrs_out.append(
                         {
-                            "op": "enum_init",
+                            "op": "zip_init",
                             "dst": dst,
-                            "src": operand(arg, offset),
-                            "elem": elem,
-                            "container": arg["type"],
+                            "src_a": operand(arg_a, offset),
+                            "src_b": operand(arg_b, offset),
+                            "elem_a": ea,
+                            "elem_b": eb,
+                            "container_a": arg_a["type"],
+                            "container_b": arg_b["type"],
+                            "type": ztype,
                         }
                     )
-                    stack.append({"name": dst, "type": f"enum<{elem}>"})
+                    stack.append({"name": dst, "type": ztype})
+                elif nargs != 1:
+                    raise NotCompilable(
+                        f"unsupported CALL with {nargs} args at offset {offset}"
+                    )
+                else:
+                    arg = args[0]
+                    if builtin == "len":
+                        if arg.get("type") not in ("list", "tuple") or "values" in arg:
+                            raise NotCompilable(
+                                f"len() expects list/tuple at offset {offset}: {arg.get('type')!r}"
+                            )
+                        dst = new_temp("t", "int")
+                        instrs_out.append(
+                            {
+                                "op": "len",
+                                "dst": dst,
+                                "src": operand(arg, offset),
+                                "container": arg["type"],
+                                "type": "int",
+                            }
+                        )
+                        stack.append({"name": dst, "type": "int"})
+                    elif builtin == "range":
+                        if arg.get("type") not in ("int", "bool") or "values" in arg or "builtin" in arg:
+                            raise NotCompilable(
+                                f"range() expects an int argument at offset {offset}: {arg.get('type')!r}"
+                            )
+                        dst = new_temp("rg", "range")
+                        instrs_out.append(
+                            {
+                                "op": "range_init",
+                                "dst": dst,
+                                "stop": operand(arg, offset),
+                                "type": "range",
+                            }
+                        )
+                        stack.append({"name": dst, "type": "range"})
+                    else:  # enumerate
+                        if arg.get("type") not in ("list", "tuple") or "values" in arg:
+                            raise NotCompilable(
+                                f"enumerate() expects list/tuple at offset {offset}: {arg.get('type')!r}"
+                            )
+                        if "name" not in arg:
+                            raise NotCompilable(
+                                f"enumerate() expects a container variable at offset {offset}"
+                            )
+                        elem = container_elems.get(arg["name"])
+                        if elem is None:
+                            raise NotCompilable(
+                                f"missing or unstable container element type for enumerate() "
+                                f"at offset {offset}"
+                            )
+                        dst = new_temp("en", f"enum<{elem}>")
+                        instrs_out.append(
+                            {
+                                "op": "enum_init",
+                                "dst": dst,
+                                "src": operand(arg, offset),
+                                "elem": elem,
+                                "container": arg["type"],
+                            }
+                        )
+                        stack.append({"name": dst, "type": f"enum<{elem}>"})
             elif op == "STORE_FAST":
                 value = pop(offset)
                 store_local(ins.argval, value, offset)
@@ -742,6 +1145,31 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                     pair = {
                         "values": [idx_dst, elem_dst],
                         "types": ["int", elem],
+                        "type": "pair",
+                    }
+                    enqueue(target, list(stack))
+                    enqueue(next_offset, list(stack) + [dict(iterator), pair])
+                elif isinstance(itype, str) and itype.startswith("zip<") and itype.endswith(">"):
+                    inner = itype[4:-1]
+                    parts = inner.split(",")
+                    if len(parts) != 2 or parts[0] not in NUMERIC_TYPES or parts[1] not in NUMERIC_TYPES:
+                        raise NotCompilable(f"malformed zip iterator type {itype!r} at offset {offset}")
+                    ea, eb = parts
+                    dst_a = new_temp("t", ea)
+                    dst_b = new_temp("t", eb)
+                    term = {
+                        "op": "zip_next",
+                        "dst_a": dst_a,
+                        "dst_b": dst_b,
+                        "iter": iterator["name"],
+                        "elem_a": ea,
+                        "elem_b": eb,
+                        "if_done": label(target),
+                        "continue": label(next_offset),
+                    }
+                    pair = {
+                        "values": [dst_a, dst_b],
+                        "types": [ea, eb],
                         "type": "pair",
                     }
                     enqueue(target, list(stack))

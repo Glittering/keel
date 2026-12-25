@@ -132,6 +132,7 @@ def isum(a, b):             # 整数累加器（输入必须是 int64 数组）
 - 整数内核溢出处（C `int64` 加法）会中止内核并自动退回 Python，不会给出错误的数；
 - 首次 `keel run` / `keel build` 编译 + 验证 + 写缓存；再次运行命中缓存（`applied`），且 `keel run` 跳过 cProfile 热启动更快（实测 ~0.72s → ~0.13s）；
 - 不符合的写法不会静默跳过：报告「没加速」写明函数、位置、白话原因，并尽量给出改前/改后代码；示例见 `examples/optimize_me.py`（1 个可编 + 2 个差一点/需向量化）。
+- 字节码后端（普通 list/tuple/dict 数据，不要求 numpy）还支持 `for x in xs`、`for i in range(len(xs))`、`for i, x in enumerate(xs)`、`for x, y in zip(xs, ys)`、`list[tuple]` 解包/字段循环，以及 `for v in [x * x for x in xs if x > 0]: ...` 这类可直接融合的单层列表推导；生成器表达式、循环里的任意函数调用或属性访问不会被静默降级，会在「没加速」里给出明确的内部原因与中文改写建议。
 
 默认输出目录为 `~/.keel`（可用 `KEEL_HOME` 覆盖）；`--out DIR` 指定本次输出目录：
 - `runs.jsonl`：每次运行追加一条 `RunRecord`（含 `sandbox.strength`、`exit`、`quota_used`、`profile`、`exception`、`optimization`、`advice`、`artifacts`）；
@@ -171,7 +172,7 @@ keel/
 
 ## 下一步
 
-M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6-P0 字节码特化最小闭环完成（v0.9.0）；M6-P1 完成（v0.10.0：S5 控制流扩展 + Python 3.14 操作码兼容、S6 IR 优化 pass）；M6-P2 完成（v0.11.0：S7 容器特化与数据布局、S8 向量化与并行）；M6-P3 完成（v0.12.0：S9 AI 字节码优化闭环（`keel build --fix` 候选包、白名单+差分+fuzz+测试+基准门禁、多候选自动选优、缓存采纳与审计）+ S10 性能回归门禁（`keel bench`、5 类样例、C 参考、`bench/baseline.json`、`bench/run_ci.sh`）；详见 [docs/PLAN_M6.md](docs/PLAN_M6.md) D033/D034、F027/F028）。M6 计划内步骤全部完成；M7 进行中：S1–S3 已完成（端到端度量基线、业务行投影列与 watcher hub、嵌套循环位精确特化与小输入旁路，D036–D038/F029–F031）。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
+M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6-P0 字节码特化最小闭环完成（v0.9.0）；M6-P1 完成（v0.10.0：S5 控制流扩展 + Python 3.14 操作码兼容、S6 IR 优化 pass）；M6-P2 完成（v0.11.0：S7 容器特化与数据布局、S8 向量化与并行）；M6-P3 完成（v0.12.0：S9 AI 字节码优化闭环（`keel build --fix` 候选包、白名单+差分+fuzz+测试+基准门禁、多候选自动选优、缓存采纳与审计）+ S10 性能回归门禁（`keel bench`、5 类样例、C 参考、`bench/baseline.json`、`bench/run_ci.sh`）；详见 [docs/PLAN_M6.md](docs/PLAN_M6.md) D033/D034、F027/F028）。M6 计划内步骤全部完成；M7 进行中：S1–S4 已完成（端到端度量基线、业务行投影列与 watcher hub、嵌套循环位精确特化与小输入旁路、常见写法覆盖：列表推导/条件过滤推导/zip 容器循环与不支持写法的中文建议，D036–D039/F029–F032）；S5 字符串/文本循环待实施。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
 
 ## License
 
