@@ -316,4 +316,5 @@
 - 发布后文档提交 `12c00c1` CI run `51848465700` macOS 3.12 单测 1 条因测试 fixture 过小（10µs 内核调用）被 1.2x 门禁抖动拒绝；仅放大该测试类 fixture 至 1.2M 元素（不改产品门禁/代码），重跑验证 `AotAutoDiscoveryTests` 4/4 + `AotCacheTests` 3/3。
 - 提交 `72c2f6d` CI run `51849844014` macOS 3.12 单条 layout 测试因共享 runner 计时（1.4053x < 测试额外 3.0x、产品 1.2x 门禁已 accepted）失败；按 D048/D056 在 `CI=1` 下关闭测试级额外计时断言（保留功能断言，本机严格），`CI=1` 模拟 45 tests OK (skipped=1)。
 - `99d96ef` CI run `51851919747`（attempt 3，前两次 macos 3.12 排队超时重跑）macOS 3.12 仅 `AotCacheTests` 因 60k 夹具抖动失败；提炼 `StableAotRepo` 共享给全部 `build --aot` 测试（D057），不改产品门禁/代码。
+- main 最新 CI：提交 `e62045b` run `51856429390`（attempt 2，首次 macos 3.12 排队超时重跑）六矩阵全部 success；`v0.18.0` tag 仍指向 `80243fa`。
 - **M8 S1–S8 全部完成（v0.18.0 已发布）**。

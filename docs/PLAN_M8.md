@@ -181,7 +181,7 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 | 总目标指标 | v0.15.0 基线 | M8 实测结果 | 证据（D/F/run） |
 |---|---|---|---|
-| GitHub Actions CI 矩阵 | 首次 run `51810003860` 多任务失败 | macOS/Ubuntu × Python 3.12/3.13/3.14 六矩阵全部 success（S2 run `51825809597`；v0.18.0 发布提交 `80243fa` run `51842783708` attempt 3 六任务全 success，见发布记录） | D046–D048 / F038–F040 / `docs/RELEASE_v0.18.0.md` |
+| GitHub Actions CI 矩阵 | 首次 run `51810003860` 多任务失败 | macOS/Ubuntu × Python 3.12/3.13/3.14 六矩阵全部 success（S2 run `51825809597`；v0.18.0 发布提交 `80243fa` run `51842783708` attempt 3 六任务全 success；main 最新提交 `e62045b` run `51856429390` attempt 2 六任务全 success，见发布记录） | D046–D048 / F038–F040 / `docs/RELEASE_v0.18.0.md` |
 | 已知失败/平台跳过 | 1 条 quota 环境失败 + 1 条非 Linux 跳过 | S7 全量 365 tests OK (skipped=2)；S8 全量 372 tests OK (skipped=2，243.109s)，0 失败 | F046 / `progress.md` / `docs/RELEASE_v0.18.0.md` |
 | 真实负载集 | 5 个 | 8 个：新增 `call_chain` / `group_filter` / `io_batch`，全部确定性、可门禁 | D049 / F041 |
 | 真实负载端到端热加速 | 几何 3.08x；`mixed_io` 1.33x | 8 负载热几何 2.96x；`mixed_io` 1.89x；`group_filter` 7.40x；`io_batch` 2.45x（内核 4.68x）；全部 ≥2.0x | D049–D052 / F041–F044 / F046（`/tmp/keel_m8_s7_baseline_check.log`） |
