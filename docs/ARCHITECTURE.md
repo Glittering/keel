@@ -409,6 +409,8 @@ keel/
 │       ├── fixer.py          # M5-P2：`build --fix` 提示词 + 外部 Agent 命令 + 结果并入报告（keel.m5.fix.v1）
 │       ├── optimize.py       # M7-S6：`keel optimize` 多轮 AI 闭环、staging 缓存择优与回滚报告（keel.m7.optimize.v1）
 │       ├── aot.py            # M7-S7：AOT 预编译内核导出/校验/加载（keel.m7.aot.v1）
+│       ├── doctor.py         # M7-S8：`keel doctor` 平台自诊断（keel.m7.doctor.v1）
+│       ├── platform_support.py # M7-S8：macOS/Linux 共享库扩展名与编译命令选择
 │       └── __main__.py
 ├── tests/                    # 标准库 unittest（131 条）+ fixtures；agent_helpers.py 临时 git 仓库夹具
 ├── examples/                 # hello_hotloop.py（热点/加速验收，numpy float64）、infinite_loop.py（配额验收）
@@ -428,6 +430,7 @@ keel/
 - M3 证据层：测试/评估均在独立沙箱子进程执行；测试保护以 `keel manifest` 哈希清单为准；差分/fuzz 当前仅 1-D 形状、固定 12 组 fuzz + 5 组守卫；基准用交替重复中位数（离群处理）并另跑同窗口交错的手动通道，误差超 15% 即失败；未安装 pytest 时自动用 unittest；pytest 与 Linux bwrap 路径待实机验证（D018/F012/D021）。
 - 核心 runner 与 M3/M4 层不引入新第三方依赖；pytest 仅作为已安装时的可选运行器；Agent 层只用标准库 + `git` 命令，不调用网络/LLM。
 - M4 Agent 层：“PR”是本地隔离分支 + `pr.json`/`pr.md` + 证据包/审计日志，不接网络托管平台；提案只能替换完整文件内容且必须改动入口脚本才可被差分评估；`auto` 白名单按实际内容做 AST/行级等价校验（`local-annotation`、`loop-invariant-hoist`、`pure-specialization-marker`），其余变换回退 PR；已有测试/测试清单/策略/越界路径/空改动/脏工作区拒绝；证据非 `pass` 阻断不建 PR（D020/F014）。
+- M7-S8 平台化：`keel doctor [--aot DIR]` 由 `doctor.run_doctor` 输出 `keel.m7.doctor.v1` JSON（python_version/platform/compiler/cache_dir/sandbox/aot_dir/bytecode_schema）；`compiler` 缺失/`cache_dir` 不可写为关键失败（退出 1，中文 hint），沙箱 `none`/AOT 目录异常为 `warn` 不阻塞；`platform_support.py` 统一生成 macOS `-dynamiclib`+`.dylib` 与 Linux `-shared`+`.so` 编译命令（字节码内核 macOS 追加 `-undefined dynamic_lookup`、Linux 追加 `-ldl`），`codegen.compile_kernel`/`bytecode_codegen.compile_c_source` 共用；`.github/workflows/ci.yml` 为 macOS/Ubuntu × Python 3.12/3.13/3.14 矩阵，运行全量 `unittest discover -s tests` 与 `bench/run_ci.sh`；版本 0.15.0。
 - M7-S7 启动剖析与 AOT：`_bootstrap.py` 记录模块导入与脚本前后单调时间；`runner.run_script(profile_startup=True)`（或 `KEEL_PROFILE_STARTUP=1`）汇总 `keel.m7.startup.v1`（`python_boot/import/sandbox/profile_or_cache/compile/script/total/warm_cache/aot_hit/profile_skipped`）写 `<out>/startup_profile.json`；`keel build --aot DIR` 由 `aot.export_aot` 导出 `keel.m7.aot.v1` manifest 与 `kernel-*` 文件（不含源码缓存路径）；`keel run --aot DIR`/`KEEL_AOT_DIR` 经 `aot.load_plans` 校验 schema/hardware/platform/code_hash/kernel sha256/plan 合法性后优先使用 AOT 内核，失败返回具体 reason 并安全回退正常缓存/冷编译，不执行未校验产物；AOT 命中时热路径不调用编译器。
 - M7-S6 `keel optimize`：`optimize.py` 在隔离缓存做 baseline build，经 `bytecode_ai.prepare_context` 打包提示词/context JSON，按 `KEEL_OPTIMIZE_CONTEXT/ROUND/OUT` 调用外部命令最多 `--rounds`（默认 2、最大 5）轮；每轮候选复用 `bytecode_ai.run_bundle` 的 M6 白名单 + 测试保护 + 差分/fuzz + 基准证据门禁；跨轮按实测加速严格择优，每轮胜者快照保存在 staging，最终只把最佳内核 `cache.store_entry` 安装到真实缓存并清理同函数旧字节码条目；`optimize.json`/`optimize.md` 记录 `rounds/adopted/rejected/evidence/rollback`，每轮证据位于 `optimize/round-N/`；无 Agent 时 `status=prompt_ready` 且零缓存/零工作区改动；不内置模型、不联网。
 - M5-P2 AI 闭环：`keel build <script> --fix [--agent-cmd "<命令>"] [--auto] [--tests DIR]`；`fixer.py` 写 `<out>/agent/prompt.md`（诊断+建议+`keel.m4.proposal.v1` 说明）并经 `KEEL_FIX_*` 环境变量交给外部命令；提案（`KEEL_FIX_OUT` 文件或 stdout JSON）直接交给 `agent.run_agent(mode="pr"|"auto")`，沿用全部 M4 安全门与审计；结果落 `<out>/fix.json` 并在 `report.md` 追加 `## AI 建议（未执行 / 已通过证据 / 被拒绝：原因）`；Keel 零网络、无内嵌 LLM。

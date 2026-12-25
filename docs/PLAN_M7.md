@@ -1,6 +1,6 @@
 # Keel M7 计划：端到端可用性与性能补齐
 
-> 状态：**计划敲定（2026-12-25）；S1–S7 完成，S8 待实施（M7-P0 发版 v0.13.0，M7-P1 发版 v0.14.0，M7-P2 发版 v0.15.0）**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 更新记录**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步。
+> 状态：**计划敲定（2026-12-25）；S1–S8 全部完成（M7 完成，v0.15.0）**。执行纪律：**每步测试先行 → 实现 → 全量回归 → 更新记录**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步。
 
 ## 1. 背景与目标
 
@@ -28,6 +28,20 @@ M6（v0.12.0）已经完成字节码特化引擎的闭环：热点 trace → 类
 | AI 闭环 | 需手写 `--agent-cmd` + 单轮 | 一条 `keel optimize` 命令、多轮尝试、只采纳过证据候选 |
 | 热启动耗时（同一 S1 基线脚本中位数） | 238ms（5 样例冷/热汇总） | 相对 S1 基线下降 ≥30%，且热路径不调用编译器 |
 | 支持矩阵 | macOS 本机 + 3.13/3.14 | 补 Linux CI 验证矩阵与 `keel doctor` 自诊断 |
+
+### M7 总目标证据/结论（S8 收尾，2026-12-25）
+
+| 指标 | 目标 | 最终证据/结论 |
+|---|---|---|
+| 热点主导型真实负载端到端 | ≥3.0x（至少 2 个） | **达标**：S5 真实基线 `numeric_stats` 3.15x、`etl_rows` 3.92x、`nested_matrix` 2.49x、`text_clean` 2.34x（D040/F033） |
+| 混合 I/O 负载端到端 | ≥1.5x | **S1 达标 / S5 共享负载下 1.33x 未达**：S1 基线 `mixed_io` 1.52x（F029）；S5 负载 9–10 刷新为 1.33x（F033），如实记录，不掩盖 |
+| 真实工作负载编译覆盖率 | ≥90% | **达标**：5/5 = 100%（S5 起，D040/F033） |
+| `business_rows` vs 单线程 C | ≥1.0x | **达标**：3 预热 + 61 次配对中位数 1.15x（D037/F030） |
+| `nested_loops` vs 单线程 C | ≥1.0x | **强证据调整（D038）后达标**：位精确顺序浮点链下限=标量 C；净热循环 ~1.000x（≥0.99x），全调用 ~0.991x（≥0.95x 守卫），e2e `nested_matrix` 2.61x（F031） |
+| `strings` 样例 | 编译且 vs CPython ≥5x | **达标**：81.43x vs Python（vs C 5.42x 仅记录；D040/F033） |
+| AI 闭环 | `keel optimize` 一条命令多轮、只采纳过证据候选 | **达标**：`optimize.py` + CLI，prompt-only 零缓存/零工作区改动，staging 严格择优/回滚；stub 多轮 A→B→C 通过（D041/F034） |
+| 热启动 | 相对 S1 基线降 ≥30% 且热路径不调用编译器 | **达标**：热 child wall 中位 101.4ms vs 238ms，降 57.4%（<166.6ms）；AOT 命中 PATH 桩编译器 calls=0（D042/F035） |
+| 支持矩阵 | Linux CI 矩阵 + `keel doctor` | **代码/工作流已交付**：`keel doctor` JSON 自诊断 + `.github/workflows/ci.yml`（macOS/Ubuntu × 3.12/3.13/3.14）静态校验通过；远端 GitHub Actions 尚未实机触发（本机 macOS，发布说明如实标注），Linux 实机验证待首次 CI 运行（D043/F036） |
 
 ## 2. 路线与阶段
 
@@ -139,6 +153,8 @@ M6（v0.12.0）已经完成字节码特化引擎的闭环：热点 trace → 类
 
 ### S8 平台自诊断、CI 矩阵与发布收尾（`cli.py` + `.github/workflows/`；`tests/test_m7_platform.py`）
 
+- **状态：完成（2026-12-25）** —— 红测 `7dfb04f`，`tests/test_m7_platform.py` 8 条（7 通过 + 1 条非 Linux 条件跳过）；`keel doctor` 输出 `keel.m7.doctor.v1` JSON（python_version/platform/compiler/cache_dir/sandbox/aot_dir/bytecode_schema），缺编译器/缓存不可写退出 1 并给中文修复建议；`platform_support.py` 抽离 macOS `.dylib -dynamiclib` / Linux `.so -shared` 编译命令；CI 矩阵与 README 支持矩阵/已知限制已写；版本三处统一 0.15.0；D043/F036。
+
 - **先写测试**：
   1. `keel doctor` 输出可机器读的检查结果：Python 版本、平台/架构、clang/cc 可用性、缓存目录可写、沙箱模式、AOT 目录状态、字节码 schema 版本；缺编译器时给出明确中文修复建议；退出码：全通过 0，有关键项失败 1。
   2. 平台差异测试：内核编译参数/文件扩展名在 macOS/Linux 选择正确（Linux 用 `-shared` + `.so`、macOS 用 `-dynamiclib -undefined dynamic_lookup` + `.dylib`，可在当前平台通过单元测试 + 条件跳过覆盖）；Linux 沙箱探测/降级路径有测试（本机非 Linux 时标记跳过并在 CI 运行）。
@@ -195,3 +211,4 @@ M6（v0.12.0）已经完成字节码特化引擎的闭环：热点 trace → 类
 
 - 2026-12-25（S6）：`keel optimize` 多轮 AI 闭环（D041/F034）。红测 `5969e7e`（`tests/test_m7_optimize.py` 7 条）。实现 `python/src/keel/optimize.py`（隔离缓存 baseline build → `bytecode_ai.prepare_context` → 每轮写 `out/optimize/round-N/{context.json,prompt.md,candidates.json,stdout,stderr,audit,evidence,result}` → 外部 Agent 经 `KEEL_OPTIMIZE_CONTEXT/ROUND/OUT/...` 返回 `keel.m6.ai.v1` → `run_bundle` 白名单/测试保护/差分/fuzz/基准门禁 → staging 缓存按实测加速严格择优 + 每轮胜者快照 → 结束后只把最佳快照 `cache.store_entry` 装入真实缓存并清理同函数旧字节码条目）；无 Agent 时 `status=prompt_ready`、仅写提示词/计划、工作区零改动、真实缓存零条目；源码候选走既有 M4 PR/`--auto` 流程；`cli.py` 新增 `optimize` 子命令（`--agent-cmd/--rounds 1..5 默认 2/--tests/--out/--auto/--json` + 配额参数，非法 rounds 退出 2）。**实测**：`tests.test_m7_optimize` 7/7 OK（约 18.6s），与 `tests.test_m5_cli_surface` 合并 12/12 OK，`tests.test_m5_fix tests.test_m6_ai tests.test_m5_build` 23/23 OK（M5/M6 `--fix` 不破坏）；多轮 stub 实测 `ir-slow`→`ir-fast` 替换并记录 `superseded` 原因、第 3 轮 `not_better` 停止、最终缓存 1 条且工作区干净。
 - 2026-12-25（S7）：启动剖析与 AOT 预编译缓存（D042/F035）。红测 `7c07c09`（`tests/test_m7_startup.py` 5 条）。实现：新增 `aot.py`（`keel.m7.aot.v1` manifest 导出/加载：校验 schema/hardware/platform/code_hash/entries/文件名安全/kernel sha256/plan backend+arg_spec+trace_signature 或 shapes；内核复制为相对文件名、plan 去 `kernel_path/cache_dir`；失败返回 `reason` 并回退，不执行未校验产物）；`_bootstrap.py` 记录模块导入与脚本前后时间并输出 `timings`；`runner.py` 新增 `aot_dir`/`profile_startup`、AOT 优先加载（否则正常缓存）、`startup_profile`（`python_boot/import/sandbox/profile_or_cache/compile/script/total/warm_cache/aot_hit/profile_skipped`）写 `<out>/startup_profile.json`；`cli.py` 新增 `run --aot/--profile-startup`、`build --aot`、AOT 拒绝原因与启动剖析中文行。**测试修正**：`profile["total"]` 字段名、篡改用例不要求回退冷编译 calls==0、性能比较改用与 S1 `bench` `hot_wall_ms` 一致的 child `quota_used.wall_ms` 口径（阈值仍 238×0.70=166.6ms）。**实测**：`test_m7_startup` 5/5 OK（约 12s）；`hello_hotloop.py` 热 child wall 100.3/101.4/114.1ms 中位 101.4ms（较 238ms 降 57.4%）；整进程 `time python -m keel run` 0.16–0.19s；AOT 命中 PATH 桩编译器 calls=0、无 clang 可运行；篡改/缺文件/错 hardware/platform/schema/hash 拒绝并回退输出 `90000.000000`。全量回归 `/tmp/keel_m7_s7_full.log` 297 条 → 295 通过，2 失败：已知 `test_cpu_quota_kills_and_marks_cpu_limit`；高负载计时噪声 `test_cli_insufficient_evidence_when_no_tests` 单独复跑通过（`/tmp/keel_m7_s7_retry.log`）。
+- 2026-12-25（S8）：平台自诊断、CI 矩阵与 v0.15.0 收尾（D043/F036）。红测 `7dfb04f`（`tests/test_m7_platform.py` 8 条，7 失败 1 跳过）。实现：新增 `doctor.py`（`keel.m7.doctor.v1` JSON：`python_version/platform/compiler/cache_dir/sandbox/aot_dir/bytecode_schema`；compiler 缺失/缓存不可写为关键失败退出 1 并给中文修复建议；sandbox none/AOT 目录异常记 warn）；CLI `keel doctor [--aot DIR]`（`status` 提示同步）；新增 `platform_support.py` 抽离 macOS `.dylib/-dynamiclib` 与 Linux `.so/-shared` 编译命令（字节码 macOS `-undefined dynamic_lookup`、Linux `-ldl`），`codegen.compile_kernel`/`bytecode_codegen.compile_c_source` 共用；`.github/workflows/ci.yml`（macos-latest/ubuntu-latest × Python 3.12/3.13/3.14：install → 全量 unittest → bench/run_ci.sh）；版本 0.15.0 三处统一（pyproject/`__init__`/`STAGE`），README 支持矩阵/已知限制/`keel doctor` 快速开始；PLAN_M7 增加“M7 总目标证据/结论”表。**实测**：`tests.test_m7_platform` 7 通过 + 1 跳过（非 Linux 实际 bwrap 探测；bwrap 构造/降级分支通过）；`keel --version` → `keel 0.15.0`；`keel doctor` → `ok=true` 7 项齐全；YAML 可解析；相关回归 42/42；全量 `/tmp/keel_m7_s8_full.log` 305 条 → 303 通过 + 1 跳过（Linux 条件）+ 1 失败为已知 `test_cpu_quota_kills_and_marks_cpu_limit`（213.7s）。未实机项：GitHub Actions 远端矩阵未触发（工作流仅本地校验）；PyPI/GitHub Release 按凭证与网络执行情况在 progress/F036 记录。

@@ -467,17 +467,13 @@ def compile_kernel(
     out.mkdir(parents=True, exist_ok=True)
     source_path = out / "kernel.c"
     source_path.write_text(generate_c(pattern), encoding="utf-8")
-    ext = "dylib" if sys.platform == "darwin" else "so"
-    library_path = out / f"kernel.{ext}"
+    from . import platform_support
+
+    library_path = platform_support.library_path(out, "kernel")
     if library_path.exists():
         library_path.unlink()
 
-    flags = ["-O2", "-ffp-contract=off", "-fPIC", "-fwrapv"]
-    if sys.platform == "darwin":
-        flags.extend(["-dynamiclib"])
-    else:
-        flags.extend(["-shared"])
-    cmd = [resolved, *flags, "-o", str(library_path), str(source_path)]
+    cmd = platform_support.kernel_compile_command(resolved, source_path, library_path)
     try:
         completed = subprocess.run(
             cmd,

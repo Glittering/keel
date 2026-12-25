@@ -439,3 +439,15 @@
 - 测试自身修正（D042 第 4 条）：`profile["total_ms"]`→`profile["total"]`；篡改用例移除“回退时 calls==0”的错误断言（回退冷编译会尝试编译器）；性能测试改用与 S1 `bench` `hot_wall_ms` 一致的 child `quota_used.wall_ms` 口径（阈值 238×0.70=166.6ms 不变）。
 - 全量回归：`PYTHONPATH=python/src .venv/bin/python -m unittest discover -s tests`（日志 `/tmp/keel_m7_s7_full.log`，289.5s）→ **297 条，295 通过，2 失败**：已知 `test_cpu_quota_kills_and_marks_cpu_limit`（`timeout` != `cpu_limit`）；`test_cli_insufficient_evidence_when_no_tests` 在高负载下计时噪声失败，单独复跑 1.927s **通过**（`/tmp/keel_m7_s7_retry.log`）；全部 S7 5 条通过。
 - 边界：AOT 是内核包不是整脚本静态二进制；AOT 与 code_hash/hardware/platform 绑定，变更需重导出；被拒后回退可能触发冷编译；启动剖析 `total` 不含父 CLI 进程启动，与 S1 基线同口径；未改变 bench 基线（S7 仅加剖析/AOT 能力，不改内核速度）。
+
+## F036：M7-S8 —— `keel doctor`、平台编译选择、CI 矩阵与 v0.15.0 收尾实测
+
+- 测试：`tests/test_m7_platform.py` 8 条（红测 `7dfb04f`；红测 7 失败 1 跳过，实现后 7 通过 + 1 条非 Linux 条件跳过；日志 `/tmp/keel_m7_s8_run1.log`）。
+- 实现：`doctor.py`（`keel.m7.doctor.v1`：python_version ≥3.10、platform、compiler 缺失关键失败+中文安装建议、cache_dir 写探针失败+中文提示、sandbox `none` 降级 warn、aot_dir 未配置 ok/目录/manifest schema/entries 非空/内核相对路径不越界+sha256 校验异常 warn、bytecode_schema；顶层 `ok`/`failed`；退出码 0/1）；`platform_support.py`（`library_suffix/library_path/kernel_compile_command/bytecode_compile_command`，`codegen.compile_kernel` 与 `bytecode_codegen.compile_c_source` 共用）；`cli.py` 新增 `doctor` 子命令与 `status` 提示；`.github/workflows/ci.yml`（macos-latest+ubuntu-latest × 3.12/3.13/3.14：checkout、setup-python、`pip install -e "python[optimize]"`、全量 unittest、`bash bench/run_ci.sh`）；版本 0.15.0（pyproject/`__init__`/`STAGE`/README）；README 新增快速开始 `keel doctor`、支持矩阵与已知限制、修正状态。
+- 实测（2026-12-25，macOS M4，Python 3.13.15）：
+  - `PYTHONPATH=python/src .venv/bin/python -m keel --version` → `keel 0.15.0`；`keel doctor` → `schema=keel.m7.doctor.v1`, `ok=true`, 检查 `python_version/platform/compiler/cache_dir/sandbox/aot_dir/bytecode_schema` 齐全；缺编译器（空 PATH 无 cc/clang）退出 1、`compiler.ok=false` 且 hint 含中文安装/xcode-select；缓存路径父节点为文件时退出 1、`cache_dir.ok=false` 且 hint 含“缓存”；`--aot missing` 为 warn（退出 0，hint 含 AOT），最小合法 manifest+sha256 匹配则 `aot_dir.ok=true` 且 detail 含条目数 1。
+  - 平台单测：darwin → `.dylib`/`-dynamiclib`（字节码另含 `-undefined dynamic_lookup`，无 `-ldl`）；linux → `.so`/`-shared`（字节码含 `-ldl`/`-lm`，无 `-dynamiclib`）；bwrap 构造为 `full (linux-bwrap)`、无 bwrap 退回 `none` + warning；本机非 Linux 的实际探测 skip。
+  - CI YAML：`ruby -ryaml -e 'YAML.load_file(...)'` 可解析（键 `name`/`on`/`jobs`；PyYAML 1.1 把 `on` 解析为布尔属于正常语法）。
+  - 相关回归：`tests.test_m5_cli_surface tests.test_m5_build tests.test_m6_codegen tests.test_m6_runtime tests.test_m6_regression` → 42/42 OK（20.6s，`/tmp/keel_m7_s8_related.log`）。
+  - 全量回归：`/tmp/keel_m7_s8_full.log` → **305 条，303 通过，1 跳过（Linux 条件探测），1 失败为已知 `test_cpu_quota_kills_and_marks_cpu_limit`**（`timeout` != `cpu_limit`），耗时 213.7s。
+- 未实机验证项：GitHub Actions 工作流只做本地结构/YAML 校验，尚未触发远端 macOS/Ubuntu × 3.12/3.13/3.14 矩阵（本机无 GitHub Actions 触发）；Linux 实际 bwrap/编译行为待首次远端 CI 运行确认；PyPI 上传/GitHub Release 在本轮本地收尾后按凭证/网络情况执行，若未执行会在发布记录如实标注。

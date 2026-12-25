@@ -25,7 +25,7 @@ from .policy import Policy
 from .report import render_build_summary
 from .runner import run_script
 
-STAGE = "M6-P3 (bytecode JIT) — complete (v0.12.0)"
+STAGE = "M7-P2 (platform doctor, AOT, CI matrix) — complete (v0.15.0)"
 INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
 # Mirrors evidence.SPEEDUP_THRESHOLD (kept local so `keel run/build` do not
 # import the heavy internal evidence/agent stack at startup).
@@ -55,9 +55,18 @@ def cmd_status(_: argparse.Namespace) -> int:
     print("run:   `keel run <script.py> [--out DIR] [--verbose]`")
     print("build: `keel build <script.py> [--out DIR] [--fix] [--agent-cmd CMD]`")
     print("optimize: `keel optimize <script.py> [--out DIR] [--agent-cmd CMD] [--rounds N] [--json]`")
+    print("doctor: `keel doctor [--aot DIR]`")
     print("bench:  `keel bench [--only a,b] [--check bench/baseline.json] [--out FILE]`")
     print("internal (AI/acceptance): `keel internal manifest|evidence|agent ...`")
     return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from .doctor import render_doctor, run_doctor
+
+    result = run_doctor(aot_dir=getattr(args, "aot", None))
+    sys.stdout.write(render_doctor(result))
+    return 0 if result.get("ok") else 1
 
 
 def cmd_plan(_: argparse.Namespace) -> int:
@@ -517,6 +526,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="show version and the main commands")
     p_status.set_defaults(func=cmd_status)
+
+    p_doctor = sub.add_parser(
+        "doctor", help="self-diagnose Python/platform/compiler/cache/sandbox/AOT (JSON output)"
+    )
+    p_doctor.add_argument(
+        "--aot", help="check this exported AOT directory (or KEEL_AOT_DIR)"
+    )
+    p_doctor.set_defaults(func=cmd_doctor)
 
     p_plan = sub.add_parser("plan", help="print the current plan")
     p_plan.set_defaults(func=cmd_plan)

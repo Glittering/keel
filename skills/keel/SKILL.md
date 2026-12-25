@@ -50,6 +50,15 @@ Agent 契约：每轮读环境变量 `KEEL_OPTIMIZE_CONTEXT`（context JSON）�
 退出码：0 = 至少采纳或已是最优（无 Agent 的 prompt_ready 也返回 0）；1 = 候选全部失败/空包；
 2 = 用法/输入错误。`--json` 只输出机器可读报告；`--auto` 仅对源码候选走 M4 白名单合并。
 
+## 平台自诊断（M7-S8 `keel doctor`）
+
+```sh
+keel doctor                      # 输出 keel.m7.doctor.v1 JSON；关键项失败退出 1
+keel doctor --aot .keel-aot      # 也可用 KEEL_AOT_DIR 检查已导出的 AOT 目录
+```
+
+检查 Python 版本、平台/架构、编译器（`KEEL_CC`/`cc`/`clang`）、缓存目录可写性、沙箱后端、AOT 目录与字节码 schema。缺编译器/缓存不可写时 `ok=false` 退出 1 并给中文修复建议；沙箱退化为 `none` 或 AOT 目录异常记为 `warn` 不阻塞（详见返回的 `checks[*].hint`）。
+
 ## 启动剖析与 AOT 预编译（M7-S7）
 
 ```sh

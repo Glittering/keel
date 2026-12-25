@@ -24,6 +24,8 @@ import sysconfig
 from pathlib import Path
 from typing import Any, Mapping
 
+from . import platform_support
+
 ABI = "keel-bc-v1"
 ABI_V2 = "keel-bc-v2"
 MAX_ARGS = 4
@@ -3517,27 +3519,17 @@ def compile_c_source(
     out.mkdir(parents=True, exist_ok=True)
     source_path = out / "bytecode_kernel.c"
     source_path.write_text(source_text, encoding="utf-8")
-    ext = "dylib" if sys.platform == "darwin" else "so"
-    library_path = out / f"bytecode_kernel.{ext}"
+    library_path = platform_support.library_path(out, "bytecode_kernel")
     if library_path.exists():
         library_path.unlink()
 
-    flags = [
-        "-O3",
-        "-fPIC",
-        "-fno-strict-aliasing",
-        "-ffp-contract=off",
-        "-pthread",
-        f"-I{include}",
-    ]
-    if _openmp_available(compiler, out):
-        flags.append("-fopenmp")
-    if sys.platform == "darwin":
-        flags.extend(["-dynamiclib", "-undefined", "dynamic_lookup"])
-    else:
-        flags.extend(["-shared"])
-    link = ["-lm"] + (["-ldl"] if sys.platform.startswith("linux") else [])
-    cmd = [compiler, *flags, "-o", str(library_path), str(source_path), *link]
+    cmd = platform_support.bytecode_compile_command(
+        compiler,
+        source_path,
+        library_path,
+        include=include,
+        openmp=_openmp_available(compiler, out),
+    )
     try:
         completed = subprocess.run(
             cmd,
