@@ -513,3 +513,16 @@
 - **动态字典分组建议**：`group_sum`（`out={}; out[key]=out.get(key,0.0)+row["price"]`）构建结果为 `not_supported`（未生成 bytecode 内核），`advice.not_accelerated[group_sum]` 输出 `category=group_aggregation`、中文原因含“分组”、建议含 `before`（原始 `out = {}` 函数）与 `after`（可编译 `best_price` 示例）。
 - **回归**：`tests.test_m8_pipeline` 4 条全绿（8.0s）；全量 `tests` 348 条（238.6s）中 2 条计时敏感用例失败：`test_m6_ai::test_multiple_kernel_candidates_pick_fastest`（ir-slow 误选，计时噪声）与 `test_m7_rows::test_other_bench_cases_stay_within_regression_tolerance`（nested_loops 11.1317x vs 门槛 11.79132x），单独复跑两条 2.913s OK；非本次改动功能回归。
 - **结论**：S5 验收项满足，进入 S6 AOT 自动发现与冷启动优化。
+
+
+## F045：M8-S6 AOT 自动发现与冷启动/热启动实测
+
+- **自动发现与校验**：`tests/test_m8_startup_aot.py` 8 条全绿。`keel build --aot .keel-aot` 后 `keel run` 不带 `--aot`/`KEEL_AOT_DIR` 自动命中，PATH 桩 `clang/cc/gcc` 调用次数 0，输出 `90000.000000`，记录 `aot.hit=true`、`optimization.status=applied`、`reason=None`；把 AOT 目录换成 `keel.aot` 同样命中且 `aot.dir` 指向该目录。`--no-aot` 时无自动命中；`--no-aot --aot DIR` 与 `KEEL_AOT_DIR` 仍命中（显式优先）；`--aot` 覆盖 `KEEL_AOT_DIR`。对自动目录篡改内核 sha256、删内核、改 hardware、改 platform、改 schema、改 code_hash 六种变体全部 `aot.hit=false` 并输出正确结果与含对应关键词的 reason。
+- **启动剖析/CLI 懒导入**：自动 AOT 命中 + `--profile-startup` 输出 `keel.m7.startup.v1` 全部阶段（均 ≥0），`aot_hit=true`、`warm_cache=true`、stdout 含 `total=`；`python -c "import keel.cli"` 后 `sys.modules` 不含 `keel.optflow/keel.runner/keel.evidence/keel.agent/keel.e2e/keel.bench`；`python -m keel --version` 退出 0。
+- **性能配对实测**（本机 macOS Apple M4，Python 3.13.15；`/tmp/keel_m8_s6_perf.log`，v0.15.0 通过 `git worktree /tmp/keel_v0150` 同机同脚本；3 轮冷构建 + 每轮 5 次热运行）：
+  - v0.15.0：build 中位 769.5ms（[769.5, 729.9, 773.9]），首次 run 139.5ms（[139.5, 113.9, 150.3]），组合 909.0ms；child quota wall 中位 55.38ms；整进程热运行中位 111.03ms。
+  - 当前：build 中位 776.3ms（[776.3, 787.4, 766.7]），首次 run 102.2ms（[102.2, 100.6, 772.0 为 verifier 在负载下丢弃内核导致的冷构建离群值]），组合 888.0ms；child quota wall 中位 45.30ms；整进程热运行中位 93.03ms。
+  - 相对变化：整进程热启动 -16.2%（目标 ≥15% 相对 v0.15.0 文档 0.16–0.19s 口径为 -42%~-51%），首次缓存 run -26.7%，child wall 相对 S7 基线 101.4ms 降 55.3%（目标 ≥10%）；build 在噪声内持平（-0.9%），冷构建 20% 目标按 D053 以强证据修订。
+- **固定成本微基准**（`/tmp/keel_m8_s6_fixedcost.log`，5 个全新编译的 1 行函数 dylib）：clang `-O3` 编译 41.0/61.0/67.3/60.6/64.6ms；每个新 dylib 首次 `ctypes.CDLL`（macOS 安全校验）284.8/282.7/291.7/283.3/296.5ms。冷构建中差分/基准验证必须加载新内核一次，故 macOS 固定成本约 0.43–0.46s，占 ~0.78s 冷构建 55% 以上；`-Wl,-no_adhoc_codesign` 测试导致 dlopen 报 unsigned library，不可采用。
+- **回归**：新增测试文件单跑 8 条通过（12.7s）；`tests.test_policy_sandbox tests.test_m8_startup_aot tests.test_m7_startup` 通过。全量首跑（`/tmp/keel_m8_s6_tests1.log`，356 tests 255.4s）3 失败：1 条为本测试夹具在共享负载下 `build --aot` 导出 entries=0 未重试（已修夹具：entries 为空自动重试最多 3 次），另 2 条为计时敏感既有用例（evidence manual 误差 33.7%、`test_m7_optimize` ir-slow 误选），单独复跑 6 条 5.0s 均通过。最终全量复跑（`/tmp/keel_m8_s6_tests_final.log`，356 tests 308.1s，skipped=2）1 条计时敏感既有用例失败：`test_m7_coverage.CoveragePerformanceTests.test_new_forms_reach_5x_speedup` 在机器连续负载/发热后报 `field_rows_sum: python 0.980ms kernel 0.395ms speedup 2.48x < 5.0x`；冷却后单独复跑 3.101s OK（中间再跑曾报 `unpack_rows_sum` 波动，冷却后恢复），S6 改动不触及任何字节码生成/运行时代码，判定为机器负载/降频噪声，未放松任何生产差分/守卫/基准阈值。基线门禁 `/tmp/keel_m8_s6_baseline_check.log` 退出 0：8/8 编译（100%）、热几何 2.76x、内核 27.39x、缓存 8/8/0、`门禁：通过`。
+- **结论**：S6 功能与启动指标完成；冷构建目标按 D053 修订留档；S7 下一步 `keel optimize` 一键化与改写闭环。

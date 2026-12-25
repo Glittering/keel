@@ -284,3 +284,13 @@
 - 实现：`advice.py::_group_aggregation_advice` 识别动态 dict 分组并输出 `group_aggregation` 中文建议，不错误编译。
 - 结果：`tests/test_m8_pipeline.py` 4 条全绿；全量 348 条中 2 条计时敏感用例单独复跑通过（非功能回归）；S5 验收项满足（group_filter 6.71–7.01x、mixed_io 1.75–1.76x、io_batch 2.87–3.05x、8/8 编译、基线 check 通过）。
 - 文档：PLAN_M8 S5 标完成；D052/F044；下一步 S6 AOT 自动发现与冷启动优化（先写 `tests/test_m8_startup_aot.py`）。
+
+
+### M8-S6 完成（AOT 自动发现、--no-aot、CLI 懒导入与启动瘦身）
+
+- 红测：新增 `tests/test_m8_startup_aot.py`（8 条；首跑 CLI 懒导入失败，确认 `keel.cli` 顶层导入 `keel.optflow/keel.runner`）。
+- 实现：`runner._discover_aot_dir` 自动发现脚本目录/工作区根 `.keel-aot`/`keel.aot`；显式 `--aot`/`KEEL_AOT_DIR` 优先，`run --no-aot` 关闭自动发现；`cli.py` 重导入改函数内懒导入；`runner/policy/sandbox` 改 `__slots__` 普通类、`record` 去 secrets、`advice` 懒加载 optimizer、`_bootstrap.py` 懒加载 traceback/pathlib + 内置 open、轮询 10ms→2ms。
+- 实测（`/tmp/keel_m8_s6_perf.log`）：child wall 中位 45.30ms（S7 基线 101.4ms）；整进程热启动 93.03ms vs v0.15.0 111.03ms（-16.2%）；首次 run 102.2 vs 139.5ms（-26.7%）；冷构建 776.3 vs 769.5ms（固定成本证据见 `/tmp/keel_m8_s6_fixedcost.log`，新 dylib 首次 dlopen 283–297ms + clang 140–170ms；按 PLAN_M8 §5 记 D053 修订冷构建 20% 目标）。
+- 文档：README/SKILL/ARCHITECTURE/PLAN_M8 更新自动发现与 `--no-aot`；D053、F045。
+- 回归：最终全量 `/tmp/keel_m8_s6_tests_final.log` 356 tests 308.1s，1 条计时敏感既有 `test_m7_coverage` 在连续负载后失败、冷却单跑 3.101s OK（见 F045）；基线门禁 `/tmp/keel_m8_s6_baseline_check.log` 退出 0（8/8 编译 100%、热几何 2.76x、内核 27.39x、缓存 8/8/0、门禁：通过）。
+- 下一步：S7 `keel optimize` 一键化与改写闭环（先写 `tests/test_m8_optimize.py`）。

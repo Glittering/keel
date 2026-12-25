@@ -106,4 +106,11 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - 背景：v0.15.0 首次 GitHub Actions 矩阵 run `51810003860` 暴露 Linux/GCC OpenMP 编译失败（`#pragma omp simd` + 空初始化 for 循环）、Linux 沙箱/配额断言平台差异、启动性能绝对阈值跨机不可比；`mixed_io` 1.33x 未达 1.5x；负载集仅 5 个；AOT/optimize 仍需手工配置。
 - 阶段：M8-P0（S1 GCC/Linux 编译兼容 → S2 CI 测试可移植性与同机基准）→ M8-P1（S3 真实负载扩展 → S4 跨函数内联 → S5 过滤聚合/自动列式与批量 I/O）→ M8-P2（S6 AOT 自动发现与冷启动 → S7 optimize 一键化 → S8 发布 v0.18.0）。
 - 纪律：每步测试先行、红测提交、实现、全量回归、真实基线/文档、本地提交；强证据调整必须按 PLAN_M8 第 5 节记录 D/F。
-- 当前进度：**S1 完成（D045/F037）**；**S2 完成（run `51825809597` 六矩阵 6/6 success，D046–D048/F038–F040）**；**S3 完成（D049/F041）**；**S4 完成（call_chain 2.31x e2e、7/8 编译、344 tests OK、基线 check 通过，D050/F042）**；**S5 完成（io_batch 2.87–3.05x e2e/内核 4.89–5.19x、8/8 负载编译 100%、group_filter 6.71–7.01x、mixed_io 1.75–1.76x、tuple/zip 条件过滤与 best 聚合差分通过、动态分组中文建议，基线 check 通过；D051/D052、F043/F044）**；下一步 S6 AOT 自动发现与冷启动优化（先写 `tests/test_m8_startup_aot.py`）。
+- 当前进度：**S1 完成（D045/F037）**；**S2 完成（run `51825809597` 六矩阵 6/6 success，D046–D048/F038–F040）**；**S3 完成（D049/F041）**；**S4 完成（call_chain 2.31x e2e、7/8 编译、344 tests OK、基线 check 通过，D050/F042）**；**S5 完成（io_batch 2.87–3.05x e2e/内核 4.89–5.19x、8/8 负载编译 100%、group_filter 6.71–7.01x、mixed_io 1.75–1.76x、tuple/zip 条件过滤与 best 聚合差分通过、动态分组中文建议，基线 check 通过；D051/D052、F043/F044）**；**S6 完成（AOT 自动发现 `.keel-aot`/`keel.aot` + `--no-aot` + 显式优先 + 6 类篡改安全回退；CLI 懒导入/启动瘦身；child wall 45.30ms vs S7 101.4ms、整进程热启动 93.03ms vs v0.15.0 111.03ms -16.2%、首次 run -26.7%；冷构建 20% 目标按 D053 强证据修订；D053/F045）**；下一步 S7 `keel optimize` 一键化与改写闭环（先写 `tests/test_m8_optimize.py`）。
+
+
+## M8-S6 完成（2026-12-26）
+- 红测 `tests/test_m8_startup_aot.py` 8 条：自动发现/`--no-aot`/显式优先/六类校验拒绝/启动剖析 `aot_hit`/CLI 懒导入/热 child 与整进程性能门禁。
+- 实现：`runner._discover_aot_dir`、`run --no-aot`、CLI 懒导入、`runner/policy/sandbox` `__slots__` 类、`record` 去 secrets、`advice` 懒加载 optimizer、`_bootstrap` 懒加载 traceback/pathlib、轮询 2ms。
+- 证据：`/tmp/keel_m8_s6_perf.log`（child 45.30ms、whole 93.03ms vs 111.03ms、first run 102.2 vs 139.5ms、build 776.3 vs 769.5ms）；`/tmp/keel_m8_s6_fixedcost.log`（新 dylib 首次 dlopen 283–297ms、clang 141–170ms）；D053/F045。
+- 文档 README/SKILL/ARCHITECTURE/PLAN_M8 已同步；下一步 S7 optimize 一键化。

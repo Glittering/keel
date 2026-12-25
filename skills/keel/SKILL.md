@@ -65,10 +65,12 @@ keel doctor --aot .keel-aot      # 也可用 KEEL_AOT_DIR 检查已导出的 AOT
 keel run path/to/script.py --out .keel-out --profile-startup   # 或 KEEL_PROFILE_STARTUP=1
 # 输出/写 <out>/startup_profile.json：python_boot/import/sandbox/profile_or_cache/compile/script/total
 keel build path/to/script.py --out .keel-out --aot .keel-aot   # 导出 keel.m7.aot.v1 清单 + 预编译内核
-keel run path/to/script.py --out .keel-out --aot .keel-aot     # 或 KEEL_AOT_DIR=.keel-aot；命中时不调用编译器
+keel run path/to/script.py --out .keel-out                     # 自动发现 .keel-aot/ 或 keel.aot/（无需再传 --aot）
+keel run path/to/script.py --out .keel-out --no-aot             # 关闭自动发现；显式 --aot / KEEL_AOT_DIR 仍优先
+keel run path/to/script.py --out .keel-out --aot .keel-aot     # 显式路径，优先级最高
 ```
 
-AOT 清单与内核被篡改/缺失、脚本 code hash 变化、hardware/platform 不匹配时拒绝使用并安全回退（有编译器则重建，否则明确报原因），绝不执行未校验产物。
+`keel run` 会从脚本所在目录向上到工作区根依次查找 `.keel-aot/manifest.json` 与 `keel.aot/manifest.json`，同时匹配当前脚本 `code_hash`、硬件指纹和平台时直接复用预编译内核，不调用编译器；`--aot`/`KEEL_AOT_DIR` 显式路径优先于自动发现，`--no-aot` 只关闭自动发现。AOT 清单与内核被篡改/缺失、脚本 code hash 变化、hardware/platform 不匹配时拒绝使用并安全回退（有编译器则重建，否则明确报原因），绝不执行未校验产物。
 
 ## 标准流程
 

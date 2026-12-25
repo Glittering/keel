@@ -113,8 +113,10 @@ KEEL_WORKLOADS_CI=1 bench/run_ci.sh                        # 同时跑内核套�
 .venv/bin/keel run examples/hello_hotloop.py --out .keel-out --profile-startup
 #    输出/写 .keel-out/startup_profile.json：python_boot/import/sandbox/profile_or_cache/compile/script/total
 .venv/bin/keel build examples/hello_hotloop.py --out .keel-out --aot .keel-aot
-.venv/bin/keel run examples/hello_hotloop.py --out .keel-out --aot .keel-aot   # 或 KEEL_AOT_DIR=.keel-aot
-#    AOT 清单/内核被篡改、脚本变更、硬件/平台不匹配时自动拒绝并安全回退，不执行未校验产物
+.venv/bin/keel run examples/hello_hotloop.py --out .keel-out                   # 自动发现 .keel-aot/ 或 keel.aot/
+#    也可以继续显式传 --aot DIR 或 KEEL_AOT_DIR=DIR（显式路径优先级高于自动发现）
+#    --no-aot 可禁用自动发现（但仍尊重显式 --aot / KEEL_AOT_DIR）
+#    AOT 清单/内核被篡改、缺失、脚本变更、硬件/平台不匹配时自动拒绝并安全回退，不执行未校验产物
 
 # 7) AI / 验收流水线（普通人一般不用；旧写法 keel evidence/manifest/agent 仍兼容）
 .venv/bin/keel internal manifest tests --out .keel-test-manifest.json
@@ -183,7 +185,7 @@ def isum(a, b):             # 整数累加器（输入必须是 int64 数组）
 
 - 只加速被追踪到的热点函数（生成受限 C 内核），不做整脚本静态二进制打包；不能编译的写法在报告中给出中文原因、改前/改后代码和建议。
 - `keel optimize` 与 `build --fix` 不内置模型、不联网，需要你接入外部编码 Agent；采集/验收/择优/回滚由 Keel 完成。
-- AOT 目录与脚本 `code_hash`、硬件指纹、平台绑定；脚本或机器变化后需重新运行 `keel build <script> --aot DIR`。AOT 仅预编译已验证内核，不包含整脚本。
+- AOT 目录与脚本 `code_hash`、硬件指纹、平台绑定；脚本或机器变化后需重新运行 `keel build <script> --aot DIR`。AOT 仅预编译已验证内核，不包含整脚本。`keel run` 会自动发现脚本目录或工作区根下的 `.keel-aot/manifest.json` / `keel.aot/manifest.json`；`--no-aot` 关闭自动发现，显式 `--aot` / `KEEL_AOT_DIR` 仍优先。
 - 启动剖析的 `total` 是 runner 子进程墙钟（与 `keel bench` 的 `hot_wall_ms` 同口径），不含父 CLI 进程启动时间。
 - 共享机高负载下计时类测试可能有噪声（如向量/嵌套基准）；验收采用多轮配对中位数与复跑取证，不通过放宽阈值掩盖。
 - Linux `bwrap` 沙箱与 CI 矩阵的实际运行结果以 GitHub Actions 为准；本机（macOS）无法替代远端实机验证，发布说明会如实标注。

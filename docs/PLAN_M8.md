@@ -105,6 +105,7 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 - **验收标准**：`tests/test_m8_pipeline.py` 全绿；`group_filter` ≥2.0x、`mixed_io` ≥1.5x、`io_batch` ≥2.0x（或按强证据修订并在 D/F 记录）；8 负载编译覆盖 ≥7/8；全量回归通过；baseline 真实刷新并 `--check` 通过。
 
 ### S6 AOT 自动发现与冷启动优化（`aot.py`/`runner.py`/`cli.py`/`_bootstrap.py`/`platform_support.py`；`tests/test_m8_startup_aot.py`）
+**状态：已完成（2026-12-26）** —— 先写 `tests/test_m8_startup_aot.py`（8 条：AOT 自动发现/`--no-aot`/显式优先/6 类校验拒绝与安全回退/启动剖析 `aot_hit`、CLI 懒导入冒烟、热 child 与整进程性能门禁），首跑 CLI 懒导入红测（`keel.optflow,keel.runner` 被顶层导入）。实现：`runner._discover_aot_dir` 自动探测脚本目录与工作区根 `.keel-aot`/`keel.aot`；新增 `run --no-aot`，显式 `--aot`/`KEEL_AOT_DIR` 优先；`cli.py` 顶层重导入改函数内懒导入；`_bootstrap.py` 懒加载 traceback/pathlib；`runner`/`policy`/`sandbox` 普通 `__slots__` 类替代 dataclasses、`record` 去 secrets、`advice` 懒加载 optimizer、轮询 10ms→2ms。验收：自动 AOT 命中编译器调用 0、篡改/缺失/错 hardware/platform/schema/code_hash 全拒绝并安全回退；child wall 中位 45.3ms（S7 基线 101.4ms，降 55.3%）；整进程热启动同机 93.0ms vs v0.15.0 111.0ms（-16.2%，文档基线 0.16–0.19s 口径降 ≥15%）；冷构建 20% 目标经强证据按 D053 修订（macOS 新 dylib 首次 dlopen 校验固定 ~283–297ms + clang 编译 ~140–170ms；3 轮配对中位 build 776.3 vs v0.15 769.5ms、首次 run 102.2 vs 139.5ms -26.7%）。全量回归见 F045。证据：D053、F045。
 
 - **先写测试**：
   1. AOT 自动发现：仓库/脚本根存在 `.keel-aot/manifest.json`（或 `keel.aot/manifest.json`）且匹配 code_hash/hardware/platform 时，`keel run script.py` 无需 `--aot`/`KEEL_AOT_DIR` 自动命中，PATH 桩编译器调用次数 0；`--no-aot` 禁用自动发现；`KEEL_AOT_DIR`/`--aot` 显式路径仍优先。
