@@ -43,13 +43,13 @@ M6（v0.12.0）已经完成字节码特化引擎的闭环：热点 trace → 类
 
 - **先写测试**（测试文件先于实现提交，确认失败）：
   1. `bench/workloads/` 至少 5 个真实形状脚本：`numeric_stats.py`（纯数值统计循环）、`etl_rows.py`（`list[dict]` 业务聚合）、`text_clean.py`（字符串清洗循环）、`nested_matrix.py`（嵌套循环）、`mixed_io.py`（文件 I/O + 计算），均确定性、使用临时目录、不污染仓库。
-  2. `keel bench --workloads --only numeric_stats,etl_rows --out REPORT` 输出 `schema="keel.m7.e2e.v1"`：每个负载包含 `id/category/script/compiled/status`、`python_wall_ms/cold_wall_ms/hot_wall_ms`（至少 3 次中位数）、`e2e_speedup_cold/e2e_speedup_hot`、内核 `python_speedup`（若有）、`hotspot_share`、`cache_written/hot_cache_hit`、`verification_equal`、`reason`；汇总包含 `geomean_e2e_hot`、`geomean_e2e_cold`、`compile_coverage`、`fallback_rate`。
+  2. `keel bench --workloads --only numeric_stats,etl_rows --out REPORT` 输出 `schema="keel.m7.e2e.v1"`：每个负载包含 `id/category/script/compiled/status`、`python_wall_ms/cold_wall_ms/hot_wall_ms`（python/hot 至少 3 次中位数，cold 1 次并记录 reps）、`e2e_speedup_cold/e2e_speedup_hot`、内核 `python_speedup`（若有）、`hotspot_share`、`cache_written/hot_cache_hit`、`verification_equal`、`reason`；汇总包含 `geomean_e2e_hot`、`geomean_e2e_cold`、`compile_coverage`、`fallback_rate`。
   3. 原版 Python 墙钟时间与 Keel 冷/热运行使用同一脚本、同一临时目录、独立子进程；重复运行结构/编译判定稳定（时间数字允许波动）。
   4. `bench/workloads/baseline.json` 存在，由真实报告生成（含 `kind="baseline"` 和门禁阈值）；`keel bench --workloads --check BASELINE` 在端到端指标回退、已编译负载变未编译、缓存失效、验证失败、状态失败时输出 `门禁：失败` 并退出码 1；正常通过退出 0。
   5. 至少 `numeric_stats` 与 `etl_rows` 的端到端热运行加速 ≥2.0x（如果达不到，记录证据并先修正热点/度量口径，不允许通过调低阈值蒙混）。
   6. 端到端报告落盘不把脚本 stdout 混进 CLI 输出；`bench/run_ci.sh` 仍跑通原 5 样例门禁。
 - **实现**：
-  - 新增 `python/src/keel/e2e.py`：`WORKLOADS` 描述、`run_workloads`、`summarize_e2e`、`evaluate_e2e_gate`、`render_summary`；复用 `runner.run_script(quiet=True)` 和现有内核验证/缓存逻辑，测量原版 Python 用独立子进程 + `time.monotonic()`（不经过 keel 沙箱），冷构建 `force_profile=True`，热运行 `force_profile=False`，每项至少 3 次取中位数，使用独立临时 `KEEL_CACHE_DIR`。
+  - 新增 `python/src/keel/e2e.py`：`WORKLOADS` 描述、`run_workloads`、`summarize_e2e`、`evaluate_e2e_gate`、`render_summary`；原版 Python 用独立子进程 `python -B script` 测整进程墙钟；Keel 冷构建用独立子进程 `python -m keel build script --out cold`、热运行用独立子进程 `python -m keel run script --out hot` 测整进程墙钟（包含 CLI 启动开销，避免低估用户体感）；python/hot 至少 3 次取中位数（`KEEL_E2E_REPS` 可覆盖），冷构建 1 次（编译耗时稳定且重复成本高）；每个负载使用独立临时 `KEEL_CACHE_DIR` 与 TMPDIR；内核指标从 `out/runs.jsonl` 读取（与 bench 相同字段口径）。
   - 新增 `bench/workloads/*.py` 五个真实形状脚本（输入构造放在模块级 `DATA`，只保留唯一计算热点；I/O 脚本使用 `TMPDIR`）。
   - `cli.py` 的 `bench` 子命令增加 `--workloads`（与 `--suite` 互斥；`--only/--out/--check` 复用），输出摘要与 JSON；`bench/run_ci.sh` 默认仍跑原套件，增加可选环境变量 `KEEL_WORKLOADS_CI=1` 时追加跑负载门禁。
   - 首次完整真实运行后生成 `bench/workloads/baseline.json`，记录基线数字。
@@ -171,3 +171,4 @@ M6（v0.12.0）已经完成字节码特化引擎的闭环：热点 trace → 类
 ## 8. 实施记录
 
 （待 S1 起逐步填写）
+- 2026-12-25（S1 开始前，D036）：**端到端墙钟必须包含 Keel CLI 进程启动开销；冷构建采样 1 次、热运行/Python 采样 3 次中位数**。强证据：本机裸 `python -c pass` 约 60ms，`python -m keel --version` 约 205ms，简单脚本 `keel run` 整进程约 390ms，而 `runner.run_script` 记录的 child quota wall 约 150ms；若按 runner 内部墙钟算“端到端”，会漏掉约 130–160ms 的 CLI/加载成本，低估用户实际体感。另实测一次冷构建约 2.8s，重复 3 次对每个负载成本过高且编译路径确定性高，故冷构建 1 次、热运行与 Python 各 3 次中位数，报告记录 reps。修订 S1 度量口径为 `python -B script` vs `python -m keel build/run` 独立子进程整进程墙钟；验收目标（numeric_stats/etl_rows ≥2x）与后续 S2/S5/S7 目标不变。

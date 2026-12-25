@@ -316,3 +316,9 @@
 - **决定**：按 `docs/PLAN_M7.md` 推进三阶段 S1–S8，阶段版本 v0.13.0（S1–S3：端到端度量、业务行校验优化、嵌套循环与小函数开销）、v0.14.0（S4–S6：常见写法覆盖、字符串循环、`keel optimize` 多轮 AI 闭环）、v0.15.0（S7–S8：启动剖析与 AOT 预编译缓存、平台自诊断/CI 矩阵/发布收尾）。每步测试先行→实现→全量回归→真实基线/文档→本地提交；偏差必须按 PLAN_M7 第 5 节留强证据记录。非目标明确排除完整 Python 静态编译器、新语言、GPU、Windows、描述符/元类完整语义、LLM 进热路径。
 - **验收主线**：真实热点负载端到端 ≥3x 且混合 I/O ≥1.5x；真实负载编译覆盖率 ≥90%；`business_rows` 与 `nested_loops` ≥1.0x C；`strings` 编译且 ≥5x Python；`keel optimize` 一条命令多轮闭环；热启动相对 S1 基线降 ≥30% 且热路径不调用编译器；Linux CI 矩阵与 `keel doctor`。
 - **代价/边界**：M7 不承诺整脚本静态二进制打包（仅内核 AOT + 启动优化，整脚本打包列为 backlog）；`keel optimize` 仍不内置模型/不联网，只编排外部 Agent；Linux 沙箱/内核验证依赖 CI 实机（本机无法本地验证时如实标注）；共享负载下计时抖动沿用复跑与配对中位数口径，不通过放松断言掩盖。
+
+## D036：M7-S1 开始前 —— 端到端墙钟口径包含 Keel CLI 启动；冷构建采样 1 次
+
+- **背景/证据**：M7 计划初稿写“复用 `runner.run_script(quiet=True)` 测冷/热墙钟”。开始 S1 前实测：本机裸 `python -c pass` 约 60ms；`python -m keel --version` 约 205ms（`keel.cli` 导入约 112ms + 解释器启动）；简单加速脚本 `python script` 约 280–600ms，而 `python -m keel run` 整进程约 290–500ms；同一热运行 `runner.run_script` 记录的 child quota wall 只有约 150ms，CLI 真实进程墙钟约 290ms，差约 140ms。若只测 runner 内部墙钟，会系统性低估用户体感，且 S7“启动下降 ≥30%”会失去统一基线。另一次冷构建约 2.76s，若每负载重复 3 次仅冷构建就 >8s，且编译/验证路径确定性高。
+- **决定**：S1 的端到端时间改用独立子进程整进程墙钟：原版 Python 用 `sys.executable -B script`；Keel 冷构建用 `sys.executable -m keel build script --out cold`（1 次），热运行用 `sys.executable -m keel run script --out hot`（≥3 次中位数，`KEEL_E2E_REPS` 可覆盖）；每个负载独立临时 `KEEL_CACHE_DIR`+TMPDIR；内核/缓存/验证/回退指标从 `runs.jsonl` 按 M6 bench 同口径读取。`hotspot_share` 取 cold profile top 中目标函数的 `share`。
+- **影响**：S1 报告字段、`keel bench --workloads` 与测试断言按此实现；S2/S5 端到端目标与 S7 热启动相对基线均以该口径为准；验收主线不变（numeric_stats/etl_rows ≥2x、后续 S2 etl_rows ≥3x、S5 text_clean ≥2x、S7 热启动降 ≥30%）。
