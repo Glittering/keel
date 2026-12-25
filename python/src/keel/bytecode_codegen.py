@@ -35,14 +35,59 @@ class BCCompileError(RuntimeError):
 
 
 _PRELUDE = r"""#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #include <Python.h>
+
+#define KEEL_SHADOW_MAX_COLS 8
+#define KEEL_SHADOW_MAX_COUNT 8
+
+typedef struct {
+    PyObject* seq;                 /* owned strong reference */
+    int64_t len;
+    int is_dict;
+    int ncols;
+    int watched;                   /* 1 when all row dicts are watched */
+    uint64_t watch_epoch;          /* dict watcher epoch at build time */
+    int64_t tags[KEEL_SHADOW_MAX_COLS];
+    double* fcols[KEEL_SHADOW_MAX_COLS];
+    int64_t* icols[KEEL_SHADOW_MAX_COLS];
+    PyObject** rows;               /* owned row references, len entries */
+    PyObject** vptrs[KEEL_SHADOW_MAX_COLS]; /* owned field refs (dict rows) */
+    PyObject* keys[KEEL_SHADOW_MAX_COLS];   /* owned interned field keys */
+} KeelShadow;
+
+typedef struct {
+    const KeelShadow* shadow;
+    int64_t row;
+} KeelRecord;
+
+typedef struct {
+    KeelShadow* shadows[KEEL_SHADOW_MAX_COUNT];
+    int count;
+} KeelCtx;
+
+static KeelCtx _keel_global_ctx;
+
+#if PY_VERSION_HEX >= 0x030C0000
+static int _keel_watch_id = -2;    /* -2 uninitialized, -1 unavailable */
+static uint64_t _keel_watch_epoch = 0;
+
+static int keel_dict_watch_cb(PyDict_WatchEvent event, PyObject* dict,
+                              PyObject* key, PyObject* new_value) {
+    (void)event; (void)dict; (void)key; (void)new_value;
+    _keel_watch_epoch++;
+    return 0;
+}
+#endif
 
 typedef struct {
     PyObject* seq;
     Py_ssize_t len;
     Py_ssize_t idx;
     int is_tuple;
+    const KeelShadow* shadow;
 } KeelIter;
 
 typedef struct {
@@ -50,11 +95,363 @@ typedef struct {
     int64_t stop;
 } KeelRange;
 
+static void keel_shadow_free(KeelShadow* s) {
+    if (!s) return;
+    /* Row dicts stay watched for the lifetime of this kernel library: the
+       watcher is a one-bit mutation signal, not a per-shadow subscription,
+       and CPython clears it automatically when a dict is deallocated. */
+    for (int j = 0; j < KEEL_SHADOW_MAX_COLS; j++) {
+        if (s->fcols[j]) free(s->fcols[j]);
+        if (s->icols[j]) free(s->icols[j]);
+        if (s->vptrs[j]) {
+            for (int64_t i = 0; i < s->len; i++) Py_XDECREF(s->vptrs[j][i]);
+            free(s->vptrs[j]);
+        }
+        Py_XDECREF(s->keys[j]);
+    }
+    if (s->rows) {
+        for (int64_t i = 0; i < s->len; i++) Py_XDECREF(s->rows[i]);
+        free(s->rows);
+    }
+    Py_XDECREF(s->seq);
+    free(s);
+}
+
+static void keel_ctx_free(KeelCtx* ctx) {
+    if (!ctx) return;
+    for (int i = 0; i < ctx->count; i++) {
+        keel_shadow_free(ctx->shadows[i]);
+        ctx->shadows[i] = NULL;
+    }
+    ctx->count = 0;
+}
+
+static KeelShadow* keel_shadow_alloc(int64_t len, int is_dict, int ncols, const int64_t* tags) {
+    if (ncols < 1 || ncols > KEEL_SHADOW_MAX_COLS || len < 0) return NULL;
+    if ((uint64_t)len > (uint64_t)(SIZE_MAX / sizeof(int64_t))) return NULL;
+    KeelShadow* s = (KeelShadow*)calloc(1, sizeof(KeelShadow));
+    if (!s) return NULL;
+    s->len = len;
+    s->is_dict = is_dict;
+    s->ncols = ncols;
+    size_t n = (size_t)(len > 0 ? len : 1);
+    if (len > 0) {
+        s->rows = (PyObject**)calloc((size_t)len, sizeof(PyObject*));
+        if (!s->rows) { keel_shadow_free(s); return NULL; }
+    }
+    for (int j = 0; j < ncols; j++) {
+        s->tags[j] = tags[j];
+        if (tags[j] == 0) {
+            s->fcols[j] = (double*)malloc(n * sizeof(double));
+            if (!s->fcols[j]) { keel_shadow_free(s); return NULL; }
+        } else if (tags[j] == 1 || tags[j] == 2) {
+            s->icols[j] = (int64_t*)malloc(n * sizeof(int64_t));
+            if (!s->icols[j]) { keel_shadow_free(s); return NULL; }
+        } else {
+            keel_shadow_free(s); return NULL;
+        }
+        if (is_dict && len > 0) {
+            s->vptrs[j] = (PyObject**)calloc((size_t)len, sizeof(PyObject*));
+            if (!s->vptrs[j]) { keel_shadow_free(s); return NULL; }
+        }
+    }
+    return s;
+}
+
+static int keel_shadow_put(KeelShadow* s, int64_t row, int col, PyObject* v) {
+    if (s->tags[col] == 0) {
+        if (!PyFloat_CheckExact(v)) return 0;
+        s->fcols[col][row] = PyFloat_AS_DOUBLE(v);
+        return 1;
+    }
+    if (s->tags[col] == 1) {
+        if (!PyLong_CheckExact(v)) return 0;
+        int overflow = 0;
+        long long value = PyLong_AsLongLongAndOverflow(v, &overflow);
+        if (overflow || (value == -1 && PyErr_Occurred())) {
+            PyErr_Clear();
+            return 0;
+        }
+        s->icols[col][row] = (int64_t)value;
+        return 1;
+    }
+    if (s->tags[col] == 2) {
+        if (!PyBool_Check(v)) return 0;
+        s->icols[col][row] = (v == Py_True) ? 1 : 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int keel_shadow_build_dict(KeelShadow** out, PyObject* seq,
+                                  const char* const* names, const int64_t* tags, int ncols) {
+    Py_ssize_t n;
+    int is_tuple;
+    if (PyList_CheckExact(seq)) { n = PyList_GET_SIZE(seq); is_tuple = 0; }
+    else if (PyTuple_CheckExact(seq)) { n = PyTuple_GET_SIZE(seq); is_tuple = 1; }
+    else return 0;
+    KeelShadow* s = keel_shadow_alloc((int64_t)n, 1, ncols, tags);
+    if (!s) return 0;
+    int ok = 1;
+    for (int j = 0; j < ncols; j++) {
+        s->keys[j] = PyUnicode_InternFromString(names[j]);
+        if (!s->keys[j]) { ok = 0; break; }
+    }
+    const unsigned full_mask = (ncols >= 31) ? 0xffffffffu : ((1u << ncols) - 1u);
+    for (Py_ssize_t row = 0; row < n && ok; row++) {
+        PyObject* item = is_tuple ? PyTuple_GET_ITEM(seq, row) : PyList_GET_ITEM(seq, row);
+        if (!PyDict_CheckExact(item)) { ok = 0; break; }
+        s->rows[row] = item;
+        Py_INCREF(item);
+        unsigned seen = 0;
+        Py_ssize_t pos = 0;
+        PyObject* key;
+        PyObject* v;
+        while (PyDict_Next(item, &pos, &key, &v)) {
+            int col = -1;
+            /* Dict literal keys are interned: pointer equality is the fast path. */
+            for (int j = 0; j < ncols; j++) {
+                if (key == s->keys[j]) { col = j; break; }
+            }
+            if (col < 0 && PyUnicode_Check(key)) {
+                for (int j = 0; j < ncols; j++) {
+                    if (!(seen & (1u << j))) {
+                        int eq = PyObject_RichCompareBool(key, s->keys[j], Py_EQ);
+                        if (eq < 0) { PyErr_Clear(); ok = 0; break; }
+                        if (eq) { col = j; break; }
+                    }
+                }
+            }
+            if (!ok) break;
+            if (col >= 0) {
+                if (s->tags[col] == 0 && PyFloat_CheckExact(v)) {
+                    s->fcols[col][row] = PyFloat_AS_DOUBLE(v);
+                } else if (!keel_shadow_put(s, (int64_t)row, col, v)) {
+                    ok = 0;
+                    break;
+                }
+                s->vptrs[col][row] = v;
+                Py_INCREF(v);
+                seen |= (1u << col);
+            }
+        }
+        if (!ok || seen != full_mask) { ok = 0; break; }
+    }
+    if (!ok) { keel_shadow_free(s); return 0; }
+    s->seq = seq;
+    Py_INCREF(seq);
+#if PY_VERSION_HEX >= 0x030C0000
+    if (_keel_watch_id == -2) {
+        _keel_watch_id = PyDict_AddWatcher(keel_dict_watch_cb);
+        if (_keel_watch_id < 0) { PyErr_Clear(); _keel_watch_id = -1; }
+    }
+    if (_keel_watch_id >= 0) {
+        Py_ssize_t watched = 0;
+        int all = 1;
+        for (Py_ssize_t row = 0; row < n; row++) {
+            if (PyDict_Watch(_keel_watch_id, s->rows[row]) != 0) {
+                PyErr_Clear();
+                all = 0;
+                break;
+            }
+            watched++;
+        }
+        (void)watched;
+        if (all) {
+            s->watched = 1;
+            s->watch_epoch = _keel_watch_epoch;
+        }
+    }
+#endif
+    *out = s;
+    return 1;
+}
+
+static int keel_shadow_build_tuple(KeelShadow** out, PyObject* seq,
+                                   const int64_t* tags, int ncols) {
+    Py_ssize_t n;
+    int is_tuple;
+    if (PyList_CheckExact(seq)) { n = PyList_GET_SIZE(seq); is_tuple = 0; }
+    else if (PyTuple_CheckExact(seq)) { n = PyTuple_GET_SIZE(seq); is_tuple = 1; }
+    else return 0;
+    KeelShadow* s = keel_shadow_alloc((int64_t)n, 0, ncols, tags);
+    if (!s) return 0;
+    int ok = 1;
+    for (Py_ssize_t row = 0; row < n && ok; row++) {
+        PyObject* item = is_tuple ? PyTuple_GET_ITEM(seq, row) : PyList_GET_ITEM(seq, row);
+        if (!PyTuple_CheckExact(item) || PyTuple_GET_SIZE(item) != ncols) {
+            ok = 0;
+            break;
+        }
+        s->rows[row] = item;
+        Py_INCREF(item);
+        for (int j = 0; j < ncols; j++) {
+            PyObject* v = PyTuple_GET_ITEM(item, j);
+            if (!keel_shadow_put(s, (int64_t)row, j, v)) { ok = 0; break; }
+        }
+    }
+    if (!ok) { keel_shadow_free(s); return 0; }
+    s->seq = seq;
+    Py_INCREF(seq);
+    *out = s;
+    return 1;
+}
+
+/* True only when the live container still matches the cached shadow exactly.
+   Row and value objects are held alive by the shadow, so pointer equality is
+   sufficient for immutable scalar values; any replacement or list mutation
+   invalidates the cache and forces a rebuild. */
+static int keel_shadow_validate(KeelShadow* s) {
+    PyObject* seq = s->seq;
+    if (!seq) return 0;
+    Py_ssize_t n;
+    int outer_tuple;
+    if (PyList_CheckExact(seq)) { n = PyList_GET_SIZE(seq); outer_tuple = 0; }
+    else if (PyTuple_CheckExact(seq)) { n = PyTuple_GET_SIZE(seq); outer_tuple = 1; }
+    else return 0;
+    if ((int64_t)n != s->len) return 0;
+    const unsigned full_mask = (s->ncols >= 31)
+        ? 0xffffffffu
+        : ((1u << s->ncols) - 1u);
+    for (Py_ssize_t row = 0; row < n; row++) {
+        PyObject* item = outer_tuple ? PyTuple_GET_ITEM(seq, row) : PyList_GET_ITEM(seq, row);
+        if (item != s->rows[row]) return 0;
+        if (!s->is_dict) continue;
+        unsigned seen = 0;
+        Py_ssize_t pos = 0;
+        PyObject* key;
+        PyObject* v;
+        while (PyDict_Next(item, &pos, &key, &v)) {
+            int col = -1;
+            for (int j = 0; j < s->ncols; j++) {
+                if (key == s->keys[j]) { col = j; break; }
+            }
+            if (col < 0 && PyUnicode_Check(key)) {
+                for (int j = 0; j < s->ncols; j++) {
+                    if (!(seen & (1u << j))) {
+                        int eq = PyObject_RichCompareBool(key, s->keys[j], Py_EQ);
+                        if (eq < 0) { PyErr_Clear(); return 0; }
+                        if (eq) { col = j; break; }
+                    }
+                }
+            }
+            if (col >= 0) {
+                if (v != s->vptrs[col][row]) return 0;
+                seen |= (1u << col);
+            }
+        }
+        if (seen != full_mask) return 0;
+    }
+    return 1;
+}
+
+static int keel_shadow_same_rows(KeelShadow* s) {
+    PyObject* seq = s->seq;
+    if (!seq) return 0;
+    Py_ssize_t n;
+    int outer_tuple;
+    if (PyList_CheckExact(seq)) { n = PyList_GET_SIZE(seq); outer_tuple = 0; }
+    else if (PyTuple_CheckExact(seq)) { n = PyTuple_GET_SIZE(seq); outer_tuple = 1; }
+    else return 0;
+    if ((int64_t)n != s->len) return 0;
+    for (Py_ssize_t row = 0; row < n; row++) {
+        PyObject* item = outer_tuple ? PyTuple_GET_ITEM(seq, row) : PyList_GET_ITEM(seq, row);
+        if (item != s->rows[row]) return 0;
+    }
+    return 1;
+}
+
+static int keel_shadow_fast_valid(KeelShadow* s) {
+    if (!keel_shadow_same_rows(s)) return 0;
+    if (!s->is_dict) return 1; /* exact tuple rows are immutable */
+#if PY_VERSION_HEX >= 0x030C0000
+    if (s->watched && s->watch_epoch == _keel_watch_epoch) return 1;
+#endif
+    if (keel_shadow_validate(s)) {
+#if PY_VERSION_HEX >= 0x030C0000
+        if (s->watched) s->watch_epoch = _keel_watch_epoch;
+#endif
+        return 1;
+    }
+    return 0;
+}
+
+static KeelShadow* keel_shadow_get(KeelCtx* ctx, PyObject* seq, int is_dict,
+                                   const char* const* names, const int64_t* tags, int ncols) {
+    if (!ctx || ncols < 1 || ncols > KEEL_SHADOW_MAX_COLS) return NULL;
+    for (int i = 0; i < ctx->count; i++) {
+        KeelShadow* s = ctx->shadows[i];
+        if (!s || s->seq != seq || s->is_dict != is_dict || s->ncols != ncols) continue;
+        int same = 1;
+        for (int j = 0; j < ncols; j++) {
+            if (s->tags[j] != tags[j]) { same = 0; break; }
+        }
+        if (!same) continue;
+        if (keel_shadow_fast_valid(s)) return s;
+        KeelShadow* fresh = NULL;
+        int ok = is_dict
+            ? keel_shadow_build_dict(&fresh, seq, names, tags, ncols)
+            : keel_shadow_build_tuple(&fresh, seq, tags, ncols);
+        if (!ok || !fresh) return NULL;
+        keel_shadow_free(s);
+        ctx->shadows[i] = fresh;
+        return fresh;
+    }
+    if (ctx->count >= KEEL_SHADOW_MAX_COUNT) return NULL;
+    KeelShadow* s = NULL;
+    int ok = is_dict
+        ? keel_shadow_build_dict(&s, seq, names, tags, ncols)
+        : keel_shadow_build_tuple(&s, seq, tags, ncols);
+    if (!ok || !s) return NULL;
+    ctx->shadows[ctx->count++] = s;
+    return s;
+}
+
+#define KEEL_RET(v) do { return (v); } while (0)
+
 static void keel_iter_init(KeelIter* it, PyObject* seq, int is_tuple) {
     it->seq = seq;
     it->is_tuple = is_tuple;
     it->idx = 0;
     it->len = is_tuple ? PyTuple_GET_SIZE(seq) : PyList_GET_SIZE(seq);
+    it->shadow = NULL;
+}
+
+static void keel_iter_init_record(KeelIter* it, const KeelShadow* sh) {
+    it->seq = NULL;
+    it->is_tuple = 0;
+    it->idx = 0;
+    it->len = (Py_ssize_t)sh->len;
+    it->shadow = sh;
+}
+
+static int keel_iter_next_record(KeelIter* it, KeelRecord* out) {
+    if (!it->shadow || it->idx >= it->len) return 0;
+    out->shadow = it->shadow;
+    out->row = (int64_t)it->idx;
+    it->idx++;
+    return 1;
+}
+
+static int keel_record_get_f(const KeelRecord* r, int64_t slot, double* out) {
+    if (!r || !r->shadow || r->row < 0 || r->row >= r->shadow->len ||
+        slot < 0 || slot >= r->shadow->ncols || r->shadow->tags[slot] != 0) return 0;
+    *out = r->shadow->fcols[slot][r->row];
+    return 1;
+}
+
+static int keel_record_get_i(const KeelRecord* r, int64_t slot, int64_t* out) {
+    if (!r || !r->shadow || r->row < 0 || r->row >= r->shadow->len ||
+        slot < 0 || slot >= r->shadow->ncols || r->shadow->tags[slot] != 1) return 0;
+    *out = r->shadow->icols[slot][r->row];
+    return 1;
+}
+
+static int keel_record_get_b(const KeelRecord* r, int64_t slot, int64_t* out) {
+    if (!r || !r->shadow || r->row < 0 || r->row >= r->shadow->len ||
+        slot < 0 || slot >= r->shadow->ncols || r->shadow->tags[slot] != 2) return 0;
+    *out = r->shadow->icols[slot][r->row];
+    return 1;
 }
 
 static int keel_iter_next_f(KeelIter* it, double* out) {
@@ -347,6 +744,8 @@ def _ctype(type_name: str) -> str:
         return "int64_t"
     if type_name in ("list", "tuple"):
         return "PyObject*"
+    if type_name.startswith("record<"):
+        return "KeelRecord"
     if type_name.startswith("iter<") or type_name.startswith("enum<"):
         return "KeelIter"
     if type_name == "range":
@@ -391,25 +790,25 @@ def _gen_guard(index: int, arg_obj: str, name: str, type_name: str) -> list[str]
     if type_name in ("list", "tuple"):
         # `for x in xs` is container-agnostic: accept exact list or exact tuple.
         return [
-            f"    if (!PyList_CheckExact({arg_obj}) && !PyTuple_CheckExact({arg_obj})) return 1;",
+            f"    if (!PyList_CheckExact({arg_obj}) && !PyTuple_CheckExact({arg_obj})) KEEL_RET(1);",
             f"    {var} = {arg_obj};",
         ]
     if type_name == "float":
         return [
-            f"    if (!PyFloat_CheckExact({arg_obj})) return 1;",
+            f"    if (!PyFloat_CheckExact({arg_obj})) KEEL_RET(1);",
             f"    {var} = PyFloat_AS_DOUBLE({arg_obj});",
         ]
     if type_name == "int":
         return [
-            f"    if (!PyLong_CheckExact({arg_obj})) return 1;",
+            f"    if (!PyLong_CheckExact({arg_obj})) KEEL_RET(1);",
             "    { int _ov = 0; long long _tmp = PyLong_AsLongLongAndOverflow("
             f"{arg_obj}, &_ov);",
-            "      if (_ov || (_tmp == -1 && PyErr_Occurred())) { PyErr_Clear(); return 1; }",
+            "      if (_ov || (_tmp == -1 && PyErr_Occurred())) { PyErr_Clear(); KEEL_RET(1); }",
             f"      {var} = (int64_t)_tmp; }}",
         ]
     if type_name == "bool":
         return [
-            f"    if (!PyBool_Check({arg_obj})) return 1;",
+            f"    if (!PyBool_Check({arg_obj})) KEEL_RET(1);",
             f"    {var} = ({arg_obj} == Py_True) ? 1 : 0;",
         ]
     raise BCCompileError(f"unsupported argument type {type_name!r} for {name}")
@@ -451,6 +850,7 @@ def generate_c(ir: Mapping[str, Any], *, optimize: bool = True) -> str:
             "PyObject* a2, PyObject* a3, int64_t* out_n, int64_t* out_tags, "
             "double* out_fs, int64_t* out_is) {"
         )
+        lines.append("    KeelCtx* _ctx = &_keel_global_ctx;")
         lines.append("    (void)a0; (void)a1; (void)a2; (void)a3;")
         lines.append("    (void)out_n; (void)out_tags; (void)out_fs; (void)out_is;")
     else:
@@ -458,6 +858,7 @@ def generate_c(ir: Mapping[str, Any], *, optimize: bool = True) -> str:
             "int keel_bc_call(int64_t nargs, PyObject* a0, PyObject* a1, "
             "PyObject* a2, PyObject* a3, int64_t* out_tag, double* out_f, int64_t* out_i) {"
         )
+        lines.append("    KeelCtx* _ctx = &_keel_global_ctx;")
         lines.append("    (void)a0; (void)a1; (void)a2; (void)a3;")
         lines.append("    (void)out_tag; (void)out_f; (void)out_i;")
 
@@ -469,6 +870,11 @@ def generate_c(ir: Mapping[str, Any], *, optimize: bool = True) -> str:
             lines.append(f"    int64_t {_cname(name)} = 0;")
         elif tname in ("list", "tuple"):
             lines.append(f"    PyObject* {_cname(name)} = NULL;")
+        elif tname.startswith("record<"):
+            lines.append(
+                f"    KeelRecord {_cname(name)}; memset(&{_cname(name)}, 0, "
+                f"sizeof({_cname(name)})); {_cname(name)}.row = -1;"
+            )
         elif tname.startswith("iter<") or tname.startswith("enum<"):
             lines.append(
                 f"    KeelIter {_cname(name)}; {_cname(name)}.seq = NULL; "
@@ -483,7 +889,7 @@ def generate_c(ir: Mapping[str, Any], *, optimize: bool = True) -> str:
         else:
             raise BCCompileError(f"unsupported variable type {tname!r} for {name!r}")
 
-    lines.append(f"    if (nargs != {len(arg_names)}) return 1;")
+    lines.append(f"    if (nargs != {len(arg_names)}) KEEL_RET(1);")
     for index, (name, tname) in enumerate(zip(arg_names, arg_types)):
         lines.extend(_gen_guard(index, f"a{index}", name, tname))
     lines.append(f"    goto {ir.get('entry', 'b0')};")
@@ -495,7 +901,7 @@ def generate_c(ir: Mapping[str, Any], *, optimize: bool = True) -> str:
             lines.extend(_gen_instr(instr, vars_table))
         lines.extend(_gen_term(block, vars_table, index, block_list, abi))
 
-    lines.append("    return 1;")
+    lines.append("    KEEL_RET(1);")
     lines.append("}")
     lines.append("")
     return "\n".join(lines)
@@ -510,7 +916,39 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
         src_expr = _expr(src)
         src_type = _operand_type(src, vars_table)
         return [_assign(dst, src_expr, dst_type, src_type)]
-    if op in ("iter_init", "enum_init"):
+    if op == "iter_init":
+        dst = _cname(instr["dst"])
+        src = _expr(instr["src"])
+        layout = instr.get("layout")
+        elem = instr.get("elem")
+        if isinstance(layout, Mapping) and isinstance(elem, str) and elem.startswith("record<"):
+            fields = layout.get("fields") or []
+            if not (1 <= len(fields) <= 8):
+                raise BCCompileError("record iterator layout needs 1..8 fields")
+            kind = layout.get("kind")
+            if kind not in ("dict", "tuple"):
+                raise BCCompileError(f"unsupported record layout kind {kind!r}")
+            tag_map = {"float": 0, "int": 1, "bool": 2}
+            names_lit = ", ".join(
+                '"' + str(f.get("name", "")).replace("\\", "\\\\").replace('"', '\\"') + '"'
+                for f in fields
+            )
+            tags_lit = ", ".join(str(tag_map.get(f.get("type"), -1)) for f in fields)
+            is_dict = 1 if kind == "dict" else 0
+            return [
+                "    {",
+                f"      const char* _names[] = {{{names_lit}}};",
+                f"      const int64_t _tags[] = {{{tags_lit}}};",
+                f"      KeelShadow* _sh = keel_shadow_get(_ctx, {src}, {is_dict}, "
+                f"_names, _tags, {len(fields)});",
+                "      if (!_sh) KEEL_RET(1);",
+                f"      keel_iter_init_record(&{dst}, _sh);",
+                "    }",
+            ]
+        return [
+            f"    keel_iter_init(&{dst}, {src}, PyTuple_CheckExact({src}) ? 1 : 0);"
+        ]
+    if op == "enum_init":
         dst = _cname(instr["dst"])
         src = _expr(instr["src"])
         return [
@@ -520,8 +958,25 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
         dst = _cname(instr["dst"])
         src = _expr(instr["src"])
         return [
-            f"    if (!PyList_CheckExact({src}) && !PyTuple_CheckExact({src})) return 1;",
+            f"    if (!PyList_CheckExact({src}) && !PyTuple_CheckExact({src})) KEEL_RET(1);",
             f"    {dst} = keel_len({src});",
+        ]
+    if op == "field_get":
+        dst = _cname(instr["dst"])
+        src = _cname(instr["src"])
+        slot = instr.get("slot")
+        ftype = instr.get("type")
+        if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
+            raise BCCompileError(f"invalid field_get slot {slot!r}")
+        helper = {
+            "float": "keel_record_get_f",
+            "int": "keel_record_get_i",
+            "bool": "keel_record_get_b",
+        }.get(ftype)
+        if helper is None:
+            raise BCCompileError(f"unsupported field_get type {ftype!r}")
+        return [
+            f"    if (!{helper}(&{src}, (int64_t){slot}, &{dst})) KEEL_RET(1);"
         ]
     if op == "range_init":
         dst = _cname(instr["dst"])
@@ -547,7 +1002,7 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
         if helper is None:
             raise BCCompileError(f"unsupported subscript element type {elem!r}")
         return [
-            f"    if (!{helper}({container}, (int64_t)({index}), &{dst})) return 1;"
+            f"    if (!{helper}({container}, (int64_t)({index}), &{dst})) KEEL_RET(1);"
         ]
     if op == "binop":
         return _gen_binop(instr, vars_table)
@@ -575,33 +1030,33 @@ def _gen_binop(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
             return [f"    {dst} = {le} * {re_};"]
         if kind == "truediv":
             return [
-                f"    if ({re_} == 0.0) return 1;",
+                f"    if ({re_} == 0.0) KEEL_RET(1);",
                 f"    {dst} = {le} / {re_};",
             ]
         if kind == "floordiv":
-            return [f"    if (!keel_ffloordiv({le}, {re_}, &{dst})) return 1;"]
+            return [f"    if (!keel_ffloordiv({le}, {re_}, &{dst})) KEEL_RET(1);"]
         if kind == "mod":
-            return [f"    if (!keel_fmod_py_op({le}, {re_}, &{dst})) return 1;"]
+            return [f"    if (!keel_fmod_py_op({le}, {re_}, &{dst})) KEEL_RET(1);"]
         if kind == "pow":
-            return [f"    if (!keel_fpow({le}, {re_}, &{dst})) return 1;"]
+            return [f"    if (!keel_fpow({le}, {re_}, &{dst})) KEEL_RET(1);"]
         raise BCCompileError(f"unsupported float binop {kind!r}")
     # int result: both operands are int64_t (bool variables are stored as 0/1)
     le = _expr(left)
     re_ = _expr(right)
     if kind == "add":
-        return [f"    if (!keel_iadd({le}, {re_}, &{dst})) return 1;"]
+        return [f"    if (!keel_iadd({le}, {re_}, &{dst})) KEEL_RET(1);"]
     if kind == "sub":
-        return [f"    if (!keel_isub({le}, {re_}, &{dst})) return 1;"]
+        return [f"    if (!keel_isub({le}, {re_}, &{dst})) KEEL_RET(1);"]
     if kind == "mul":
-        return [f"    if (!keel_imul({le}, {re_}, &{dst})) return 1;"]
+        return [f"    if (!keel_imul({le}, {re_}, &{dst})) KEEL_RET(1);"]
     if kind == "floordiv":
-        return [f"    if (!keel_ifloordiv({le}, {re_}, &{dst})) return 1;"]
+        return [f"    if (!keel_ifloordiv({le}, {re_}, &{dst})) KEEL_RET(1);"]
     if kind == "mod":
-        return [f"    if (!keel_imod({le}, {re_}, &{dst})) return 1;"]
+        return [f"    if (!keel_imod({le}, {re_}, &{dst})) KEEL_RET(1);"]
     if kind == "truediv":
-        return [f"    if (!keel_itruediv({le}, {re_}, &{dst})) return 1;"]
+        return [f"    if (!keel_itruediv({le}, {re_}, &{dst})) KEEL_RET(1);"]
     if kind == "pow":
-        return [f"    if (!keel_ipow({le}, {re_}, &{dst})) return 1;"]
+        return [f"    if (!keel_ipow({le}, {re_}, &{dst})) KEEL_RET(1);"]
     raise BCCompileError(f"unsupported int binop {kind!r}")
 
 
@@ -630,7 +1085,7 @@ def _gen_unary(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
             return [f"    {dst} = -({_expr(src)});"]
         inner = _expr(src)
         return [
-            f"    if ({inner} == INT64_MIN) return 1;",
+            f"    if ({inner} == INT64_MIN) KEEL_RET(1);",
             f"    {dst} = -({inner});",
         ]
     if kind == "not":
@@ -658,14 +1113,14 @@ def _gen_term(
         ]
     if op == "iter_next":
         elem = term.get("elem")
+        is_record = isinstance(elem, str) and elem.startswith("record<")
         helper = {
             "float": ("keel_iter_next_f", "double"),
             "int": ("keel_iter_next_i", "int64_t"),
             "bool": ("keel_iter_next_b", "int64_t"),
         }.get(elem)
-        if helper is None:
+        if not is_record and helper is None:
             raise BCCompileError(f"unsupported iterator element type {elem!r}")
-        fn_name, _ctype_name = helper
         it = _cname(term["iter"])
         dst = _cname(term["dst"])
         cont = term.get("continue")
@@ -673,8 +1128,16 @@ def _gen_term(
             cont = blocks[index + 1]["label"] if index + 1 < len(blocks) else None
         if cont is None:
             raise BCCompileError("iter_next has no continue target")
+        if is_record:
+            fn_name = "keel_iter_next_record"
+            return [
+                "    { int _r = " + f"{fn_name}(&{it}, &{dst}); " + "if (_r < 0) KEEL_RET(1); "
+                f"if (_r == 0) goto {term['if_done']}; }}",
+                f"    goto {cont};",
+            ]
+        fn_name, _ctype_name = helper
         return [
-            "    { int _r = " + f"{fn_name}(&{it}, &{dst}); " + "if (_r < 0) return 1; "
+            "    { int _r = " + f"{fn_name}(&{it}, &{dst}); " + "if (_r < 0) KEEL_RET(1); "
             f"if (_r == 0) goto {term['if_done']}; }}",
             f"    goto {cont};",
         ]
@@ -710,7 +1173,7 @@ def _gen_term(
             raise BCCompileError("enum_next has no continue target")
         return [
             f"    {{ int _r = {fn_name}(&{it}, &{idx_dst}, &{dst}); "
-            f"if (_r < 0) return 1; if (_r == 0) goto {term['if_done']}; }}",
+            f"if (_r < 0) KEEL_RET(1); if (_r == 0) goto {term['if_done']}; }}",
             f"    goto {cont};",
         ]
     if op == "return":
@@ -739,7 +1202,7 @@ def _gen_term(
                 else:
                     raise BCCompileError(f"unsupported tuple return element type {vtype!r}")
             out_lines.append(f"    *out_n = {len(values)};")
-            out_lines.append("    return 0;")
+            out_lines.append("    KEEL_RET(0);")
             return out_lines
         value = term["value"]
         expr = _expr(value)
@@ -747,25 +1210,25 @@ def _gen_term(
             if abi == ABI_V2:
                 return [
                     "    *out_n = 1; out_tags[0] = 0; out_fs[0] = "
-                    f"{_as_double(value, vars_table)}; return 0;"
+                    f"{_as_double(value, vars_table)}; KEEL_RET(0);"
                 ]
             return [
-                f"    *out_tag = 0; *out_f = {_as_double(value, vars_table)}; return 0;"
+                f"    *out_tag = 0; *out_f = {_as_double(value, vars_table)}; KEEL_RET(0);"
             ]
         if rtype == "int":
             if abi == ABI_V2:
                 return [
-                    f"    *out_n = 1; out_tags[0] = 1; out_is[0] = (int64_t)({expr}); return 0;"
+                    f"    *out_n = 1; out_tags[0] = 1; out_is[0] = (int64_t)({expr}); KEEL_RET(0);"
                 ]
-            return [f"    *out_tag = 1; *out_i = (int64_t)({expr}); return 0;"]
+            return [f"    *out_tag = 1; *out_i = (int64_t)({expr}); KEEL_RET(0);"]
         if rtype == "bool":
             truth = _truth(value, vars_table)
             if abi == ABI_V2:
                 return [
-                    f"    *out_n = 1; out_tags[0] = 2; out_is[0] = ({truth}) ? 1 : 0; return 0;"
+                    f"    *out_n = 1; out_tags[0] = 2; out_is[0] = ({truth}) ? 1 : 0; KEEL_RET(0);"
                 ]
             return [
-                "    *out_tag = 2; *out_i = (" + truth + ") ? 1 : 0; return 0;"
+                "    *out_tag = 2; *out_i = (" + truth + ") ? 1 : 0; KEEL_RET(0);"
             ]
         raise BCCompileError(f"unsupported return type {rtype!r}")
     raise BCCompileError(f"unsupported terminator {op!r}")

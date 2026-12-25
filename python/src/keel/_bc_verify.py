@@ -49,6 +49,44 @@ def _gen_seq(rng: random.Random, kind: str, length: int, special: bool = False):
     return [_gen_value(rng, kind) for _ in range(length)]
 
 
+def _field_value(rng: random.Random, kind: str, special: bool, row_index: int):
+    if special:
+        if kind == "float":
+            pool = [0.0, -0.0, 1.5, -2.25, float("nan"), float("inf"), float("-inf")]
+        elif kind == "int":
+            pool = [0, 1, -1, 2**30, -(2**30), 7]
+        else:
+            pool = [False, True, False, True, False, True, False]
+        return pool[row_index % len(pool)]
+    return _gen_value(rng, kind)
+
+
+def _gen_rows(
+    rng: random.Random,
+    elem: str,
+    fields,
+    length: int,
+    special: bool = False,
+):
+    if elem == "dict":
+        names = sorted(fields)
+        rows = []
+        for index in range(length):
+            rows.append(
+                {
+                    name: _field_value(rng, fields[name], special, index)
+                    for name in names
+                }
+            )
+        return rows
+    if elem == "tuple":
+        return [
+            tuple(_field_value(rng, kind, special, index) for kind in fields)
+            for index in range(length)
+        ]
+    return _gen_seq(rng, elem, length, special=special)
+
+
 def _scalar_for_case(spec: dict, case_index: int):
     kind = spec.get("type")
     observed = spec.get("value")
@@ -87,7 +125,12 @@ def _make_args(arg_spec: list[dict], case_index: int, seed: int, *, bench: bool 
                 else:
                     length = max(1, min(observed_len, 60))
                 special = case_index == 4
-            values = _gen_seq(rng, elem, length, special=special)
+            if elem == "dict":
+                values = _gen_rows(rng, "dict", spec.get("fields") or {}, length, special=special)
+            elif elem == "tuple":
+                values = _gen_rows(rng, "tuple", spec.get("fields") or [], length, special=special)
+            else:
+                values = _gen_seq(rng, elem, length, special=special)
             # Exercise both container types (the runtime guard accepts exact
             # list and exact tuple, matching Python iteration semantics).
             want_tuple = (kind == "tuple")
@@ -117,13 +160,34 @@ def _verify_child(config: dict) -> dict:
     for index, spec in enumerate(arg_spec):
         kind = spec.get("type")
         if kind in ("list", "tuple"):
-            if spec.get("elem") not in _SUPPORTED_KINDS:
+            elem = spec.get("elem")
+            supported_shape = False
+            if elem in _SUPPORTED_KINDS:
+                supported_shape = True
+            elif elem == "dict":
+                fields = spec.get("fields")
+                supported_shape = (
+                    isinstance(fields, dict)
+                    and bool(fields)
+                    and all(
+                        isinstance(name, str) and ftype in _SUPPORTED_KINDS
+                        for name, ftype in fields.items()
+                    )
+                )
+            elif elem == "tuple":
+                fields = spec.get("fields")
+                supported_shape = (
+                    isinstance(fields, list)
+                    and 1 <= len(fields) <= 4
+                    and all(ftype in _SUPPORTED_KINDS for ftype in fields)
+                )
+            if not supported_shape:
                 return {
                     "accepted": False,
                     "kind": "unsupported_input",
                     "outputs_equal": False,
                     "cases": 0,
-                    "reason": f"arg{index}: unsupported element type {spec.get('elem')!r}",
+                    "reason": f"arg{index}: unsupported container element layout {elem!r}",
                     "benchmark": None,
                     "fallback_cases": 0,
                 }

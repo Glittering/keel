@@ -19,6 +19,7 @@ Opcode aliases from newer CPython versions (`LOAD_FAST_BORROW`, `POP_ITER`,
 
 from __future__ import annotations
 
+import copy
 import dis
 import heapq
 import types
@@ -79,9 +80,32 @@ def _type_of_const(value: Any, offset: int) -> str:
         return "int"
     if isinstance(value, float):
         return "float"
+    if isinstance(value, str):
+        return "str"
     raise NotCompilable(
         f"unsupported constant type {type(value).__name__} at offset {offset}"
     )
+
+
+def _record_type(fields: list[tuple[str, str]]) -> str:
+    return "record<" + ",".join(f"{name}:{ftype}" for name, ftype in fields) + ">"
+
+
+def _parse_record_type(type_name: Any) -> list[tuple[str, str]] | None:
+    if not isinstance(type_name, str):
+        return None
+    if not (type_name.startswith("record<") and type_name.endswith(">")):
+        return None
+    body = type_name[7:-1]
+    if not body:
+        return None
+    fields: list[tuple[str, str]] = []
+    for part in body.split(","):
+        name, sep, ftype = part.partition(":")
+        if not sep or not name or ftype not in NUMERIC_TYPES:
+            return None
+        fields.append((name, ftype))
+    return fields
 
 
 def _result_type(kind: str, left: str, right: str, offset: int) -> str:
@@ -165,6 +189,61 @@ def _container_elems_from_trace(trace: Mapping[str, Any]) -> dict[str, str]:
     return result
 
 
+def _container_layouts_from_trace(trace: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = trace.get("container_layouts") or {}
+    if not isinstance(raw, Mapping):
+        return {}
+    layouts: dict[str, dict[str, Any]] = {}
+    for name, layout in raw.items():
+        if isinstance(name, str) and isinstance(layout, Mapping):
+            layouts[name] = copy.deepcopy(dict(layout))
+    return layouts
+
+
+def _record_layout_fields(
+    layout: Mapping[str, Any], container_name: str, offset: int
+) -> list[dict[str, Any]]:
+    """Validate and normalize a dict/tuple container layout into IR fields."""
+    elem = layout.get("elem")
+    if elem == "dict":
+        fields = layout.get("fields")
+        if not isinstance(fields, Mapping) or not fields:
+            raise NotCompilable(
+                f"missing or empty dict field layout for container {container_name!r} "
+                f"at offset {offset}"
+            )
+        normalized: list[dict[str, Any]] = []
+        for name in sorted(str(k) for k in fields):
+            ftype = fields.get(name)
+            if ftype not in NUMERIC_TYPES:
+                raise NotCompilable(
+                    f"unstable or unsupported field type for container "
+                    f"{container_name!r}: {name}={ftype!r} at offset {offset}"
+                )
+            normalized.append({"name": name, "type": ftype})
+        return normalized
+    if elem == "tuple":
+        fields = layout.get("fields")
+        if not isinstance(fields, list) or not fields or len(fields) > MAX_TUPLE:
+            raise NotCompilable(
+                f"unsupported tuple container layout for {container_name!r} "
+                f"at offset {offset}: {fields!r}"
+            )
+        normalized = []
+        for index, ftype in enumerate(fields):
+            if ftype not in NUMERIC_TYPES:
+                raise NotCompilable(
+                    f"unstable or unsupported field type for container "
+                    f"{container_name!r}: [{index}]={ftype!r} at offset {offset}"
+                )
+            normalized.append({"name": str(index), "type": ftype})
+        return normalized
+    raise NotCompilable(
+        f"unsupported {elem!r} container layout for {container_name!r} "
+        f"at offset {offset}"
+    )
+
+
 def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Lower `fn`'s bytecode into `keel.m6.ir.v1` using S1 type feedback.
 
@@ -188,6 +267,7 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
             raise NotCompilable(f"missing type feedback for arg {name!r}")
     arg_types = [var_types[name] for name in arg_names]
     container_elems = _container_elems_from_trace(trace)
+    container_layouts = _container_layouts_from_trace(trace)
 
     instructions = list(dis.get_instructions(code))
     if not instructions:
@@ -271,9 +351,17 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                 raise NotCompilable(
                     f"unsupported store to local {name!r} at offset {offset}"
                 )
-            tname = var_types.get(name) or value["type"]
+            vtype = value.get("type")
+            if isinstance(vtype, str) and vtype.startswith("record<"):
+                tname = vtype
+            else:
+                if vtype == "str" or vtype == "dict":
+                    raise NotCompilable(
+                        f"unsupported local type {vtype!r} for {name!r} at offset {offset}"
+                    )
+                tname = var_types.get(name) or vtype
             var_types[name] = tname
-            vars_table.setdefault(name, tname)
+            vars_table[name] = tname
             instrs_out.append(
                 {
                     "op": "move",
@@ -431,11 +519,11 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                 # Python 3.14 folds BINARY_SUBSCR into BINARY_OP "[]".
                 index = pop(offset)
                 container = pop(offset)
-                _lower_subscr(instrs_out, stack, container, index, offset, container_elems, new_temp)
+                _lower_subscr(instrs_out, stack, container, index, offset, container_elems, new_temp, container_layouts)
             elif op == "BINARY_SUBSCR":
                 index = pop(offset)
                 container = pop(offset)
-                _lower_subscr(instrs_out, stack, container, index, offset, container_elems, new_temp)
+                _lower_subscr(instrs_out, stack, container, index, offset, container_elems, new_temp, container_layouts)
             elif op == "BINARY_OP":
                 kind = BINARY_KINDS.get(ins.argrepr)
                 if kind is None:
@@ -541,31 +629,66 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                     stack.append(container)
                 elif ctype in ("list", "tuple"):
                     # Look ahead: FOR_ITER followed by STORE_FAST <loop var>
+                    # (or UNPACK_SEQUENCE for `for a, b in rows`).
                     if idx + 1 >= len(instructions) or instructions[idx + 1].opname != "FOR_ITER":
                         raise NotCompilable(
                             f"unsupported loop shape after GET_ITER at offset {offset}"
                         )
                     after = instructions[idx + 2] if idx + 2 < len(instructions) else None
-                    if after is None or after.opname != "STORE_FAST":
-                        raise NotCompilable(
-                            f"loop variable must be stored with STORE_FAST at offset {offset}"
+                    cname = container.get("name")
+                    layout = container_layouts.get(cname) if isinstance(cname, str) else None
+                    layout_elem = layout.get("elem") if isinstance(layout, Mapping) else None
+                    if layout_elem in ("dict", "tuple"):
+                        if after is None or after.opname not in ("STORE_FAST", "UNPACK_SEQUENCE"):
+                            raise NotCompilable(
+                                f"loop variable must be stored or unpacked at offset {offset}"
+                            )
+                        fields = _record_layout_fields(layout, str(cname), offset)
+                        record_type = _record_type(
+                            [(f["name"], f["type"]) for f in fields]
                         )
-                    elem = var_types.get(after.argval)
-                    if elem is None or elem not in NUMERIC_TYPES:
-                        raise NotCompilable(
-                            f"unsupported loop element type {elem!r} at offset {offset}"
+                        elem = record_type
+                        it_name = new_temp("it", f"iter<{elem}>")
+                        instrs_out.append(
+                            {
+                                "op": "iter_init",
+                                "dst": it_name,
+                                "src": operand(container, offset),
+                                "elem": elem,
+                                "container": ctype,
+                                "layout": {
+                                    "kind": "dict" if layout_elem == "dict" else "tuple",
+                                    "fields": fields,
+                                },
+                            }
                         )
-                    it_name = new_temp("it", f"iter<{elem}>")
-                    instrs_out.append(
-                        {
-                            "op": "iter_init",
-                            "dst": it_name,
-                            "src": operand(container, offset),
-                            "elem": elem,
-                            "container": ctype,
-                        }
-                    )
-                    stack.append({"name": it_name, "type": f"iter<{elem}>"})
+                        stack.append({"name": it_name, "type": f"iter<{elem}>"})
+                    else:
+                        if isinstance(layout, Mapping) and layout.get("elem") == "mixed":
+                            raise NotCompilable(
+                                f"mixed or unstable container layout for {cname!r} "
+                                f"at offset {offset}"
+                            )
+                        if after is None or after.opname != "STORE_FAST":
+                            raise NotCompilable(
+                                f"loop variable must be stored with STORE_FAST at offset {offset}"
+                            )
+                        elem = var_types.get(after.argval)
+                        if elem is None or elem not in NUMERIC_TYPES:
+                            raise NotCompilable(
+                                f"unsupported loop element type {elem!r} at offset {offset}"
+                            )
+                        it_name = new_temp("it", f"iter<{elem}>")
+                        instrs_out.append(
+                            {
+                                "op": "iter_init",
+                                "dst": it_name,
+                                "src": operand(container, offset),
+                                "elem": elem,
+                                "container": ctype,
+                            }
+                        )
+                        stack.append({"name": it_name, "type": f"iter<{elem}>"})
                 else:
                     raise NotCompilable(
                         f"unsupported iterator container type {ctype!r} at offset {offset}"
@@ -655,13 +778,37 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
             elif op == "UNPACK_SEQUENCE":
                 count = ins.arg if isinstance(ins.arg, int) else ins.argval
                 seq = pop(offset)
-                if "values" not in seq or len(seq["values"]) != count:
+                seq_type = seq.get("type")
+                if isinstance(seq_type, str) and seq_type.startswith("record<"):
+                    fields = _parse_record_type(seq_type)
+                    if fields is None or len(fields) != count or "name" not in seq:
+                        raise NotCompilable(
+                            f"unsupported record UNPACK_SEQUENCE at offset {offset}"
+                        )
+                    unpacked: list[dict[str, Any]] = []
+                    for slot, (fname, ftype) in enumerate(fields):
+                        dst = new_temp("t", ftype)
+                        instrs_out.append(
+                            {
+                                "op": "field_get",
+                                "dst": dst,
+                                "src": seq["name"],
+                                "field": fname,
+                                "slot": slot,
+                                "type": ftype,
+                            }
+                        )
+                        unpacked.append({"name": dst, "type": ftype})
+                    for item in reversed(unpacked):
+                        stack.append(item)
+                elif "values" not in seq or len(seq["values"]) != count:
                     raise NotCompilable(f"unsupported UNPACK_SEQUENCE at offset {offset}")
-                for value, vtype in reversed(list(zip(seq["values"], seq["types"]))):
-                    if isinstance(value, Mapping) and "const" in value:
-                        stack.append({"const": value["const"], "type": vtype})
-                    else:
-                        stack.append({"name": value, "type": vtype})
+                else:
+                    for value, vtype in reversed(list(zip(seq["values"], seq["types"]))):
+                        if isinstance(value, Mapping) and "const" in value:
+                            stack.append({"const": value["const"], "type": vtype})
+                        else:
+                            stack.append({"name": value, "type": vtype})
             elif op in BRANCHES:
                 cond = pop(offset)
                 if cond.get("type") not in ("bool", "int", "float"):
@@ -687,6 +834,10 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                 break
             elif op == "RETURN_CONST":
                 ctype = _type_of_const(ins.argval, offset)
+                if ctype not in NUMERIC_TYPES:
+                    raise NotCompilable(
+                        f"unsupported return type {ctype!r} at offset {offset}"
+                    )
                 term = {"op": "return", "value": {"const": ins.argval}, "type": ctype}
                 if any(not _is_iter_type(item.get("type")) for item in stack):
                     raise NotCompilable(
@@ -706,6 +857,10 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
                     if "builtin" in value:
                         raise NotCompilable(
                             f"unsupported return value at offset {offset}"
+                        )
+                    if value["type"] not in NUMERIC_TYPES:
+                        raise NotCompilable(
+                            f"unsupported return type {value['type']!r} at offset {offset}"
                         )
                     term = {
                         "op": "return",
@@ -741,6 +896,7 @@ def build_ir(fn: Any, trace: Mapping[str, Any] | None = None) -> dict[str, Any]:
         "arg_names": arg_names,
         "arg_types": arg_types,
         "container_elem": container_elems,
+        "container_layouts": container_layouts,
         "vars": vars_table,
         "entry": label(instructions[0].offset),
         "blocks": ordered_blocks,
@@ -755,7 +911,57 @@ def _lower_subscr(
     offset: int,
     container_elems: Mapping[str, str],
     new_temp: Callable[[str, str], str],
+    container_layouts: Mapping[str, Any] | None = None,
 ) -> None:
+    ctype = container.get("type")
+    if isinstance(ctype, str) and ctype.startswith("record<"):
+        if "name" not in container:
+            raise NotCompilable(
+                f"record subscript requires a record variable at offset {offset}"
+            )
+        fields = _parse_record_type(ctype)
+        if not fields:
+            raise NotCompilable(
+                f"malformed record type {ctype!r} at offset {offset}"
+            )
+        key = index.get("const") if "const" in index else None
+        if isinstance(key, str):
+            names = [name for name, _ in fields]
+            if key not in names:
+                raise NotCompilable(
+                    f"unknown field {key!r} on record at offset {offset}"
+                )
+            slot = names.index(key)
+            ftype = fields[slot][1]
+            field_name = key
+        elif isinstance(key, int) and not isinstance(key, bool):
+            slot = key
+            if slot < 0:
+                slot += len(fields)
+            if slot < 0 or slot >= len(fields):
+                raise NotCompilable(
+                    f"record tuple index {key!r} out of range at offset {offset}"
+                )
+            field_name = str(key)
+            ftype = fields[slot][1]
+        else:
+            raise NotCompilable(
+                f"record subscript requires a constant field key at offset {offset}"
+            )
+        dst = new_temp("t", ftype)
+        instrs_out.append(
+            {
+                "op": "field_get",
+                "dst": dst,
+                "src": container["name"],
+                "field": field_name,
+                "slot": slot,
+                "type": ftype,
+            }
+        )
+        stack.append({"name": dst, "type": ftype})
+        return
+
     if "values" in container or "builtin" in container or "name" not in container:
         raise NotCompilable(f"subscript requires a list/tuple variable at offset {offset}")
     if container.get("type") not in ("list", "tuple"):
@@ -768,6 +974,16 @@ def _lower_subscr(
         )
     elem = container_elems.get(container["name"])
     if elem is None:
+        layout = (container_layouts or {}).get(container["name"])
+        if isinstance(layout, Mapping) and layout.get("elem") in ("dict", "tuple"):
+            raise NotCompilable(
+                f"numeric subscript not supported on record container {container['name']!r} "
+                f"at offset {offset}"
+            )
+        if isinstance(layout, Mapping) and layout.get("elem") == "mixed":
+            raise NotCompilable(
+                f"mixed container layout for {container['name']!r} at offset {offset}"
+            )
         raise NotCompilable(
             f"missing or unstable container element type for {container['name']!r} "
             f"at offset {offset}"

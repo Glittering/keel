@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dis
 import hashlib
+import re
 import sys
 from typing import Any, Callable, Mapping
 
@@ -75,6 +76,70 @@ SUPPORTED_OPS = frozenset(
 BACKWARD_JUMPS = frozenset(
     {"JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT", "JUMP_ABSOLUTE"}
 )
+
+_NUMERIC_TYPES = frozenset({"float", "int", "bool"})
+_FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MAX_LAYOUT_SAMPLE = 16
+_MAX_TUPLE_FIELDS = 4
+
+
+def _sample_container_layout(value: Any) -> dict[str, Any]:
+    """Describe the observed element/field shape of a list/tuple container.
+
+    This is type feedback only: kernels still guard every element at runtime.
+    Unsupported or inconsistent shapes are represented explicitly (`mixed` /
+    `mixed` field types) so `build_ir` can reject them with a clear reason.
+    """
+    container = "tuple" if isinstance(value, tuple) else "list"
+    if len(value) == 0:
+        return {"container": container, "elem": "empty"}
+    sample = list(value[: min(len(value), _MAX_LAYOUT_SAMPLE)])
+    types = [type(item).__name__ for item in sample]
+    if len(set(types)) == 1 and types[0] in _NUMERIC_TYPES:
+        return {"container": container, "elem": types[0]}
+
+    if all(type(item) is dict for item in sample):
+        fields: dict[str, str] = {}
+        for item in sample:
+            for key, val in item.items():
+                if not isinstance(key, str) or not _FIELD_NAME_RE.match(key):
+                    return {"container": container, "elem": "dict", "fields": {"": "mixed"}}
+                vtype = type(val).__name__
+                if key in fields and fields[key] != vtype:
+                    fields[key] = "mixed"
+                else:
+                    fields.setdefault(key, vtype if vtype in _NUMERIC_TYPES else vtype)
+            # If a key appears in this row but not another, we only require the
+            # fields that are actually accessed; missing keys at runtime fall
+            # back to Python. Still, track a union across sampled rows.
+        return {
+            "container": container,
+            "elem": "dict",
+            "fields": {name: fields[name] for name in sorted(fields)},
+        }
+
+    if all(type(item) is tuple for item in sample):
+        lengths = {len(item) for item in sample}
+        if len(lengths) != 1:
+            return {"container": container, "elem": "tuple", "fields": ["mixed"]}
+        count = next(iter(lengths))
+        if not (1 <= count <= _MAX_TUPLE_FIELDS):
+            return {"container": container, "elem": "tuple", "fields": ["mixed"]}
+        col_types: list[str | None] = [None] * count
+        for item in sample:
+            for idx, val in enumerate(item):
+                vtype = type(val).__name__
+                if col_types[idx] is None:
+                    col_types[idx] = vtype
+                elif col_types[idx] != vtype:
+                    col_types[idx] = "mixed"
+        return {
+            "container": container,
+            "elem": "tuple",
+            "fields": [t if t is not None else "mixed" for t in col_types],
+        }
+
+    return {"container": container, "elem": "mixed"}
 
 
 def _type_name(value: Any) -> str:
@@ -225,6 +290,7 @@ def trace_call(
     type_feedback: dict[str, dict[str, Any]] = {}
     locals_types: dict[str, list[str]] = {}
     container_elem_types: dict[str, list[str]] = {}
+    container_layouts: dict[str, dict[str, Any]] = {}
     unsupported: list[str] = []
     state = {"truncated": False, "budget_reached": False}
 
@@ -257,16 +323,20 @@ def trace_call(
         if not isinstance(value, (list, tuple)):
             return
         existing = container_elem_types.get(name)
-        if existing:
-            return
-        found: list[str] = []
-        limit = min(len(value), 16)
-        for index in range(limit):
-            tname = _type_name(value[index])
-            if tname not in found:
-                found.append(tname)
-        if found:
-            container_elem_types[name] = found
+        if not existing:
+            found: list[str] = []
+            limit = min(len(value), 16)
+            for index in range(limit):
+                tname = _type_name(value[index])
+                if tname not in found:
+                    found.append(tname)
+            if found:
+                container_elem_types[name] = found
+        prior = container_layouts.get(name)
+        if prior is None or prior.get("elem") == "empty":
+            layout = _sample_container_layout(value)
+            if layout.get("elem") != "empty":
+                container_layouts[name] = layout
 
     def record_local_value(name: str, value: Any) -> str:
         tname = _type_name(value)
@@ -373,6 +443,7 @@ def trace_call(
         "type_feedback": type_feedback,
         "locals_types": locals_types,
         "container_elem_types": container_elem_types,
+        "container_layouts": container_layouts,
         "unsupported_ops": unsupported,
         "truncated": bool(state["truncated"]),
     }

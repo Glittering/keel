@@ -53,6 +53,7 @@ _OPERAND_FIELDS = {
     "len": ("src",),
     "subscr": ("container", "index"),
     "iter_init": ("src",),
+    "field_get": ("src",),
     "enum_init": ("src",),
     "range_init": ("stop",),
 }

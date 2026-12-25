@@ -274,3 +274,19 @@
 - 端到端 `keel build/run` 冒烟（3.13.15，顶层 `index_loop` 200k）：冷 build 22.0x（缓存写入），热 `keel run` 22.0x（缓存命中），输出与解释执行一致。
 - 3.14.7：`PYTHONPATH=python/src /opt/homebrew/bin/python3.14 -m unittest tests.test_m6_passes` 11/11 OK；全部 M6 65 条在 3.14.7 通过。
 - 额外尝试（本机/本实现边界）：若把整个列表元素类型检查外提为预扫描，会对提前退出循环增加固定 O(n) 成本，故 S6 只外提 `len`/容器检查与已证明 `range(len(xs))` 边界检查；逐元素类型守卫保留。无优化前后真实回退（合计 1.049x 正向收益）。
+
+## F025：M6-S7 —— 容器特化（list[dict] 影子 SoA / list[tuple] 解包）实测与边界
+
+- 测试：`tests/test_m6_layout.py` 11 条（先写测试提交 `af50793` 确认红 → 实现后全绿；harness 修正提交 `f6147f9`：`_make_kernel` 参数包成单元素元组、混合形状测试改为改写合法 trace 的 `container_layouts`、numeric zero-copy 断言只检查 `int keel_bc_call` 之后的函数体、mutation 后期望和改为 32.0）。
+- 单测基准（Python 3.13.15，macOS，n=120000，9 次交替中位数；内核直接调用走持久影子缓存）：
+  | 函数 | 数据形状 | Python (ms) | 内核 (ms) | 加速比 |
+  |---|---|---:|---:|---:|
+  | `total_price` | list[dict]（price/qty float） | 2.775 | 0.142 | **19.49x** |
+  | `discounted_total` | list[dict]（条件折扣，元组返回） | 4.676 | 0.137 | **34.14x** |
+  | `active_total` | list[dict]（bool 字段过滤） | 4.403 | 0.182 | **24.18x** |
+  | `int_qty_total` | list[dict]（int 字段求和，返回值 int） | 2.811 | 0.150 | **18.75x** |
+  | `weighted_pairs` | list[tuple] 解包（float×float） | 2.254 | 0.237 | **9.50x** |
+- 端到端 `LayoutBuildTests`（`keel build`/热 `keel run`，100k 行 list[dict] 业务脚本不改源码）：冷 build `total_price` baseline 2.825ms → kernel 0.130ms，**21.80x**；差分 `cases=5 outputs_equal=True`；热 run `status=applied`、`cache.hit=True`、`runtime.kernel_calls=1`、`fallback_calls=0`、`guard_checks=1`。mutation 测试（同类型原地改 `rows[0]["price"]=10.0`）、append、非法字段类型、空/单元素/负值、tuple 行替换、tuple/list 混用均逐值一致；字典字段混合类型（float/int）、非数值、单元组混合元素、tuple 不定长均抛 `NotCompilable` 并带 field/container 原因。
+- 关键一致性修复：shadow 释放时调用 `PyDict_Unwatch` 会把共享 dict 的 watcher 摘掉，后续原地改值不触发 epoch，缓存返回陈旧值；改为释放时永不 unwatch，靠 CPython dict 析构时自动清除 watcher bit。3.12+ 用 Dict Watcher epoch 快路径；3.10/3.11 或超过进程 watcher 上限（约 8 个）时退化为每次全量校验，结果正确。
+- 边界（写入 D031）：未实现 `LOAD_ATTR`（`r.price` 仍走解释执行，属 backlog）；未建 `bytecode_layout.py`；trace 采样只看前 16 个元素；dict 行含额外非数值字段或字段列 >8 会在 build 被拒绝（运行时内核忽略未访问的额外字段），「仅按被访问字段建列」为 backlog；持久影子缓存最多 8 个序列并强引用容器（可能延迟大列表释放）；tuple 布局 1..4 字段、dict 布局最多 8 列。
+- 测试/回归：`tests/test_m6_layout.py` 11 条；M6 七套件 76 条在 **Python 3.13.15 与 3.14.7** 均全绿；`tests/test_m5_build.py` 8 条（`DICT_SUM_SCRIPT` 改为混合字段形状以保留 M5 未加速建议路径覆盖）；全量 **207 条 → 206 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。

@@ -37,24 +37,76 @@ def _canonical(payload: Any) -> bytes:
 # ---------------------------------------------------------------------------
 
 
+def _container_spec(value: list | tuple, tname: str) -> dict[str, Any]:
+    spec: dict[str, Any] = {"type": tname, "len": len(value)}
+    if not value:
+        spec["elem"] = "empty"
+        return spec
+    # All rows must be exact dicts with scalar field values and consistent
+    # field types; this mirrors the trace layout used to build the kernel.
+    if all(type(item) is dict for item in value):
+        fields: dict[str, str] = {}
+        for item in value:
+            for key, field_value in item.items():
+                if not isinstance(key, str):
+                    spec["elem"] = "mixed"
+                    return spec
+                vtype = type(field_value).__name__
+                if vtype not in _SCALAR_KINDS:
+                    spec["elem"] = "mixed"
+                    return spec
+                if key in fields and fields[key] != vtype:
+                    spec["elem"] = "mixed"
+                    return spec
+                fields[key] = vtype
+        if fields:
+            spec["elem"] = "dict"
+            spec["fields"] = {key: fields[key] for key in sorted(fields)}
+        else:
+            spec["elem"] = "mixed"
+        return spec
+    if all(type(item) is tuple for item in value):
+        lengths = {len(item) for item in value}
+        if len(lengths) == 1:
+            count = next(iter(lengths))
+            if 1 <= count <= 4:
+                fields_list: list[str] = []
+                ok = True
+                for item in value:
+                    row_types = [type(field_value).__name__ for field_value in item]
+                    if any(vtype not in _SCALAR_KINDS for vtype in row_types):
+                        ok = False
+                        break
+                    if not fields_list:
+                        fields_list = row_types
+                    elif fields_list != row_types:
+                        ok = False
+                        break
+                if ok and fields_list:
+                    spec["elem"] = "tuple"
+                    spec["fields"] = fields_list
+                    return spec
+        spec["elem"] = "mixed"
+        return spec
+    kinds: set[str] = set()
+    for item in value:
+        kinds.add(type(item).__name__)
+        if len(kinds) > 1:
+            break
+    if len(kinds) == 1 and next(iter(kinds)) in _SCALAR_KINDS:
+        spec["elem"] = next(iter(kinds))
+    else:
+        spec["elem"] = "mixed"
+    return spec
+
+
 def describe_args(args: tuple) -> list[dict[str, Any]]:
     """JSON-safe description of call arguments for verification/benchmark."""
     specs: list[dict[str, Any]] = []
     for value in args:
         tname = type(value).__name__
         if tname in ("list", "tuple"):
-            kinds: set[str] = set()
-            for item in value:
-                kinds.add(type(item).__name__)
-                if len(kinds) > 1:
-                    break
-            if not kinds:
-                elem = "empty"
-            elif len(kinds) == 1:
-                elem = next(iter(kinds))
-            else:
-                elem = "mixed"
-            specs.append({"type": tname, "elem": elem, "len": len(value)})
+            specs.append(_container_spec(value, tname))
         elif tname in _SCALAR_KINDS:
             specs.append({"type": tname, "value": value})
         else:
@@ -92,6 +144,7 @@ def trace_call(
             "loop",
             "locals_types",
             "container_elem_types",
+            "container_layouts",
             "unsupported_ops",
             "truncated",
         )
@@ -142,6 +195,7 @@ def _ir_signature(ir: dict[str, Any]) -> str:
         "arg_names": ir.get("arg_names"),
         "arg_types": ir.get("arg_types"),
         "container_elem": ir.get("container_elem"),
+        "container_layouts": ir.get("container_layouts"),
         "vars": ir.get("vars"),
         "entry": ir.get("entry"),
         "blocks": ir.get("blocks"),
@@ -253,8 +307,28 @@ def _arg_spec_issue(arg_spec: list[dict[str, Any]]) -> str | None:
         kind = spec.get("type")
         if kind in ("list", "tuple"):
             elem = spec.get("elem")
-            if elem not in _SCALAR_KINDS:
-                return f"arg{index}: {kind}[{elem}]"
+            if elem in _SCALAR_KINDS:
+                continue
+            if elem == "dict":
+                fields = spec.get("fields")
+                if not isinstance(fields, dict) or not fields:
+                    return f"arg{index}: {kind}[dict] missing fields"
+                if any(
+                    not isinstance(name, str) or ftype not in _SCALAR_KINDS
+                    for name, ftype in fields.items()
+                ):
+                    return f"arg{index}: {kind}[dict] unstable/unsupported fields"
+                continue
+            if elem == "tuple":
+                fields = spec.get("fields")
+                if (
+                    not isinstance(fields, list)
+                    or not (1 <= len(fields) <= 4)
+                    or any(ftype not in _SCALAR_KINDS for ftype in fields)
+                ):
+                    return f"arg{index}: {kind}[tuple] unstable/unsupported fields"
+                continue
+            return f"arg{index}: {kind}[{elem}]"
         elif kind not in _SCALAR_KINDS:
             return f"arg{index}: {kind}"
     return None

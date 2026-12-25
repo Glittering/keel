@@ -133,17 +133,39 @@ def _valid_shapes(value: Any) -> bool:
 def _valid_arg_spec(value: Any) -> bool:
     if not isinstance(value, list):
         return False
+    scalars = ("float", "int", "bool")
     for spec in value:
         if not isinstance(spec, dict):
             return False
         kind = spec.get("type")
         if kind in ("list", "tuple"):
-            if spec.get("elem") not in ("float", "int", "bool"):
-                return False
+            elem = spec.get("elem")
             length = spec.get("len")
             if isinstance(length, bool) or not isinstance(length, int) or length < 0:
                 return False
-        elif kind not in ("float", "int", "bool"):
+            if elem in scalars:
+                continue
+            if elem == "dict":
+                fields = spec.get("fields")
+                if not isinstance(fields, dict) or not fields:
+                    return False
+                if any(
+                    not isinstance(name, str) or ftype not in scalars
+                    for name, ftype in fields.items()
+                ):
+                    return False
+                continue
+            if elem == "tuple":
+                fields = spec.get("fields")
+                if (
+                    not isinstance(fields, list)
+                    or not (1 <= len(fields) <= 4)
+                    or any(ftype not in scalars for ftype in fields)
+                ):
+                    return False
+                continue
+            return False
+        elif kind not in scalars:
             return False
     return True
 
