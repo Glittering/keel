@@ -1711,15 +1711,24 @@ def _fast_spec(desc: Mapping[str, Any], vars_table: Mapping[str, str]) -> dict[s
     return spec
 
 
-def _fast_pragmas() -> list[str]:
-    return [
+def _fast_pragmas(*, include_omp: bool = True) -> list[str]:
+    lines = [
         "        #if defined(__clang__)",
         "        #pragma clang loop vectorize(enable)",
         "        #endif",
-        "        #if defined(_OPENMP)",
-        "        #pragma omp simd",
-        "        #endif",
     ]
+    if include_omp:
+        # OpenMP `simd` requires a canonical loop: a simple predicate with the
+        # induction variable alone on one side.  Manually 4-lane loops use
+        # `_i + 3 < end` and must only carry the clang pragma.
+        lines.extend(
+            [
+                "        #if defined(_OPENMP)",
+                "        #pragma omp simd",
+                "        #endif",
+            ]
+        )
+    return lines
 
 
 def _emit_fused_shard_lines(
@@ -2071,7 +2080,7 @@ def _emit_fast_shard_def(
                 f"_l{k}_2 = 0.0, _l{k}_3 = 0.0;"
             )
         lines.append("        _i = start;")
-        lines.extend(_fast_pragmas())
+        lines.extend(_fast_pragmas(include_omp=False))
         sum_exprs = spec.get("acc_exprs")
         lines.append("        for (_i = start; _i + 3 < end; _i += 4) {")
         for k, acc in enumerate(desc["accs"]):
@@ -2175,7 +2184,7 @@ def _emit_fast_shard_def(
             f"_l2 = {lane_init}, _l3 = {lane_init};"
         )
         lines.append("    _i = start;")
-        lines.extend(_fast_pragmas())
+        lines.extend(_fast_pragmas(include_omp=False))
         lines.append("    for (_i = start; _i + 3 < end; _i += 4) {")
         for lane in range(4):
             idx_expr = "_i" if lane == 0 else f"(_i + {lane})"
