@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 from . import __version__
+from . import evidence
 from .policy import Policy
 from .runner import run_script
 
-STAGE = "M2 (adaptive native acceleration) — complete; next: M3"
+STAGE = "M3 (automatic evidence & acceptance) — complete; next: M4"
 
 DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "DECISIONS.md"]
 
@@ -34,6 +36,8 @@ def cmd_status(_: argparse.Namespace) -> int:
         print(f"  [{'x' if path.exists() else ' '}] {name}")
     print()
     print("run: `keel run <script.py> [--out DIR]`")
+    print("evidence: `keel evidence <script.py> --tests DIR [--test-manifest FILE] [--kernel FILE | --candidate FILE] [--out DIR]`")
+    print("manifest: `keel manifest <tests_dir> [--out FILE]`")
     return 0
 
 
@@ -68,6 +72,81 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(result.summary)
     sys.stdout.flush()
     return result.exit_code
+
+
+def _cmd_manifest(args: argparse.Namespace) -> int:
+    try:
+        manifest = evidence.write_test_manifest(args.tests, args.out)
+    except (ValueError, OSError) as exc:
+        print(f"keel manifest: {exc}", file=sys.stderr)
+        return 2
+    files = manifest.get("files") or {}
+    if args.out:
+        print(f"wrote test manifest: {args.out} ({len(files)} files)")
+    else:
+        print(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_manifest(args: argparse.Namespace) -> int:
+    return _cmd_manifest(args)
+
+
+def cmd_evidence(args: argparse.Namespace) -> int:
+    shapes = None
+    if args.shapes is not None:
+        try:
+            shapes = json.loads(args.shapes)
+        except json.JSONDecodeError as exc:
+            print(f"keel evidence: invalid --shapes JSON: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(shapes, list):
+            print("keel evidence: --shapes must be a JSON list of shape lists", file=sys.stderr)
+            return 2
+    if args.bench_reps < 1:
+        print("keel evidence: --bench-reps must be >= 1", file=sys.stderr)
+        return 2
+    if args.manual_reps < 1:
+        print("keel evidence: --manual-reps must be >= 1", file=sys.stderr)
+        return 2
+    if args.threshold <= 1.0:
+        print("keel evidence: --threshold must be > 1.0", file=sys.stderr)
+        return 2
+    try:
+        bundle = evidence.build_evidence(
+            script=args.script,
+            tests_dir=args.tests,
+            test_manifest=args.test_manifest,
+            kernel_path=args.kernel,
+            candidate_path=args.candidate,
+            function=args.function,
+            line=args.line,
+            shapes=shapes,
+            cache_dir=args.cache_dir,
+            bench_reps=args.bench_reps,
+            manual_reps=args.manual_reps,
+            threshold=args.threshold,
+            seed=args.seed,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"keel evidence: {exc}", file=sys.stderr)
+        return 2
+    markdown = evidence.render_markdown(bundle)
+    if args.out:
+        out = Path(args.out)
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "evidence.json").write_text(
+                json.dumps(bundle, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            (out / "evidence.md").write_text(markdown, encoding="utf-8")
+        except OSError as exc:
+            print(f"keel evidence: cannot write output: {exc}", file=sys.stderr)
+            return 2
+    print(markdown)
+    verdict = bundle.get("verdict")
+    return 0 if verdict == "pass" else (3 if verdict == "insufficient_evidence" else 1)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -106,6 +185,53 @@ def build_parser() -> argparse.ArgumentParser:
         help="admin/platform memory quota override in MB (default 512)",
     )
     p_run.set_defaults(func=cmd_run)
+
+    p_manifest = sub.add_parser(
+        "manifest",
+        help="record hashes of the existing test files as a test-protection manifest",
+    )
+    p_manifest.add_argument("tests", help="tests directory to hash")
+    p_manifest.add_argument("--out", help="write the manifest JSON to this file")
+    p_manifest.set_defaults(func=cmd_manifest)
+
+    p_evidence = sub.add_parser(
+        "evidence",
+        help="build an EvidenceBundle for a kernel or patch candidate",
+    )
+    p_evidence.add_argument("script", help="baseline Python entry script")
+    p_evidence.add_argument("--out", help="directory for evidence.json and evidence.md")
+    p_evidence.add_argument(
+        "--tests", help="existing tests directory (default: <script_dir>/tests)"
+    )
+    p_evidence.add_argument(
+        "--test-manifest",
+        help="test-protection manifest JSON; protected tests must be unmodified",
+    )
+    source = p_evidence.add_mutually_exclusive_group()
+    source.add_argument(
+        "--kernel",
+        help="compiled native kernel to evaluate (default: cached verified kernel for the script)",
+    )
+    source.add_argument(
+        "--candidate",
+        help="candidate Python file defining the replacement function to compare vs baseline",
+    )
+    p_evidence.add_argument("--function", help="function name (default: from the cached plan)")
+    p_evidence.add_argument("--line", type=int, help="function definition line")
+    p_evidence.add_argument(
+        "--shapes",
+        help="JSON list of input shapes, e.g. '[[200000],[200000]]'",
+    )
+    p_evidence.add_argument("--cache-dir", help="override the kernel cache directory")
+    p_evidence.add_argument("--bench-reps", type=int, default=7, help="benchmark repetitions")
+    p_evidence.add_argument(
+        "--manual-reps", type=int, default=9, help="independent manual benchmark repetitions"
+    )
+    p_evidence.add_argument(
+        "--threshold", type=float, default=evidence.SPEEDUP_THRESHOLD, help="required speedup"
+    )
+    p_evidence.add_argument("--seed", type=int, default=7, help="deterministic input seed")
+    p_evidence.set_defaults(func=cmd_evidence)
 
     return parser
 

@@ -596,6 +596,285 @@ def run_patch_evaluation(
     return _run_eval_child("patch", config, timeout=timeout)
 
 
+def _normalize_shapes(shapes: Any) -> list[list[int]]:
+    if not isinstance(shapes, list) or not shapes:
+        raise ValueError("shapes must be a non-empty list of dimension lists")
+    normalized: list[list[int]] = []
+    for shape in shapes:
+        if not isinstance(shape, list) or not shape:
+            raise ValueError("each shape must be a non-empty list of integers")
+        dims: list[int] = []
+        for dim in shape:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                raise ValueError("shape dimensions must be positive integers")
+            dims.append(int(dim))
+        normalized.append(dims)
+    return normalized
+
+
+def _failed_evaluation(candidate_kind: str, threshold: float, error: str) -> dict[str, Any]:
+    oracle = (
+        "interpreted_python_vs_kernel"
+        if candidate_kind == "kernel"
+        else "baseline_vs_candidate"
+    )
+    return {
+        "differential": {
+            "oracle": oracle,
+            "cases": 0,
+            "mismatches": 0,
+            "status": "error",
+            "detail": error,
+            "details": [],
+        },
+        "fuzz": {
+            "cases": 0,
+            "mismatches": 0,
+            "crashes": 0,
+            "guard_cases": 0,
+            "guard_rejections": 0,
+            "guard_failures": 0,
+            "status": "error",
+            "detail": error,
+            "details": [],
+        },
+        "bench": {
+            "unit": "median_ms",
+            "same_machine": True,
+            "reps": 0,
+            "baseline": None,
+            "candidate": None,
+            "speedup": 0.0,
+            "threshold": threshold,
+            "accepted": False,
+            "manual": None,
+            "status": "not_applicable" if candidate_kind == "patch" else "error",
+            "detail": error,
+        },
+        "fallback": {"triggered": 0, "reasons": {}},
+    }
+
+
+def build_evidence(
+    *,
+    script: str | Path,
+    tests_dir: str | Path | None = None,
+    test_manifest: Mapping[str, Any] | str | Path | None = None,
+    kernel_path: str | Path | None = None,
+    candidate_path: str | Path | None = None,
+    function: str | None = None,
+    line: int | None = None,
+    shapes: list[list[int]] | None = None,
+    cache_dir: str | Path | None = None,
+    workspace: str | Path | None = None,
+    bench_reps: int = 7,
+    manual_reps: int = 9,
+    threshold: float = SPEEDUP_THRESHOLD,
+    tolerance_pct: float = MANUAL_TOLERANCE_PCT,
+    seed: int = 7,
+    tests_timeout: float = 120.0,
+    eval_timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Assemble a complete EvidenceBundle for a kernel or patch candidate.
+
+    Steps: (1) run the existing test suite (with optional manifest-based test
+    protection), (2) evaluate the candidate against the interpreted baseline
+    in a sandbox (differential + fuzz + guard, plus benchmark for kernels),
+    (3) compute the verdict and return the bundle. Input problems raise
+    ValueError so the CLI can report usage errors (exit 2).
+    """
+    from . import optflow
+
+    if kernel_path is not None and candidate_path is not None:
+        raise ValueError("pass either --kernel or --candidate, not both")
+
+    workspace_path = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
+    script_text = str(script).replace(os.sep, "/")
+    script_path = Path(script)
+    if not script_path.is_absolute():
+        script_path = workspace_path / script_path
+    script_path = script_path.resolve()
+    if not script_path.is_file():
+        raise ValueError(f"script not found: {script}")
+    code_hash = sha256_file(script_path)
+
+    def _cached_plans() -> list[dict[str, Any]]:
+        cache_root = (
+            Path(cache_dir).expanduser()
+            if cache_dir is not None
+            else optflow.cache_dir_for(workspace_path)
+        )
+        hardware, platform_info = optflow.environment()
+        return optflow.load_plans(cache_root, code_hash, hardware, platform_info)
+
+    cache_plan: dict[str, Any] | None = None
+    if kernel_path is None and candidate_path is None:
+        for plan in _cached_plans():
+            if function is not None and plan.get("function") != function:
+                continue
+            if line is not None and int(plan.get("line", -1)) != int(line):
+                continue
+            cache_plan = plan
+            break
+        if cache_plan is None:
+            raise ValueError(
+                f"no cached kernel found for {script_text}; run `keel run` to prepare one "
+                "or pass --kernel / --candidate"
+            )
+        kernel_path = cache_plan["kernel_path"]
+
+    loaded_manifest: dict[str, str] | None = None
+    if test_manifest is not None:
+        if isinstance(test_manifest, (str, Path)):
+            loaded_manifest = load_test_manifest(test_manifest)
+        else:
+            loaded_manifest = _coerce_manifest(test_manifest)
+
+    tests_path: Path
+    if tests_dir is None:
+        tests_path = script_path.parent / "tests"
+    else:
+        tests_path = Path(tests_dir)
+        if not tests_path.is_absolute():
+            tests_path = workspace_path / tests_path
+
+    kind = "kernel" if kernel_path is not None else "patch"
+    resolved_function = function
+    resolved_line = line
+    resolved_shapes = _normalize_shapes(shapes) if shapes is not None else None
+    resolved_kernel: Path | None = None
+    resolved_candidate: Path | None = None
+
+    if kernel_path is not None:
+        resolved_kernel = Path(kernel_path)
+        if not resolved_kernel.is_absolute():
+            resolved_kernel = workspace_path / resolved_kernel
+        resolved_kernel = resolved_kernel.resolve()
+        if not resolved_kernel.is_file():
+            raise ValueError(f"kernel not found: {kernel_path}")
+        if cache_plan is not None:
+            resolved_function = resolved_function or cache_plan.get("function")
+            if resolved_line is None:
+                resolved_line = int(cache_plan["line"])
+            if resolved_shapes is None:
+                resolved_shapes = _normalize_shapes(cache_plan.get("shapes"))
+        elif resolved_function is None or resolved_line is None or resolved_shapes is None:
+            for plan in _cached_plans():
+                if resolved_function is not None and plan.get("function") != resolved_function:
+                    continue
+                if resolved_line is not None and int(plan.get("line", -1)) != int(resolved_line):
+                    continue
+                cache_plan = plan
+                break
+            if cache_plan is not None:
+                resolved_function = resolved_function or cache_plan.get("function")
+                if resolved_line is None:
+                    resolved_line = int(cache_plan["line"])
+                if resolved_shapes is None:
+                    resolved_shapes = _normalize_shapes(cache_plan.get("shapes"))
+        if not resolved_function:
+            raise ValueError("--function is required for a kernel candidate")
+        if resolved_shapes is None:
+            raise ValueError("--shapes is required for a kernel candidate")
+    else:
+        resolved_candidate = Path(candidate_path)  # type: ignore[arg-type]
+        if not resolved_candidate.is_absolute():
+            resolved_candidate = workspace_path / resolved_candidate
+        resolved_candidate = resolved_candidate.resolve()
+        if not resolved_candidate.is_file():
+            raise ValueError(f"candidate not found: {candidate_path}")
+        if not resolved_function:
+            raise ValueError("--function is required for a patch candidate")
+        if resolved_shapes is None:
+            raise ValueError("--shapes is required for a patch candidate")
+
+    # ---- checks: existing tests ------------------------------------------
+    tests_result = run_test_suite(
+        workspace_path,
+        tests_path,
+        manifest=loaded_manifest,
+        timeout=tests_timeout,
+    )
+
+    # ---- checks: differential / fuzz / guard / benchmark -----------------
+    if kind == "kernel":
+        eval_config: dict[str, Any] = {
+            "mode": "kernel",
+            "script": str(script_path),
+            "function": resolved_function,
+            "line": int(resolved_line) if resolved_line is not None else None,
+            "kernel_path": str(resolved_kernel),
+            "shapes": resolved_shapes,
+            "workspace": str(workspace_path),
+            "seed": int(seed),
+            "bench_reps": int(bench_reps),
+            "manual_reps": int(manual_reps),
+            "threshold": float(threshold),
+            "tolerance_pct": float(tolerance_pct),
+        }
+    else:
+        eval_config = {
+            "mode": "patch",
+            "script": str(script_path),
+            "candidate": str(resolved_candidate),
+            "function": resolved_function,
+            "line": int(resolved_line) if resolved_line is not None else None,
+            "shapes": resolved_shapes,
+            "workspace": str(workspace_path),
+            "seed": int(seed),
+            "threshold": float(threshold),
+        }
+    try:
+        evaluated = _run_eval_child(kind, eval_config, timeout=eval_timeout)
+    except Exception as exc:  # noqa: BLE001 - evaluation failure becomes evidence
+        evaluated = {"error": f"{type(exc).__name__}: {exc}"}
+    if evaluated.get("error") or "differential" not in evaluated:
+        evaluated = _failed_evaluation(
+            kind, float(threshold), str(evaluated.get("error") or "evaluation child returned an incomplete result")
+        )
+
+    checks = {
+        "tests": tests_result,
+        "differential": evaluated["differential"],
+        "fuzz": evaluated["fuzz"],
+        "bench": evaluated["bench"],
+    }
+    fallback = evaluated.get("fallback") or {"triggered": 0, "reasons": {}}
+
+    if kind == "kernel":
+        candidate: dict[str, Any] = {
+            "kind": "kernel",
+            "kernel_path": str(resolved_kernel),
+            "kernel_sha": sha256_file(resolved_kernel),  # type: ignore[arg-type]
+            "patch_sha": None,
+            "function": resolved_function,
+            "line": int(resolved_line) if resolved_line is not None else None,
+            "shapes": resolved_shapes,
+        }
+    else:
+        candidate = {
+            "kind": "patch",
+            "candidate_path": str(candidate_path),
+            "patch_sha": sha256_file(resolved_candidate),  # type: ignore[arg-type]
+            "kernel_path": None,
+            "kernel_sha": None,
+            "function": resolved_function,
+            "line": int(resolved_line) if resolved_line is not None else None,
+            "shapes": resolved_shapes,
+        }
+    baseline = {
+        "entry": script_text,
+        "code_hash": code_hash,
+        "run_id": None,
+    }
+    return make_bundle(
+        candidate=candidate,
+        baseline=baseline,
+        checks=checks,
+        fallback=fallback,
+    )
+
+
 def compute_verdict(checks: Mapping[str, Any], candidate_kind: str = "kernel") -> tuple[str, list[str]]:
     """Return (verdict, reasons) from the checks section of a bundle.
 

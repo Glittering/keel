@@ -134,3 +134,12 @@
   - `evidence.py`：`_run_eval_child`（沙箱启动、JSON 输入输出、超时杀进程组、失败返回 error）、`run_kernel_evaluation`、`run_patch_evaluation`。
 - 结果：4/4 通过（约 2.1s）；正确内核基准实测速度与独立手动测量误差在 15% 内。
 - 下一步：S4 高层 `build_evidence` + CLI `evidence`/`manifest` 端到端测试（通过/错误内核/被改测试/补丁/证据不足）。
+
+### S4 高层 build_evidence 与 CLI evidence/manifest（完成）
+
+- 测试先行提交 `b1dc1dd`：`tests/test_evidence_flow.py`（6 条端到端：`manifest` 生成清单 + 缓存内核 `evidence` 输出完整 bundle/markdown 且通过；错误内核 42 被差分捕获 → fail/退出码 1；篡改测试被保护拒绝 → rejected/protected=false/文件名入 reasons 与 markdown；补丁候选通过/失败两条；空测试目录 → `insufficient_evidence`/退出码 3；坏 `--shapes` JSON 与空缓存 → 用法错误退出码 2 且 stderr 提示 `keel evidence`/`cached kernel`）；红测 CLI 无 evidence/manifest 子命令。
+- 实现：
+  - `evidence.build_evidence(...)`：解析零参（`--kernel`/`--candidate` 都不给则按脚本 code hash+硬件+平台从缓存取已验证内核计划，缺缓存报 "no cached kernel"）、路径/形状校验；运行现有测试（可选保护清单）；在沙箱子进程跑差分+fuzz+守卫+基准（内核）或差分+fuzz（补丁）；评估子进程出错时把差分/fuzz/基准记为 `error` 证据（判决 insufficient_evidence 而非误判 fail）；组装 `make_bundle`（candidate 含 kernel_sha 或 patch_sha，baseline 含 entry/code_hash/run_id）。
+  - `cli.py`：`keel manifest TESTS_DIR [--out FILE]`（写 `keel.m3.test-manifest.v1` 清单）；`keel evidence SCRIPT [--out DIR] [--tests DIR] [--test-manifest FILE] [--kernel FILE | --candidate FILE] [--function NAME] [--line N] [--shapes JSON] [--cache-dir DIR] [--bench-reps N] [--manual-reps N] [--threshold X] [--seed N]`，写 `evidence.json` + `evidence.md` 并打印 markdown；退出码 pass=0 / fail=1 / 用法或输入错误=2 / insufficient_evidence=3。
+- 结果：S4 6/6 通过（约 6.5s）；全量 73/73 通过（约 16.2s）。
+- 下一步：记录 D018/F012（真实手动基准误差实测）、更新 README/ARCHITECTURE/PLAN/DECISIONS/version 0.3.0，提交 M3 完成。
