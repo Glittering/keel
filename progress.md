@@ -125,3 +125,12 @@
   - 发现/执行：`discover_test_files`、`wants_pytest`/`pytest_available`/`choose_runner`（有 pytest 标记且已安装则用 pytest，否则 unittest）；`parse_unittest_output`、`parse_pytest_output`（计数与状态）；`run_test_suite` 在沙箱子进程（临时可写目录、禁 pyc）中运行；清单被篡改时直接 `rejected` 不运行；新增测试记入 `added_tests`（补充证据）。
 - 结果：8/8 通过（约 0.09s）。
 - 下一步：S3 差分/fuzz/内核基准子进程与手动基准误差验证。
+
+### S3 差分/fuzz/守卫/手动基准子进程（完成）
+
+- 测试先行提交 `24d1ce5`：`tests/test_evidence_evaluation.py`（4 条：正确内核差分 3 组+fuzz 12 组+守卫拒绝 4 类+基准≥3x 与独立手动基准误差≤15%、错误内核差分捕获、仅在 n=0 边界错误的内核被 fuzz 捕获、补丁候选（基线 vs 候选文件）差分/fuzz、补丁不适用基准）；红测缺 API。
+- 实现：
+  - `python/src/keel/_evidence_child.py`：沙箱子进程内 `runpy`（非 `__main__`）加载基线/候选函数并校验代码文件与行号；`kernel` 模式 3 组确定性随机差分 + 12 组 fuzz（长度 0/1/2/3/7/31 随机与 6 种值模式）+ 守卫正/反例（float64 合法通过，float32/形状不符/非连续/list 拒绝，记录原因）+ 同机 7 次交替中位基准（内核 4 次批量摊薄计时噪声）；另用新随机数组/9 次/内核 8 次批量独立手动基准，计算相对误差（容差 15%）；输出或守卫失败时跳过基准并标记 fail。`patch` 模式对基线/候选 Python 函数跑差分+fuzz，基准 `not_applicable`。
+  - `evidence.py`：`_run_eval_child`（沙箱启动、JSON 输入输出、超时杀进程组、失败返回 error）、`run_kernel_evaluation`、`run_patch_evaluation`。
+- 结果：4/4 通过（约 2.1s）；正确内核基准实测速度与独立手动测量误差在 15% 内。
+- 下一步：S4 高层 `build_evidence` + CLI `evidence`/`manifest` 端到端测试（通过/错误内核/被改测试/补丁/证据不足）。

@@ -499,6 +499,103 @@ def _tests_base(
     }
 
 
+# ---------------------------------------------------------------------------
+# Sandboxed differential / fuzz / guard / benchmark evaluation
+
+
+def _run_eval_child(mode: str, config: Mapping[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+    from .sandbox import build_sandbox
+
+    child_config = dict(config)
+    child_config["mode"] = mode
+    workspace = Path(child_config.get("workspace") or Path.cwd()).resolve()
+    work = Path(tempfile.mkdtemp(prefix="keel-eval-")).resolve()
+    try:
+        config_path = work / "eval_config.json"
+        result_path = work / "eval_result.json"
+        config_path.write_text(
+            json.dumps(child_config, ensure_ascii=False), encoding="utf-8"
+        )
+        command = [
+            sys.executable,
+            "-B",
+            "-m",
+            "keel._evidence_child",
+            str(config_path),
+            str(result_path),
+        ]
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["TMPDIR"] = str(work)
+        env["TEMP"] = str(work)
+        env["TMP"] = str(work)
+        src_root = str(Path(__file__).resolve().parents[1])
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = src_root + ((os.pathsep + existing) if existing else "")
+        plan = build_sandbox(command, workspace=workspace, writable_dir=work)
+        try:
+            proc = subprocess.Popen(
+                list(plan.argv),
+                cwd=str(workspace),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return {
+                "error": f"evaluation child could not start: {type(exc).__name__}: {exc}"
+            }
+        timed_out = False
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except Exception:
+                stdout, stderr = "", ""
+        if result_path.is_file():
+            try:
+                result = json.loads(result_path.read_text(encoding="utf-8"))
+                if isinstance(result, dict):
+                    if result.get("error"):
+                        return {"error": str(result["error"])}
+                    return result
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+        if timed_out:
+            return {"error": f"evaluation child timed out after {timeout}s"}
+        detail = _tail((stderr or "") + "\n" + (stdout or ""), 500)
+        return {
+            "error": (
+                f"evaluation child produced no result (exit {proc.returncode}): "
+                f"{detail or 'no output'}"
+            )
+        }
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_kernel_evaluation(
+    config: Mapping[str, Any], *, timeout: float = 60.0
+) -> dict[str, Any]:
+    """Evaluate a native kernel candidate vs interpreted Python in a sandbox."""
+    return _run_eval_child("kernel", config, timeout=timeout)
+
+
+def run_patch_evaluation(
+    config: Mapping[str, Any], *, timeout: float = 60.0
+) -> dict[str, Any]:
+    """Evaluate a candidate Python file vs the baseline function in a sandbox."""
+    return _run_eval_child("patch", config, timeout=timeout)
+
+
 def compute_verdict(checks: Mapping[str, Any], candidate_kind: str = "kernel") -> tuple[str, list[str]]:
     """Return (verdict, reasons) from the checks section of a bundle.
 
