@@ -113,40 +113,55 @@ class M2IntegrationTests(unittest.TestCase):
         # Acceptance #5: compile/benchmark cost is paid once while preparing
         # the cache; cached runs execute the script once and do not cost more
         # than the baseline run.
-        samples = 5
+        samples = 7
         baseline_cpu = []
         warm_cpu = []
+        paired_diffs = []
 
         # Prepare one cache entry, then interleave fresh-cache baseline runs
         # with warm cached runs. F013: wall time on a shared/loaded machine can
         # spike 3-4x from scheduler noise on either side, while child CPU time
         # (rusage, recorded in the same RunRecord) is stable and directly
         # measures the executed work this acceptance criterion is about.
+        # F015/D021: under sustained background load CPU time can still drift
+        # by ~2x across a run; compare adjacent pairs (alternating which side
+        # goes first) and require the median paired difference to be <= 0 so
+        # slow drift cancels instead of flipping the two independent medians.
         warm_setup = self._run("examples/hello_hotloop.py", self.tmp / "warm-setup")
         self.assertEqual(warm_setup.returncode, 0, warm_setup.stdout + warm_setup.stderr)
         for index in range(samples):
             base_out = self.tmp / f"base-{index}"
             base_env = {"KEEL_CACHE_DIR": str(self.tmp / f"base-cache-{index}")}
-            result = self._run("examples/hello_hotloop.py", base_out, extra_env=base_env)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            rec = self._record(base_out)
-            self.assertEqual(rec["optimization"]["status"], "prepared")
-            baseline_cpu.append(rec["quota_used"]["cpu_ms"])
-
             warm_out = self.tmp / f"warm-{index}"
-            result = self._run("examples/hello_hotloop.py", warm_out)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            rec = self._record(warm_out)
-            self.assertEqual(rec["optimization"]["status"], "applied")
-            warm_cpu.append(rec["quota_used"]["cpu_ms"])
 
-        base_median = statistics.median(baseline_cpu)
-        warm_median = statistics.median(warm_cpu)
+            def run_baseline():
+                result = self._run("examples/hello_hotloop.py", base_out, extra_env=base_env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rec = self._record(base_out)
+                self.assertEqual(rec["optimization"]["status"], "prepared")
+                baseline_cpu.append(rec["quota_used"]["cpu_ms"])
+
+            def run_warm():
+                result = self._run("examples/hello_hotloop.py", warm_out)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rec = self._record(warm_out)
+                self.assertEqual(rec["optimization"]["status"], "applied")
+                warm_cpu.append(rec["quota_used"]["cpu_ms"])
+
+            if index % 2 == 0:
+                run_baseline()
+                run_warm()
+            else:
+                run_warm()
+                run_baseline()
+            paired_diffs.append(warm_cpu[-1] - baseline_cpu[-1])
+
+        diff_median = statistics.median(paired_diffs)
         self.assertLessEqual(
-            warm_median,
-            base_median,
-            f"warm cpu {warm_median}ms > baseline {base_median}ms "
-            f"(baseline={baseline_cpu}, warm={warm_cpu})",
+            diff_median,
+            0.0,
+            f"median warm-baseline cpu diff {diff_median:.2f}ms > 0 "
+            f"(baseline={baseline_cpu}, warm={warm_cpu}, diffs={paired_diffs})",
         )
 
     def test_guard_falls_back_for_dtype_shape_noncontiguous_and_list(self):
