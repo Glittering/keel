@@ -144,6 +144,15 @@
 - 结果：S4 6/6 通过（约 6.5s）；全量 73/73 通过（约 16.2s）。
 - 下一步：记录 D018/F012（真实手动基准误差实测）、更新 README/ARCHITECTURE/PLAN/DECISIONS/version 0.3.0，提交 M3 完成。
 
+## M4 Agent 闭环
+
+### S1 诊断、提案校验与白名单（完成）
+
+- 测试先行提交 `d871a6e`：`tests/test_agent_core.py`（13 条：诊断含热点/优化/回退原因/证据/相关代码片段/异常；提案 schema、敏感路径测试文件/策略/越界拒绝、新测试允许、无改动拒绝；白名单 local-annotation/pure-specialization-marker/loop-invariant-hoist 通过且语义变化/错误使用/非白名单拒绝）；红测 `ImportError: cannot import name 'agent'`。
+- 实现 `python/src/keel/agent.py` 核心：`diagnose`（RunRecord + 可选 EvidenceBundle → 可读 markdown 诊断 + 代码片段）、`validate_proposal`（`keel.m4.proposal.v1`，禁止改已有测试/期望值、策略文件、`.git/.keel`、路径逃逸；允许在 tests 目录新增补充测试；拒绝无改动）、`check_whitelist`（按实际 before/after AST 验证，不信任标签：局部注解等价改写、顶层函数 `# keel: specialize` 标记行、纯不变量提升并反向还原等价）。
+- 结果：13/13 通过。
+- 下一步：S2 隔离分支/PR/证据/审计工作流测试先行。
+
 ### M3 完成与收尾（2026-12-25）
 
 - 记录决策 D018（证据核心与沙箱评估子进程、确定性 bundle/verdict 规则、哈希清单测试保护、双通道基准误差校验、CLI 接口与退出码）；记录 F012：端到端实测 pass（speedup 111.67x vs 手动 116.80x，误差 4.39% ≤15%，CLI wall 约 0.50s）、伪造内核 42.0 被差分 3/3 与 fuzz 12/12 捕获判 fail、削弱测试被保护 `rejected` 判 fail、空测试 insufficient_evidence、补丁候选 pass/fail。
