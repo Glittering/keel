@@ -24,7 +24,7 @@ from .policy import Policy
 from .report import render_build_summary
 from .runner import run_script
 
-STAGE = "M6-P0 (bytecode JIT) — complete (v0.9.0)"
+STAGE = "M6-P1 (bytecode JIT) — complete (v0.10.0)"
 INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
 
 DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "PLAN_M5.md", "DECISIONS.md"]

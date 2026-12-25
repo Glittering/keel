@@ -4,7 +4,7 @@
 
 写的时候是普通 Python；`keel build` 摸底并预编译，`keel run` 直接跑（自动命中内核）；不符合条件的自动退回纯 Python，结果永远一致。
 
-**状态（2026-12-25）：M6-P0 字节码特化引擎最小闭环完成（v0.9.0）** —— 主命令仍只有两条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）与 `keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）。除 M5 的 numpy 数值模式外，**普通 Python 的 list 循环（如 `for x in xs: total += x * x`）现在也会在 `keel build`/首次 `keel run` 时被字节码追踪、特化成原生 C 内核并缓存**，热启动直接命中缓存；类型/元素/溢出不符时守卫自动回退纯 Python 并把原因写进报告。M6 后续计划（控制流扩展、IR 优化、容器布局、向量化并行、AI 优化闭环）见 [docs/PLAN_M6.md](docs/PLAN_M6.md)。`keel build <script> --fix` 会生成给外部编码 Agent 的现成提示词；加 `--agent-cmd "<命令>"` 即把 Agent 提案送进「校验 → 隔离分支 → 证据 → PR/白名单合并」闭环（Keel 自身不联网、不内置模型）；`--auto` 仅对白名单低风险改动自动合并并记录回滚。可自动编译的写法覆盖索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
+**状态（2026-12-25）：M6-P1 字节码特化引擎完成（v0.10.0）** —— 主命令仍只有两条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）与 `keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）。除 M5 的 numpy 数值模式外，**普通 Python 的 list 循环（如 `for x in xs: total += x * x`）现在也会在 `keel build`/首次 `keel run` 时被字节码追踪、特化成原生 C 内核并缓存**，热启动直接命中缓存；M6-P1 已补齐 while/break/continue/if-else/min-max/索引循环/`range(len)`/`enumerate`/多返回/元组返回/嵌套循环等控制流（兼容 Python 3.13 与 3.14 字节码），并在生成 C 前执行 IR 优化 pass（常量折叠、复写传播、强度削减、LICM、可证明边界检查外提、DCE），优化内核实测无回退；类型/元素/溢出不符时守卫自动回退纯 Python 并把原因写进报告。M6 后续计划（S7 容器布局、S8 向量化并行、S9 AI 优化闭环、S10 回归门禁）见 [docs/PLAN_M6.md](docs/PLAN_M6.md)。`keel build <script> --fix` 会生成给外部编码 Agent 的现成提示词；加 `--agent-cmd "<命令>"` 即把 Agent 提案送进「校验 → 隔离分支 → 证据 → PR/白名单合并」闭环（Keel 自身不联网、不内置模型）；`--auto` 仅对白名单低风险改动自动合并并记录回滚。可自动编译的写法覆盖索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
 
 ---
 
@@ -65,7 +65,7 @@
    - 授权后：白名单内的低风险改动才自动合
 ```
 
-## 快速开始（v0.9.0）
+## 快速开始（v0.10.0）
 
 ```sh
 python3.13 -m venv .venv
@@ -147,7 +147,7 @@ def isum(a, b):             # 整数累加器（输入必须是 int64 数组）
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 系统架构、组件、数据对象、运行时序
 - [docs/PLAN.md](docs/PLAN.md) —— 里程碑、范围、验收标准、风险
 - [docs/PLAN_M5.md](docs/PLAN_M5.md) —— M5 三阶段计划（体验收口 / 真加速 / AI 闭环产品化）
-- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D025）
+- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D030）
 - `task_plan.md` / `findings.md` / `progress.md` —— 执行工作记忆、实测发现与执行日志
 
 ## 仓库结构
@@ -155,7 +155,7 @@ def isum(a, b):             # 整数累加器（输入必须是 int64 数组）
 ```text
 keel/
 ├── python/src/keel/     # CLI、策略、沙箱、runner、观察、优化器/内核/守卫/缓存/验证、建议引擎(advice)、证据与验收、Agent 诊断/PR/auto、记录与报告
-├── tests/               # 标准库 unittest（124 条：单元 + 集成 + 证据流 + Agent 闭环 + M5 build/CLI/patterns + fixtures）
+├── tests/               # 标准库 unittest（196 条：单元 + 集成 + 证据流 + Agent 闭环 + M5 build/CLI/patterns + M6 字节码 JIT/优化 + fixtures）
 ├── examples/            # hello_hotloop.py、infinite_loop.py
 ├── runtime/             # Go daemon 占位（M2 评估后不抽离，见 D016）
 ├── skills/              # 编码 Agent 入口说明书 keel/SKILL.md（M4）
@@ -164,7 +164,7 @@ keel/
 
 ## 下一步
 
-M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6-P0 字节码特化最小闭环完成（v0.9.0：纯 Python list 循环自动特化为 `bytecode-c` 内核，守卫失败回退，报告给出不加速类别）。下一步为 M6-P1（S5 控制流扩展、S6 IR 优化 pass），见 [docs/PLAN_M6.md](docs/PLAN_M6.md) 与 [docs/DECISIONS.md](docs/DECISIONS.md)。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
+M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6-P0 字节码特化最小闭环完成（v0.9.0）；M6-P1 完成（v0.10.0：S5 控制流扩展 + Python 3.14 操作码兼容、S6 IR 优化 pass），见 [docs/PLAN_M6.md](docs/PLAN_M6.md) 与 [docs/DECISIONS.md](docs/DECISIONS.md)。下一步为 M6-P2（S7 容器特化与数据布局、S8 向量化/并行、S9 AI 字节码优化闭环、S10 回归门禁）。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
 
 ## License
 
