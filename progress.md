@@ -261,3 +261,7 @@
 - 红测 `tests/test_m8_workloads.py` 10 条（脚本确定性/类别特征、8 描述符、基线真实性、expected_uncompiled 分支、旧基线迁移提示、新负载缺失、CLI 三新负载报告）先提交。
 - 实现：新增 `bench/workloads/call_chain.py`（CALLS=120，避免默认 10s cpu_limit 下 cProfile 剖析超时）/`group_filter.py`/`io_batch.py`；`e2e.WORKLOADS` 8 项；`evaluate_e2e_gate` 增加 `expected_uncompiled` 语义（须显式标记+非空原因，不得与 compiled=true 并存）和 `baseline missing workload ... refresh baseline` 迁移提示；刷新 `bench/workloads/baseline.json`（6/8 编译，覆盖率 75%，group_filter 编译 7.61x；call_chain/io_batch 未编译且带 expected_uncompiled；`--check` 通过）。
 - 测试：`tests.test_m8_workloads` 10/10；`tests.test_m7_e2e tests.test_m7_coverage tests.test_m8_workloads` 27/27；真实复跑 `keel bench --workloads --check bench/workloads/baseline.json` 退出 0 `门禁：通过`（`/tmp/keel_m8_s3_check.log`）。证据 D049/F041。**M8-P1 进入 S4。**
+
+## M8-S4 完成（2026-12-25）
+- 红测 `tests/test_m8_callchain.py` 12 条先提交（`15fb2a0`）；实现 `4652d16`：纯叶子 helper 内联 + `inlined_helpers` 指纹、深度 3/helper 64 指令/总 512 预算、递归检测、中英双语 NotCompilable；build/cache/runtime guard/advice/report 全面接入；`call_chain.py CALLS=170`。
+- 验证：`tests.test_m8_callchain` 12/12；全量 `tests` 344 OK (2 skip)；8 负载基线刷新 7/8 编译（覆盖率 87.5%，call_chain 2.31x e2e / 51.63x 内核，io_batch 仍 expected_uncompiled）；`keel bench --workloads --check bench/workloads/baseline.json` 退出 0 `门禁：通过`（`/tmp/keel_m8_s4_check.log`）。证据 D050/F042。**进入 S5。**

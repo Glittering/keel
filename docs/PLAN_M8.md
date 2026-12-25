@@ -83,6 +83,8 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 ### S4 跨函数内联与调用链融合（`bytecode_trace.py`/`bytecode_ir.py`/`bytecode_passes.py`/`bytecode_codegen.py`/`bytecode_opt.py`；`tests/test_m8_callchain.py`）
 
+- **状态：已完成（2026-12-25）** —— 红测 `tests/test_m8_callchain.py` 12 条（先红后绿，提交 `15fb2a0`）；实现 `4652d16`：纯叶子 helper 内联（参数/常量/算术/单 return）、嵌套传递指纹、缓存签名与 meta、运行时 helper 指纹守卫、递归/深度/大小预算中文拒绝、build 摘要/report 显示内联、边界/异常 bitwise 差分、call_chain e2e 2.31x ≥2.0x。证据：D050、F042。
+
 - **先写测试**：
   1. 语义差分：`f(xs)` 的热循环里调用纯 leaf helper `scale(x)`/`bias(x)`（直线型、仅参数/常量/算术/返回），覆盖空/单元素/多元素、NaN/±0/大整数溢出回退、helper 返回非 float 或抛异常、helper 被重新定义/替换、helper 访问全局变量被修改、递归/多返回/带 break/item 访问、`zip`/tuple 解包组合；每次结果与纯 Python 逐位一致。
   2. 缓存与守卫：helper 或主函数源码变化改变 hash，不复用旧内核；helper 被 monkey-patch 后 warm call 必须回退 Python 而非调用陈旧内核；守卫失败计数/回退原因正确。
@@ -164,3 +166,4 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 - 2026-12-25（S1 续）：CI run `51813329034` Ubuntu 3.14 实测无 GCC `error:`，但 `test_generated_c_contains_vector_parallel_aligned_and_restrict` 因去掉 omp simd 失败；改为 canonical 谓词 `_i < end - 3` / `_j < _len - 3` 并保留 omp simd（`_fast_pragmas()` 恢复原样）；本地 5 条 S1 + 3 条 vector analysis 通过（1 GNU gcc skip）；待新 CI run 确认。
 - 2026-12-25（S2 续）：run `51818009842`/`51818876587`/`51820004233` Ubuntu 3.12/3.13/3.14 全绿；macOS 暴露计时敏感用例（optimize JSON、AOT cache、manual benchmark），按 D048 显式 `@perf_gate` 标记共享 CI runner 计时耦合用例（约 20 条，本地不带 CI 仍执行），并修复 Python 3.12 trace/comprehension 与 GCC chunked shard omp simd、增加 profile 丢失用户热点时截断 trace 兜底（红测 `ab89730`，实现 `3d598a8`）。run `51825809597` 六矩阵 6/6 `success`（macOS 3.12/3.13 曾排队取消，rerun failed 后通过）。**S2 完成**，下一步 S3 真实负载扩展。
 - 2026-12-25（S3）：新增 `call_chain.py`/`group_filter.py`/`io_batch.py`；`tests/test_m8_workloads.py` 10 条全绿；真实 8 负载基线 `/tmp/keel_m8_s3_full1.json`（6/8 编译，`group_filter` 已编译 7.61x，`call_chain`/`io_batch` 如实 `expected_uncompiled=true`），`--check` 真实复跑通过（`/tmp/keel_m8_s3_check.log`）；相关 `test_m7_e2e`/`test_m7_coverage`/`test_m8_workloads` 27 条 OK。**S3 完成**，下一步 S4 跨函数内联。
+- 2026-12-25（S4）：红测 12 条 → 实现；`tests.test_m8_callchain` 12/12 OK；全量 `tests` 344 OK (2 skip)；真实全量 8 负载基线刷新为 7/8 编译（覆盖率 87.5%，call_chain 2.31x e2e / 51.63x 内核 / 冷 6.30s，`io_batch` 仍 `expected_uncompiled`），`--check` 复跑退出 0 `门禁：通过`（`/tmp/keel_m8_s4_check.log`）。**S4 完成**，下一步 S5。

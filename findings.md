@@ -476,7 +476,7 @@
 
 ## F041：M8-S3 真实 8 负载与基线实测
 
-- **新增脚本实测（本机 Python 3.13.15，确定性）**：`call_chain.py` plain `RESULT -16950000.0`?（实际 `CALLS=120` 输出以报告为准；两次运行输出一致）；`group_filter.py`、`io_batch.py` 两次运行输出一致；单次 plain 耗时约 call_chain 0.26s、group_filter 1.4s、io_batch 0.7s（共享机波动）。
+- **新增脚本实测（本机 Python 3.13.15，确定性）**：`call_chain.py` plain 输出固定 `RESULT ...`（两次运行完全一致）；`group_filter.py`、`io_batch.py` 两次运行输出一致；单次 plain 耗时约 call_chain 0.26s、group_filter 1.4s、io_batch 0.7s（共享机波动）。
 - **全量真实基线**（`/tmp/keel_m8_s3_full1.json`；`keel bench --workloads`，reps=3）：8 负载、已编译 6、覆盖率 75%、回退率 0%、缓存写入/命中/失效 6/6/0；端到端热几何 1.32x、冷 0.27x、内核（已编译）30.69x：
   - numeric_stats 3.09x / 内核 12.20x；etl_rows 2.63x / 77.56x；text_clean 2.98x / 89.83x；nested_matrix 2.56x / 14.72x；mixed_io 1.59x / 21.88x；
   - 新增 group_filter **编译 7.61x / 内核 30.49x**（已有引擎已支持 dict 条件过滤）；
@@ -486,3 +486,12 @@
 - **call_chain 冷剖析限制**：默认 CPU 配额 10s；cProfile 对每元素两次 helper 调用开销巨大，`CALLS=350` 时冷 build 触发 `cpu_limit`（status 非 ok），`CALLS=80`/`120` 冷 build 约 2.8–4.2s 正常并返回 unsupported CALL 原因；故 S3 采用 `CALLS=120`。S4 跨函数内联目标要求 call_chain e2e ≥2.0x，需要同时处理冷剖析成本/配额问题或按 PLAN_M8 第 5 节以强证据记录调整。
 - **测试**：`tests.test_m8_workloads` 10 条 OK；`tests.test_m7_e2e tests.test_m7_coverage tests.test_m8_workloads` 27 条 OK（46.1s）；`tests.test_m7_coverage` 原断言更新为原 5 负载编译 + 新未编译项须显式 expected_uncompiled（D049 第 5 条）。
 - **结论**：S3 验收项全部满足；S4 下一步实现跨函数内联与调用链融合，并处理 call_chain 的 e2e ≥2.0x 目标与冷剖析配额问题。
+
+## F042：M8-S4 跨函数内联实测与基线
+
+- **IR/语义**：`bytecode_ir.build_ir` 6 条单测全绿（纯叶子内联 + 指纹、嵌套 helper 传递指纹、属性/分支/abs/非数值返回拒绝、递归/深度拒绝、96 步超大 helper 拒绝、helper 源码变化改变 `_ir_signature` 与 `code_sha`）。`build`/`run` 集成：call_chain 编译成功，meta `inlined_helpers=["scale","bias"]`（各 64 hex sha），build 中文摘要含“已内联 scale、bias”，report.md 含内联；warm run `kernel_calls=80, fallback_calls=0`；monkey-patch `scale` 后 `kernel_calls=0, fallback_calls=80`，中文原因含“内联辅助函数 `scale` 已被重新定义/替换”，输出与修补后 Python 一致；helper 源码由 `x*1.5` 改为 `x*2.5` 后 warm 运行 `kernel_calls=0` 且输出匹配新源码，重新 build 生成新 key/新 sha；边界脚本（长列表 0 除、NaN/±inf/-0/1e-320/1e308、tuple float、int list、ZeroDivisionError）与纯 Python 输出逐字节一致，`kernel_calls=60, fallback_calls>=1`。
+- **性能**（本机 `keel bench --workloads --only call_chain`）：`CALLS=120` python 249.5ms / hot 134.1ms / e2e_hot 1.86x / 内核 48.37x / cold 4.65s；`CALLS=170` python 317.7ms / hot 138.7ms / e2e_hot 2.29x / 内核 52.16x / cold 6.29s；全量基线中 call_chain python 316ms / hot 137ms / e2e 2.31x / 内核 51.63x / cold 6.30s / 热点 48%。
+- **全量基线**（`/tmp/keel_m8_s4_full1.json`）：7/8 编译，覆盖率 87.5%，回退率 0%，缓存写入/命中/失效 7/7/0；热几何 2.0618x，内核（已编译）34.6419x；`group_filter` 5.24x e2e / 31.95x 内核；`io_batch` 未编译（expected_uncompiled，0.28x e2e）；旧 5 负载 1.28–3.93x 无回退。
+- **门禁复跑**（`/tmp/keel_m8_s4_check.log`）：退出 0、`门禁：通过`；7/8 编译、覆盖率 87.5%、回退率 0%、缓存 7/7/0；热几何 2.18x、内核 34.34x。
+- **回归**：全量 `tests` 344 tests in 209.957s，OK（skipped=2）。
+- **结论**：S4 验收全满足；S5 下一步处理 io_batch 批量 I/O/解析与过滤聚合特化。

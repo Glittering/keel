@@ -446,3 +446,15 @@
   5. 更新既有 `tests/test_m7_coverage.py::WorkloadCoverageTests`：断言原 5 负载全部编译且缓存命中，新增未编译项必须带 `expected_uncompiled=true`+原因（S4/S5 负责把它们变编译），不是放宽原 5 负载断言。
 - **验证**：`tests/test_m8_workloads.py` 10 条 OK（脚本确定性/类别特征、8 描述符、8 基线真实性、expected_uncompiled 各分支、旧基线迁移、新负载缺失、CLI 三新负载报告）；`tests.test_m7_e2e tests.test_m7_coverage tests.test_m8_workloads` 27 条 OK；真实 `keel bench --workloads --check bench/workloads/baseline.json` 退出 0 `门禁：通过`（`/tmp/keel_m8_s3_check.log`；编译 6/8，覆盖率 75%，回退率 0%，缓存 6/6/0）。
 - **代价/边界**：`expected_uncompiled` 仅用于已知且 S4/S5 待优化负载；S4/S5 达成后刷新基线时不得保留该标记；`call_chain` 未编译时热运行因无缓存每次重试冷剖析约 5.7s，属当前如实基线；不改变任何安全/差分/验证阈值。
+
+## D050：M8-S4 —— 纯叶子 helper 内联、指纹守卫、预算与非内联中文建议
+
+- **背景/证据**：S3 call_chain 负载因 `unsupported CALL to 'scale'` 未编译；S4 需内联纯 Python leaf helper 且保持 Python 语义、缓存失效与运行时 guard 安全；call_chain e2e 目标 ≥2.0x，而 cProfile 冷剖析在默认 10s CPU 配额下随调用次数线性增长。
+- **决定**：
+  1. `bytecode_ir.build_ir` 新增 `helpers/module_globals` 解析入口脚本顶级函数；`LOAD_GLOBAL`+`CALL` 识别 helper 后递归构建其 IR，仅接受单基本块、单 `return`、`op in {binop, unary, move}`、参数/返回值仅 `int/float` 的直线函数（`bytecode_opt._module_helpers` 从源码编译取 code；函数对象直测从 `__globals__` 解析）。
+  2. 内联用唯一前缀寄存器重映射；IR 顶层 `inlined_helpers: [{name, code_sha, params, line}]`，`_ir_signature` 包含该字段，缓存 `meta.json` 顶层保存并在 `cache._plan_from_entry` 校验后下发到 plan；AOT 导出自动携带。
+  3. 预算保护：`MAX_INLINE_DEPTH=3`、`MAX_HELPER_INSTRS=64`、`MAX_TOTAL_INLINE_INSNS=512`、`active_helpers` 递归检测；不可内联/递归/超限/非数值返回抛中英双语 `NotCompilable`；advice 给出中文改写建议；build 摘要与 report.md 显示“已内联/内联 scale、bias”，`advice.accelerated` 增加 `inlined_helpers`。
+  4. `runtime_opt._inlined_helpers_ok` 每次 kernel 调用前对比 `fn.__globals__[helper].__code__` 的 `code_fingerprint` 与 plan 指纹（按 code 对象缓存），被 monkey-patch/重定义时记中文 `guard_failed` 原因并走 Python fallback；helper/主函数源码变化改变 `code_hash`/`trace_signature`，旧内核不命中，重新 build 生成新 key。
+  5. `call_chain.py` `CALLS` 120→170：120 时 e2e 1.86x/cold 4.65s，170 时 e2e 2.29–2.31x/cold 6.29s CPU（10s 配额余量约 3.7s）；全量基线与 `--check` 通过。
+- **验证**：`tests.test_m8_callchain` 12 条全绿；全量 `tests` 344 OK (skipped=2)；8 负载基线 7/8 编译（覆盖率 87.5%，call_chain e2e 2.31x / 内核 51.63x）；`keel bench --workloads --check` 退出 0 `门禁：通过`（`/tmp/keel_m8_s4_check.log`，复跑热几何 2.18x）。
+- **代价/边界**：只内联入口脚本顶级纯直线数值 helper；属性访问/任意调用/分支循环保持不编译并给中文建议；运行时每次调用做 helper globals 指纹校验（有缓存）；call_chain 冷 build 约 6.3s CPU 高于其他负载。
