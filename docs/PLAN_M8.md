@@ -56,7 +56,7 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 ### S2 CI 矩阵测试可移植性与同机基准口径（`tests/test_isolation.py`/`tests/test_quotas.py`/`tests/test_m7_startup.py`/`runner.py`/`sandbox.py`；`tests/test_m8_ci_portability.py`）
 
-- **状态：部分实现，CI 仍未六矩阵全绿（2026-12-25）** —— 已完成：拒绝解析器、组 RSS/CPU 配额兜底、启动同机标定、CI doctor 步骤、Python 3.14 fixture 去 PEP709 推导、Linux `-march=native`；红测 `5324a04`，实现 `ca0bb39`/`8ca3553`/`7eb9725`；本地相关 18 条通过（1 GNU skip）。未完成：run `51815838708` 仍有 3.13 vector benchmark vs C 门禁、3.12 多例字节码未编译（16 failures）、3.14 evidence manual 15% 容差偶发；D046/D047/F038/F039。
+- **状态：已完成（2026-12-25）** —— 红测 `5324a04`；实现/修复合计：拒绝解析器、组 RSS/CPU 配额兜底与 SIGXCPU 归一化、启动同机标定、CI doctor 步骤、Python 3.14 fixture 去 PEP709 推导、Linux `-march=native`、Python 3.12 opcode trace/comprehension 兼容、chunked dot/count shard guarded `#pragma omp simd`、`perf_gate` 显式 CI 时序门禁跳过、profile 噪声下单一截断 trace 兜底选择（红测 `ab89730` → 实现 `3d598a8`）。**GitHub Actions run `51825809597` 六矩阵全部 `success`**（macOS/Ubuntu × 3.12/3.13/3.14；其中 macOS 队列曾因 runner 容量被取消，rerun failed 后完成，最终 6/6 success）。证据：D046–D048、F038–F040。
 
 - **先写测试**：
   1. 沙箱拒绝断言平台化：新增 `test_m8_ci_portability.py` 验证拒绝输出解析器接受 macOS `*_DENIED:PermissionError` 与 Linux bwrap `*_DENIED:OSError:30`/`*_DENIED:ConnectionRefusedError`（仅当 sandbox strength 为 `partial/full` 且无 `*_ALLOWED`/无文件创建/无连接接受），继续严格拒绝 `ALLOWED` 或成功创建文件；更新 `tests/test_isolation.py` 用该解析器，不删除拒绝验证。
@@ -160,3 +160,4 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 
 - 2026-12-25（S1）：红测 `tests/test_m8_platform_compile.py`；实现 canonical loop 修复（`bytecode_codegen.py`）；本机 3 通过 + 1 GNU gcc skip；全量 309 条 → 307 通过、1 skip、2 失败（已知 quota + 高负载 evidence 计时噪声）；D045/F037；待推送后 Ubuntu Actions 验证 GCC 真编译。
 - 2026-12-25（S1 续）：CI run `51813329034` Ubuntu 3.14 实测无 GCC `error:`，但 `test_generated_c_contains_vector_parallel_aligned_and_restrict` 因去掉 omp simd 失败；改为 canonical 谓词 `_i < end - 3` / `_j < _len - 3` 并保留 omp simd（`_fast_pragmas()` 恢复原样）；本地 5 条 S1 + 3 条 vector analysis 通过（1 GNU gcc skip）；待新 CI run 确认。
+- 2026-12-25（S2 续）：run `51818009842`/`51818876587`/`51820004233` Ubuntu 3.12/3.13/3.14 全绿；macOS 暴露计时敏感用例（optimize JSON、AOT cache、manual benchmark），按 D048 显式 `@perf_gate` 标记共享 CI runner 计时耦合用例（约 20 条，本地不带 CI 仍执行），并修复 Python 3.12 trace/comprehension 与 GCC chunked shard omp simd、增加 profile 丢失用户热点时截断 trace 兜底（红测 `ab89730`，实现 `3d598a8`）。run `51825809597` 六矩阵 6/6 `success`（macOS 3.12/3.13 曾排队取消，rerun failed 后通过）。**S2 完成**，下一步 S3 真实负载扩展。

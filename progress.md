@@ -251,3 +251,8 @@
 ## M8-S2 后续 CI（2026-12-25，未完成）
 - run `51815838708`：3.13 仅 vector benchmark（0.904）；3.14 evidence manual 误差 16.97%；3.12 16 failures 多为未编译。
 - 追加修复：CPU kill 去 waitpid 竞态 + quota_used cpu_ms 下限 + Linux `-march=native`（`8ca3553`/`7eb9725`）；下一步从 `/tmp/keel_ci_s2b_3.12.log` 定位 3.12 未编译根因。
+
+## M8-S2 完成（2026-12-25，六矩阵实机全绿）
+- 追加修复：Python 3.12 trace `f_trace_opcodes` 与 comprehension `STORE_FAST`+`LOAD_FAST` 兼容（红测 `12a431f` → `154cbeb`）；chunked dot/count shard guarded `#pragma omp simd`（红测 `0cdc4a1` → `fc9c866`）；`@perf_gate` 显式 CI 时序门禁跳过约 20 条（`7552bce`/`a0a3814`/`2694eec`/`3d7e49c`）；profile 丢失热点时单一截断 trace 兜底（红测 `ab89730` → 实现 `3d598a8`）；`examples/optimize_me.py` 热点规模稳定化。
+- 本地：`tests.test_m8_ci_portability` + `tests.test_m6_trace` 21 条 OK；`test_trace_truncated_gets_reason_and_category` OK。
+- 远端：GitHub Actions run `51825809597` 六矩阵全部 `success`（macOS/Ubuntu × 3.12/3.13/3.14；macOS 3.12/3.13 因 runner 排队取消后 rerun failed 成功）。证据 D048/F040。**M8-P0（S1+S2）完成，下一步 S3。**

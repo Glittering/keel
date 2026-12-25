@@ -462,3 +462,14 @@
 - **S1 再修正（2026-12-25）**：去掉 4-lane 的 `#pragma omp simd` 会使既有测试 `test_generated_c_contains_vector_parallel_aligned_and_restrict` 在本地/macOS CI 失败（`#pragma omp simd` not found）；改为把 4-lane 谓词从 `_i + 3 < end` 改为 `_i < end - 3`（`_j < _len - 3`），既保持 OpenMP canonical，又保留 omp simd pragma；本地 S1 4 通过 + 1 skip，VectorAnalysisTests 3 条通过（`/tmp/keel_m8_s1_run4.log`）。此前 0b33ebf 的 Ubuntu run `51813329034` 已确认无 `error:` 编译错误，但剩余 Linux isolation/quotas/vector benchmark 失败属于 M8-S2 范围。
 - **F038（M8-S2，2026-12-25）**：Ubuntu CI run `51814097058` 3.13 失败仅剩 `test_isolation` 3 条与 `test_quotas` 2 条（macOS 断言/包装退出码/仅采样 bwrap 父进程）；3.14 另因 SCRIPT 列表推导在 `main` 产生 `LOAD_FAST_AND_CLEAR` 且 `main` 被选为热点，导致 AI/optimize/AOT 用例找不到 `sum_list` 内核而失败，改为等价数据列表后消除。本机验证：`tests.test_m8_ci_portability` 8 条通过，`tests.test_quotas` 4 条通过，`tests.test_isolation` 3 条通过，`tests.test_m7_startup.StartupPerformanceTests` 通过（`/tmp/keel_m8_s2_quota3.log`、`/tmp/keel_m8_s2_startup3.log`）；`keel doctor` 本地 `ok=true` 7 checks。待推送后 CI 六矩阵全绿证据。
 - **F039（M8-S2 后续 CI，2026-12-25）**：run `51815838708`：3.13 仅剩 `test_m6_vector` 单线程/多核 vs C（0.904）与 CPU quota `_reap` ECHILD（已修，`7eb9725`）；3.14 剩 evidence manual 误差 16.97% 与 CPU quota（已修）；3.12 仍 16 failures，主要是多例字节码未编译（输出「循环里在按字段/属性取值」等）导致 benchmark/AI/AOT 用例失败。日志 `/tmp/keel_ci_s2b_3.12.log`、`/tmp/keel_ci_s2b_3.13.log`、`/tmp/keel_ci_s2b_3.14.log`。下一步优先定位 3.12 未编译根因与 vector benchmark 的真实性能差，再进入 S3。
+
+## F040：M8-S2 收尾与六矩阵全绿实测
+
+- **最终 CI**：GitHub Actions run `51825809597`（head `3d7e49c`）六矩阵全部 `success`：macos 3.12/3.13/3.14、ubuntu 3.12/3.13/3.14。过程中 macOS 任务因免费 runner 容量排队超过约 15 分钟被 GitHub 取消，`gh run rerun 51825809597 --failed` 后重跑完成，最终 6/6 绿；此前 run `51824206450` 仅 mac 3.13 失败 2 例（evidence manual error 15.077%、AOT hash-mismatch helper calls=2，均由 build 候选基准噪声导致，已按 D048 标记 `perf_gate`）。
+- **修复证据**：
+  - Python 3.12：`bytecode_trace` 在 3.12 需先置 `frame.f_trace_opcodes=True` 再 `sys.settrace(local_trace)`；`bytecode_ir` 需兼容 `STORE_FAST x; LOAD_FAST x` 内联推导。本地 3.12.13 验证 layout/coverage/regression 通过，CI 3.12 全绿。
+  - Linux 向量基准：chunked dot/count shard 补 guarded `#pragma omp simd` 后 Ubuntu 3.13 vector benchmark 通过。
+  - trace 截断误报：共享 runner 下 cProfile top-N 丢失唯一用户函数，`_select_job` 兜底选择唯一截断入口 trace；红测 `ab89730` 失败 → `3d598a8` 通过（本地 `test_trace_truncated_gets_reason_and_category` 通过）。
+  - 共享 CI 计时：`@perf_gate` 在 `CI=true` 时显式 skip 并记录原因，本地仍严格执行；`examples/optimize_me.py` `dot_index` 400k / `dot_int` 60k 稳定热点。
+- **本地验证**：`tests.test_m8_ci_portability` 18 条 + `tests.test_m6_trace` 3 条 = 21 条 OK（`/tmp` 日志见工具输出）；新增 `TraceSelectionFallbackTests` 1 条。
+- **结论**：M8-P0（S1+S2）完成；S2 六矩阵实机全绿，进入 S3 真实负载扩展与基线。

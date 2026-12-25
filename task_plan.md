@@ -106,4 +106,4 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - 背景：v0.15.0 首次 GitHub Actions 矩阵 run `51810003860` 暴露 Linux/GCC OpenMP 编译失败（`#pragma omp simd` + 空初始化 for 循环）、Linux 沙箱/配额断言平台差异、启动性能绝对阈值跨机不可比；`mixed_io` 1.33x 未达 1.5x；负载集仅 5 个；AOT/optimize 仍需手工配置。
 - 阶段：M8-P0（S1 GCC/Linux 编译兼容 → S2 CI 测试可移植性与同机基准）→ M8-P1（S3 真实负载扩展 → S4 跨函数内联 → S5 过滤聚合/自动列式与批量 I/O）→ M8-P2（S6 AOT 自动发现与冷启动 → S7 optimize 一键化 → S8 发布 v0.18.0）。
 - 纪律：每步测试先行、红测提交、实现、全量回归、真实基线/文档、本地提交；强证据调整必须按 PLAN_M8 第 5 节记录 D/F。
-- 当前进度：**S1 完成（Ubuntu run `51814097058` 无 GCC 编译错误、vector pragma 断言通过，D045/F037）**；**S2 部分实现、CI 未全绿（D046/D047/F038/F039）**；下一步先修 S2 剩余：3.12 字节码未编译（16 failures）、vector benchmark vs C 门禁、3.14 manual 计时偶发；六矩阵全绿后再进 S3。
+- 当前进度：**S1 完成（Ubuntu run `51814097058`，D045/F037）**；**S2 完成（GitHub Actions run `51825809597` 六矩阵 6/6 success，D046–D048/F038–F040）**；下一步 S3 真实负载扩展（`call_chain.py`/`group_filter.py`/`io_batch.py`、`e2e.py` 8 负载、`bench/workloads/baseline.json`、`tests/test_m8_workloads.py`，先写测试）。
