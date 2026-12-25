@@ -3,7 +3,7 @@
 M5 surface (what a normal user sees):
 
     keel run <script.py>      # run in sandbox, auto-accelerate, 4-line summary
-    keel build <script.py>    # analyze + precompile + plain-language report
+    keel build <script.py>    # analyze + precompile + plain-language report (+ --fix AI loop)
     keel internal ...         # AI / acceptance pipeline (manifest, evidence, agent)
 
 Legacy top-level `manifest` / `evidence` / `agent` still work (argv is rewritten
@@ -24,7 +24,7 @@ from .policy import Policy
 from .report import render_build_summary
 from .runner import run_script
 
-STAGE = "M5-P1 (speed) — complete (v0.7.0); next: P2 AI fix loop"
+STAGE = "M5-P2 (AI fix loop) — complete (v0.8.0)"
 INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
 
 DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "PLAN_M5.md", "DECISIONS.md"]
@@ -113,6 +113,33 @@ def cmd_build(args: argparse.Namespace) -> int:
         render_build_summary(result.record, report_path=report_path, record_path=records_path)
     )
     sys.stdout.flush()
+    if getattr(args, "fix", False) or getattr(args, "agent_cmd", None):
+        from . import fixer
+
+        workspace = Path.cwd().resolve()
+        script_path = Path(args.script)
+        if not script_path.is_absolute():
+            script_path = workspace / script_path
+        tests = args.tests or fixer.default_tests(workspace, script_path.resolve())
+        fix = fixer.run_fix(
+            result.record,
+            script=args.script,
+            report_path=report_path,
+            out_dir=report_path.parent,
+            agent_cmd=args.agent_cmd,
+            auto=bool(getattr(args, "auto", False)),
+            tests=tests,
+        )
+        fixer.append_report_section(report_path, fix)
+        (report_path.parent / "fix.json").write_text(
+            json.dumps(fix, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        print(fixer.render_fix_summary(fix))
+        sys.stdout.flush()
+        if fix.get("status") == "prompt_ready":
+            return 0 if result.record.get("status") == "ok" else 1
+        if not fixer.is_accepted(fix):
+            return 1
     return 0 if result.record.get("status") == "ok" else 1
 
 
@@ -346,6 +373,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="analyze hotspots, precompile kernels and write a plain-language report",
     )
     p_build.add_argument("script", help="Python entry script")
+    p_build.add_argument(
+        "--fix",
+        action="store_true",
+        help="also prepare an AI fix prompt; with --agent-cmd run it and route the proposal",
+    )
+    p_build.add_argument(
+        "--agent-cmd",
+        help="external coding-agent command that returns a proposal JSON (implies --fix)",
+    )
+    p_build.add_argument(
+        "--auto",
+        action="store_true",
+        help="with --fix: auto-merge low-risk whitelisted proposals that pass evidence",
+    )
+    p_build.add_argument(
+        "--tests", help="existing tests directory (default: workspace/tests or <script_dir>/tests)"
+    )
     _add_quota_args(p_build)
     p_build.set_defaults(func=cmd_build)
 

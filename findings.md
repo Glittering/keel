@@ -201,3 +201,10 @@
 - 热启动（`examples/hello_hotloop.py`，`keel run` 3 次中位数）：冷（空缓存，cProfile）719.4 ms → 热（缓存命中，跳过 cProfile）126.6 ms（17.6%，验收 <50% 通过）；热运行 `profile.skipped=true`、`hotspot_source=cached plan`、`optimization.status=applied`、加速比仍 ~105x。
 - 已知边界：一次 build 只编译一个热点（其余可编译热点给 `not_selected`）；int64 乘法回绕遵循 numpy（不触发回退），加法溢出触发回退；混合 int/float 累加器不支持。
 - 全量测试：124 条 → 123 通过（唯一失败 `test_cpu_quota_kills_and_marks_cpu_limit` 为本机 `RLIMIT_CPU` 不生效的环境限制）。
+
+## F019：M5-P2 —— `keel build --fix` 闭环实测
+
+- 提示词（`<out>/agent/prompt.md`）：包含 `## Diagnosis`、体检建议（加速/没加速）、`keel.m4.proposal.v1` 示例与硬性约束、SKILL 路径与 6 个 `KEEL_FIX_*` 环境变量；`keel build examples/optimize_me.py --fix`（无 agent-cmd）→ 终端打印「AI 修复：未执行」+ 提示词/SKILL 路径，`report.md` 追加 `## AI 建议（未执行）`，工作区源码零改动。
+- 桩 Agent 命令（复制固定提案到 `KEEL_FIX_OUT`，或把提案打到 stdout）跑 `build --fix`：`status=pr_ready`，`<out>/agent/` 下生成 `agent.json`/`evidence.json`/`pr.json`/`pr.md`/`audit.jsonl`/`test-manifest.json`，`report.md` 出现 `## AI 建议（已通过证据）` 且含分支、`pr.md` 路径与回滚方法；`--auto` + `local-annotation` 合并成功（`status=merged`，记录 `git revert -m 1 <merge_commit>` 回滚命令）。
+- 拒绝路径：提案同时改 `tests/test_sample.py` → `status=rejected`（原因含 test protection），不建分支、工作区干净；外部命令 exit 3 → `agent_failed`；命令无输出提案 → `rejected`（未产出提案）；报告均写 `## AI 建议（被拒绝：原因）`。
+- 测试：`tests/test_m5_fix.py` 7 条全通过；全量 131 条 → 130 通过（唯一失败仍为本机 `RLIMIT_CPU` 不生效的 `test_cpu_quota_kills_and_marks_cpu_limit`）。

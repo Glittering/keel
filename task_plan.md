@@ -82,4 +82,4 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - P1 真加速（v0.7.0）：待实施（索引循环、多累加器、更多表达式、int64 溢出回退；缓存命中免 profile；`examples/optimize_me.py`）。
 - P2 AI 闭环产品化（v0.8.0）：待实施（`keel build --fix --agent-cmd ...` 走 M4 提案/证据/PR）。
 - **P1 真加速（v0.7.0）：完成** —— [x] 模式扩展：索引循环（`range(len(a))` / `n = len(a); range(n)`）、多累加器（元组返回）、`abs/max/min/条件表达式`、min/max 归约（`if x > m: m = x`、`m = max(m, x)`）、int64 整数归约（溢出回退）；[x] 缓存命中免 profile（`keel run` 冷 719ms → 热 127ms）；[x] 建议引擎扩展（`not_selected`、int64 文案）；[x] `examples/optimize_me.py`；[x] 测试 124 条（123 通过，环境限制 1 条）；[x] 版本 0.7.0 发布 PyPI/GitHub。
-- P2 AI 闭环产品化（v0.8.0）：待实施。
+- **P2 AI 闭环产品化（v0.8.0）：完成** —— [x] `fixer.py` + `keel build --fix [--agent-cmd ...] [--auto] [--tests ...]`；[x] `<out>/agent/prompt.md` 提示词 + `KEEL_FIX_*` 环境变量契约（提案可写文件或 stdout）；[x] 提案走 M4 validate/worktree/证据/PR/auto/audit；[x] 报告追加 `## AI 建议（未执行 / 已通过证据 / 被拒绝：原因）` + `<out>/fix.json`；[x] `tests/test_m5_fix.py` 7 条；[x] 全量 131 条（130 通过，环境限制 1 条）；[x] 版本 0.8.0 构建/发布。

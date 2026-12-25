@@ -4,7 +4,7 @@
 
 写的时候是普通 Python；`keel build` 摸底并预编译，`keel run` 直接跑（自动命中内核）；不符合条件的自动退回纯 Python，结果永远一致。
 
-**状态（2026-12-25）：M5-P1 完成（v0.7.0）** —— 主命令只有两条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）与 `keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）。可自动编译的写法已扩展到索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力仍保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 三阶段计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
+**状态（2026-12-25）：M5 三阶段全部完成（v0.8.0）** —— 主命令仍只有两条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）与 `keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）。`keel build <script> --fix` 会生成给外部编码 Agent 的现成提示词；加 `--agent-cmd "<命令>"` 即把 Agent 提案送进「校验 → 隔离分支 → 证据 → PR/白名单合并」闭环（Keel 自身不联网、不内置模型）；`--auto` 仅对白名单低风险改动自动合并并记录回滚。可自动编译的写法覆盖索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
 
 ---
 
@@ -65,7 +65,7 @@
    - 授权后：白名单内的低风险改动才自动合
 ```
 
-## 快速开始（M5-P0）
+## 快速开始（v0.8.0）
 
 ```sh
 python3.13 -m venv .venv
@@ -82,7 +82,14 @@ cat .keel-out/report.md     # 固定两栏：## 已加速 / ## 没加速（原�
 # 3) 超时配额：墙钟 1.2s 到点被杀，exit 137，status timeout
 .venv/bin/keel run examples/infinite_loop.py --out .keel-out --wall-ms 1200
 
-# 4) AI / 验收流水线（普通人一般不用；旧写法 keel evidence/manifest/agent 仍兼容）
+# 4) 让 AI 接手没加速的热点（可选）：先生成提示词；接入任意编码 Agent 后自动校验 + 出 PR
+.venv/bin/keel build examples/optimize_me.py --out .keel-out --fix
+.venv/bin/keel build examples/optimize_me.py --out .keel-out --fix --agent-cmd "<你的编码 Agent 命令>"
+#    外部命令从环境变量读取：KEEL_FIX_PROMPT（提示词）/ KEEL_FIX_OUT（提案 JSON 写入路径）/ KEEL_FIX_REPORT / KEEL_FIX_SKILL
+#    加 --auto 只对白名单低风险改动（local-annotation / loop-invariant-hoist / pure-specialization-marker）自动合并并给回滚命令
+#    没给 --agent-cmd 时只写 .keel-out/agent/prompt.md，不改工作区任何文件
+
+# 5) AI / 验收流水线（普通人一般不用；旧写法 keel evidence/manifest/agent 仍兼容）
 .venv/bin/keel internal manifest tests --out .keel-test-manifest.json
 .venv/bin/keel internal evidence examples/hello_hotloop.py --tests tests --out .keel-out
 .venv/bin/keel internal agent examples/hello_hotloop.py --out .keel-out/agent
@@ -157,7 +164,7 @@ keel/
 
 ## 下一步
 
-M0–M4 已完成；M5-P0（体验收口：`keel build`、人话报告、命令收敛）完成于 v0.6.0，M5-P1（真加速：索引循环/多累加器/表达式/min-max/整数内核 + 缓存命中免 profile）完成于 v0.7.0。M5-P0（v0.6.0）与 P1（v0.7.0）已完成；接下来 P2：`keel build --fix` 接外部编码 Agent 自动改代码并走证据/PR（见 [docs/PLAN_M5.md](docs/PLAN_M5.md)）。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
+M0–M4 已完成；M5 三阶段全部完成：P0 体验收口（v0.6.0）、P1 真加速（v0.7.0）、P2 AI 闭环产品化（v0.8.0：`keel build --fix [--agent-cmd ...] [--auto]`）。下一步方向见 [docs/PLAN_M5.md](docs/PLAN_M5.md) 与 [docs/DECISIONS.md](docs/DECISIONS.md)。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
 
 ## License
 

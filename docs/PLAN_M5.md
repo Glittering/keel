@@ -1,6 +1,6 @@
 # Keel M5 规划：从「Agent 验收工具」到「一键加速器」
 
-> 状态：**P0 完成（v0.6.0）、P1 完成（v0.7.0，2026-12-25）；P2 待实施**。执行时每完成一步勾选。
+> 状态：**P0 完成（v0.6.0）、P1 完成（v0.7.0）、P2 完成（v0.8.0，2026-12-25）**。执行时每完成一步勾选。
 > 上游：`docs/VISION.md`（定位不变）、`docs/PLAN.md`（M0–M4 已完成）、`docs/DECISIONS.md`。
 > 本阶段要解决的用户原话：「现在的 keel 不是太好用……最简单的，不应该是用 keel run，或者 build 一下，
 > 然后 ai 就把代码给改好了，能够加速，能够用 C 等编译的地方都给处理好了。如果有些因为代码写的问题
@@ -128,18 +128,18 @@ keel build app.py    # 体检 + 预编译：分析热点 → 生成/验证 C 内
 
 ### 步骤
 
-1. **`keel build --fix`**（`cli.py` + 新 `python/src/keel/fixer.py`）
-   - `--agent-cmd "<外部 Agent 命令>"`：把诊断（`diagnosis.md` + 提案 schema 说明，复用 `skills/keel/SKILL.md`）
+1. [x] **`keel build --fix`**（`cli.py` + 新 `python/src/keel/fixer.py`）
+   - [x] `--agent-cmd "<外部 Agent 命令>"`：把诊断（`diagnosis.md` + 提案 schema 说明，复用 `skills/keel/SKILL.md`）
      交给该命令，回收 `keel.m4.proposal.v1` 提案 JSON；
-   - Keel 自身零网络、无内嵌 LLM；未给 `--agent-cmd` 时只打印「给 Agent 的现成提示词 + SKILL 路径」，不改任何文件；
-   - 回收的提案走既有 M4 管线：validate → `git worktree` 隔离应用 → 证据（测试保护 + 差分/fuzz + 基准）→
+   - [x] Keel 自身零网络、无内嵌 LLM；未给 `--agent-cmd` 时只打印「给 Agent 的现成提示词 + SKILL 路径」，不改任何文件；
+   - [x] 回收的提案走既有 M4 管线：validate → `git worktree` 隔离应用 → 证据（测试保护 + 差分/fuzz + 基准）→
      默认 `pr`；`--auto` 时白名单低风险才合并并记录回滚；所有事件进 `audit.jsonl`。
-   - 结果并入体检报告：`## AI 建议（已通过证据）` / `## AI 建议（被拒绝：原因）`，附 `pr.md` 路径与回滚命令。
-2. **安全边界不变**：改已有测试/测试清单/策略/越界路径 → 拒绝；证据非 `pass` 不落 PR；脏工作区拒绝。
-3. **测试与验收**（`tests/test_m5_fix.py`）
-   - 用桩 agent 命令（本地脚本输出固定提案）跑通 `build --fix` → `pr_ready`，生成 `pr.json`/`pr.md`；
-   - 拒绝路径：提案改测试、证据失败、越界变换 → 报告写拒绝原因，不产生分支/合并；
-   - 无 `--agent-cmd` → 零改动（`git status` 干净）。
+   - [x] 结果并入体检报告：`## AI 建议（已通过证据）` / `## AI 建议（被拒绝：原因）`，附 `pr.md` 路径与回滚命令。
+2. [x] **安全边界不变**：改已有测试/测试清单/策略/越界路径 → 拒绝；证据非 `pass` 不落 PR；脏工作区拒绝。
+3. [x] **测试与验收**（`tests/test_m5_fix.py`）
+   - [x] 用桩 agent 命令（本地脚本输出固定提案）跑通 `build --fix` → `pr_ready`，生成 `pr.json`/`pr.md`；
+   - [x] 拒绝路径：提案改测试、证据失败、越界变换 → 报告写拒绝原因，不产生分支/合并；
+   - [x] 无 `--agent-cmd` → 零改动（`git status` 干净）。
 
 ---
 
@@ -163,3 +163,11 @@ keel build app.py    # 体检 + 预编译：分析热点 → 生成/验证 C 内
 | 建议引擎给出的代码不正确 | `after` 必须过 `ast.parse`，并配对应模式的单元测试；只做规则内确定性变换 |
 | `--fix` 依赖的外部 Agent 质量参差 | Keel 只做验证/隔离/PR；证据不过一律拒绝，报告写明原因 |
 | 报告改版破坏现有测试断言 | 保留旧字段与旧小节标题，新增小节；测试改为面向结构化 `advice` 字段断言 |
+
+
+**P2 实施/验收记录（2026-12-25，v0.8.0）**：
+- 接口：`keel build <script> --fix [--agent-cmd "<命令>"] [--auto] [--tests DIR]`；新模块 `fixer.py`（schema `keel.m5.fix.v1`）写出 `agent/prompt.md`（诊断 + 体检建议 + 提案 schema + 硬性约束 + SKILL 路径）并把路径通过环境变量交给外部命令：`KEEL_FIX_PROMPT` / `KEEL_FIX_OUT`（提案写入路径）/ `KEEL_FIX_REPORT` / `KEEL_FIX_SKILL` / `KEEL_FIX_SCRIPT` / `KEEL_FIX_WORKSPACE`；提案也可直接从 stdout 的 JSON 回收；
+- 未给 `--agent-cmd`：`status=prompt_ready`，只写提示词到 `<out>/agent/prompt.md`，终端与报告追加 `## AI 建议（未执行）`，工作区零改动；
+- 给出 `--agent-cmd`：回收提案 → `agent.run_agent(mode="pr"|"auto", proposal=...)` 走 M4 管线（validate → worktree → 证据 → PR/白名单合并 → audit.jsonl）；通过时 `pr_ready`/`merged`/`fallback_pr`，报告写 `## AI 建议（已通过证据）`（摘要/改动/证据 bundle/分支/PR 路径/回滚命令）；失败/拒绝（改测试、越界、脏工作区、证据不过、命令失败、无提案）写 `## AI 建议（被拒绝：原因）` 且不建分支、不合并；结果同时落 `<out>/fix.json`；CLI 退出码：build 失败或修复被拒绝/失败 → 1，prompt_ready 且 build 成功 → 0；
+- 验收：`tests/test_m5_fix.py` 7 条全通过（PR 路径、stdout 提案、prompt-only 零改动、改测试拒绝、命令失败、无提案、`--auto` 白名单合并 + `git revert -m 1` 回滚）；手工 `keel build examples/optimize_me.py --fix`（无 agent-cmd）→ 提示词与报告小节正常、`git status` 仅本次代码改动；
+- 全量测试：131 条 → 130 通过（唯一失败仍为本机 `RLIMIT_CPU` 环境限制的 `test_cpu_quota_kills_and_marks_cpu_limit`）。

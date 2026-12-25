@@ -15,6 +15,22 @@ LLM 或网络。
 - 用户要把 Agent 生成的补丁通过权限模式交给 Keel 审核/开 PR/低风险自动合；
 - 需要可审计的诊断、证据包、PR 记录与回滚信息。
 
+## 一条命令接 AI 修复（M5-P2）
+
+```sh
+keel build path/to/script.py --out .keel-out --fix
+# 只写提示词：.keel-out/agent/prompt.md（含诊断、体检建议、提案 schema、约束）；工作区零改动
+
+keel build path/to/script.py --out .keel-out --fix --agent-cmd "<你的编码 Agent 命令>"
+# Keel 以环境变量把任务交给你的 Agent：KEEL_FIX_PROMPT / KEEL_FIX_OUT（提案写入路径）/
+# KEEL_FIX_REPORT / KEEL_FIX_SKILL / KEEL_FIX_SCRIPT / KEEL_FIX_WORKSPACE
+# Agent 把 keel.m4.proposal.v1 JSON 写入 KEEL_FIX_OUT 或打印到 stdout；
+# Keel 自动校验 → worktree → 测试保护 + 差分/fuzz + 基准 → PR（默认）/ 白名单合并（--auto）
+```
+
+结果写入 `<out>/fix.json`，并在 `report.md` 追加：`## AI 建议（未执行）` /
+`## AI 建议（已通过证据）`（分支、`pr.md`、回滚命令）/ `## AI 建议（被拒绝：原因）`。
+
 ## 标准流程
 
 1. **先跑基线并读报告**（不经过 Agent 改任何文件）：
