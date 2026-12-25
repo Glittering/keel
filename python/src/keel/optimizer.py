@@ -283,6 +283,35 @@ def _resolve(path_text: str | None, workspace: Path) -> Path | None:
 _VENDORED_SOURCE_PARTS = {".venv", "venv", "site-packages", "dist-packages"}
 
 
+def row_is_function_def(row: dict[str, Any], workspace: Path) -> bool:
+    """True when a profile row points at a real `def` in user source.
+
+    Filters `<module>`, `<built-in ...>`, `<listcomp>` and other synthetic
+    frames that cannot be optimized as functions.
+    """
+    func = row.get("func")
+    if not isinstance(func, str) or not func or func.startswith("<"):
+        return False
+    path = _resolve(row.get("file"), workspace)
+    if path is None:
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    if not _is_user_source(resolved, workspace):
+        return False
+    try:
+        tree = ast.parse(resolved.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return False
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == func
+        for node in ast.walk(tree)
+    )
+
+
 def _is_user_source(path: Path, workspace: Path) -> bool:
     """True for a real user file inside the workspace (not stdlib/venv/builtins)."""
     try:
@@ -376,6 +405,10 @@ def analyze_record(record: dict[str, Any], *, workspace: str | Path | None = Non
             resolved = hotspot_file.resolve()
         except OSError:
             resolved = hotspot_file
+        if not row_is_function_def(candidate, ws):
+            # `<module>`, builtins and other synthetic frames are never a
+            # meaningful optimization target; keep looking at real hotspots.
+            continue
         if resolved == entry_resolved:
             selected_row = candidate
             selected_file = hotspot_file

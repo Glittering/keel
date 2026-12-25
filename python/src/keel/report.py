@@ -1,4 +1,9 @@
-"""Human-readable rendering of a Keel RunRecord (Markdown + terminal summary)."""
+"""Human-readable rendering of a Keel RunRecord (Markdown + terminal summaries).
+
+M5 adds two user-facing sections at the top of the report — 「已加速」 and
+「没加速」 — rendered from `record["advice"]` (see advice.py). Old sections
+(Optimization, Hotspots, Exception...) stay for compatibility and debugging.
+"""
 
 from __future__ import annotations
 
@@ -16,9 +21,126 @@ def _location(entry: dict[str, Any]) -> str:
     return f"{file}:{line}" if line else str(file)
 
 
+def _pretty_path(record: dict[str, Any], file_text: Any) -> str:
+    """Show workspace-relative paths when possible."""
+    if not isinstance(file_text, str) or not file_text:
+        return "?"
+    workspace = record.get("workspace")
+    if workspace:
+        try:
+            return str(Path(file_text).resolve().relative_to(Path(workspace).resolve()))
+        except (ValueError, OSError):
+            return file_text
+    return file_text
+
+
+def _pretty_location(record: dict[str, Any], entry: dict[str, Any]) -> str:
+    file_text = _pretty_path(record, entry.get("file"))
+    line = entry.get("line") or 0
+    return f"{file_text}:{line}" if line else file_text
+
+
 def _hotspot_rows(record: dict[str, Any]) -> list[dict[str, Any]]:
     profile = record.get("profile") or {}
     return list(profile.get("top") or [])
+
+
+def _fmt_num(value: Any, digits: int = 1) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "?"
+    return f"{value:.{digits}f}"
+
+
+def _pct(fraction: Any) -> str:
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+        return "?"
+    return f"{fraction * 100:.1f}%"
+
+
+def _cache_label(value: Any) -> str:
+    return "命中" if value == "hit" else "已写入"
+
+
+# ---------------------------------------------------------------------------
+# M5 advice sections
+# ---------------------------------------------------------------------------
+
+
+def _advice_available(record: dict[str, Any]) -> bool:
+    advice = record.get("advice")
+    return isinstance(advice, dict) and bool(advice.get("available"))
+
+
+def _advice_markdown(record: dict[str, Any]) -> list[str]:
+    advice = record.get("advice") if isinstance(record.get("advice"), dict) else {}
+    lines: list[str] = ["", "## 已加速", ""]
+
+    if not advice:
+        lines.append("_本次没有热点分析数据。_")
+        return lines
+
+    if not advice.get("available"):
+        exit_info = record.get("exit") or {}
+        reason = exit_info.get("reason") or record.get("status")
+        lines.append(
+            f"_基线运行没有成功完成（status `{record.get('status')}`），本次没有做热点分析。_"
+        )
+        lines.extend(["", "## 没加速", "", f"_基线运行未完成（{reason}），无法给出优化建议。_"])
+        return lines
+
+    accelerated = advice.get("accelerated") or []
+    if accelerated:
+        lines.extend(
+            [
+                "| 函数 | 位置 | 基线 ms | 内核 ms | 加速比 | 缓存 |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for item in accelerated:
+            lines.append(
+                f"| `{item.get('function')}` | `{_pretty_location(record, item)}` | "
+                f"{_fmt_num(item.get('baseline_ms'), 2)} | {_fmt_num(item.get('kernel_ms'), 2)} | "
+                f"{_fmt_num(item.get('speedup'), 2)}x | {_cache_label(item.get('cache'))} |"
+            )
+    else:
+        lines.append("_本次没有热点走 C 内核加速。_")
+
+    lines.extend(["", "## 没加速", ""])
+    not_accelerated = advice.get("not_accelerated") or []
+    if not not_accelerated:
+        lines.append("_没有发现需要处理的未加速热点。_")
+        return lines
+
+    for index, entry in enumerate(not_accelerated, start=1):
+        lines.extend(
+            [
+                f"### {index}. `{entry.get('function')}` — `{_pretty_location(record, entry)}`",
+                "",
+                (
+                    f"- 耗时：{_fmt_num(entry.get('self_ms'), 1)} ms"
+                    f"（占 {_pct(entry.get('share'))}），调用 {entry.get('calls', 0)} 次"
+                ),
+                f"- 原因：{entry.get('reason')}",
+            ]
+        )
+        suggestion = entry.get("suggestion")
+        if isinstance(suggestion, dict):
+            lines.append(f"- 预计收益：{suggestion.get('est_gain', '—')}")
+            lines.append(f"- 建议：{suggestion.get('summary', '')}")
+            before = suggestion.get("before") or ""
+            after = suggestion.get("after") or ""
+            if before and after:
+                lines.extend(["", "改前：", "", "```python", str(before).rstrip(), "```"])
+                lines.extend(["", "改后：", "", "```python", str(after).rstrip(), "```"])
+        else:
+            lines.append("- 建议：暂无自动建议")
+        lines.append("")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Legacy detail sections
+# ---------------------------------------------------------------------------
 
 
 def _optimization_lines(record: dict[str, Any]) -> list[str]:
@@ -125,10 +247,11 @@ def render_markdown(record: dict[str, Any]) -> str:
             f"cpu `{used.get('cpu_ms')}` ms, "
             f"peak rss `{used.get('peak_mem_mb')}` MB"
         ),
-        "",
-        "## Hotspots (top by self time)",
-        "",
     ]
+
+    lines.extend(_advice_markdown(record))
+
+    lines.extend(["", "## Hotspots (top by self time)", ""])
 
     if profile.get("available") and rows:
         lines.extend(
@@ -182,9 +305,7 @@ def render_markdown(record: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render_summary(
-    record: dict[str, Any], *, report_path: Path, record_path: Path
-) -> str:
+def _verbose_summary_lines(record: dict[str, Any]) -> list[str]:
     sandbox = record.get("sandbox") or {}
     exit_info = record.get("exit") or {}
     used = record.get("quota_used") or {}
@@ -239,11 +360,118 @@ def render_summary(
         lines.append(f"  exception: {exception.get('type')}: {exception.get('message')}")
     for warning in record.get("warnings") or []:
         lines.append(f"  warning: {warning}")
+    return lines
 
-    lines.extend(
-        [
-            f"  report: {report_path}",
-            f"  record: {record_path}",
-        ]
+
+def _acceleration_brief(record: dict[str, Any]) -> str | None:
+    """One-line human summary of the acceleration outcome, or None."""
+    advice = record.get("advice") if isinstance(record.get("advice"), dict) else {}
+    accelerated = advice.get("accelerated") or []
+    parts: list[str] = []
+    for item in accelerated:
+        speed = item.get("speedup")
+        speed_text = f" {_fmt_num(speed, 1)}x" if isinstance(speed, (int, float)) else ""
+        parts.append(
+            f"`{item.get('function')}`{speed_text}（缓存{_cache_label(item.get('cache'))}）"
+        )
+    optimization = record.get("optimization")
+    if isinstance(optimization, dict):
+        status = optimization.get("status")
+        func = optimization.get("function")
+        if status == "fallback" and not parts:
+            parts.append(f"`{func}` 本轮输入被守卫拒绝，已退回纯 Python（fallback）")
+        elif status == "discarded" and not parts:
+            parts.append(f"`{func}` 内核未启用（discarded）")
+    return "；".join(parts) if parts else None
+
+
+def render_summary(
+    record: dict[str, Any],
+    *,
+    report_path: Path,
+    record_path: Path,
+    verbose: bool = False,
+) -> str:
+    exit_info = record.get("exit") or {}
+    reason = f" ({exit_info.get('reason')})" if exit_info.get("reason") else ""
+    first = (
+        f"keel run {record.get('run_id')} — status {record.get('status')}, "
+        f"exit {exit_info.get('code')}{reason}"
     )
+
+    if verbose:
+        lines = [first, *_verbose_summary_lines(record)[1:]]
+        lines.extend([f"  report: {report_path}", f"  record: {record_path}"])
+        return "\n".join(lines)
+
+    acceleration = _acceleration_brief(record)
+    advice = record.get("advice") if isinstance(record.get("advice"), dict) else {}
+    pending = len(advice.get("not_accelerated") or []) if advice.get("available") else 0
+    lines = [first]
+    lines.append(f"加速：{acceleration}" if acceleration else "加速：无")
+    if advice.get("available"):
+        if pending:
+            lines.append(f"没加速：{pending} 个热点，原因和改法见报告")
+        else:
+            lines.append("没加速：无")
+    elif record.get("status") != "ok":
+        lines.append(f"没加速：基线运行未完成（{record.get('status')}），未做热点分析")
+    exception = record.get("exception")
+    if exception:
+        lines.append(f"异常：{exception.get('type')}: {exception.get('message')}")
+    lines.append(f"报告：{report_path}")
+    return "\n".join(lines)
+
+
+def render_build_summary(
+    record: dict[str, Any], *, report_path: Path, record_path: Path
+) -> str:
+    """`keel build` terminal report: 已加速 / 没加速, concise."""
+    exit_info = record.get("exit") or {}
+    reason = f" ({exit_info.get('reason')})" if exit_info.get("reason") else ""
+    lines = [
+        (
+            f"keel build {record.get('run_id')} — status {record.get('status')}, "
+            f"exit {exit_info.get('code')}{reason}"
+        )
+    ]
+    advice = record.get("advice") if isinstance(record.get("advice"), dict) else {}
+    if not advice.get("available"):
+        if record.get("status") != "ok":
+            lines.append("基线运行没有成功完成，本次未做热点分析；先修好脚本再 build。")
+        else:
+            lines.append("本次没有可用的热点分析数据。")
+        lines.append(f"报告：{report_path}")
+        return "\n".join(lines)
+
+    accelerated = advice.get("accelerated") or []
+    lines.append(f"已加速 {len(accelerated)} 个：")
+    if accelerated:
+        for index, item in enumerate(accelerated, start=1):
+            speed = _fmt_num(item.get("speedup"), 1)
+            lines.append(
+                f"  {index}. {item.get('function')}（{_pretty_location(record, item)}）"
+                f" 加速 {speed}x，缓存{_cache_label(item.get('cache'))}"
+            )
+    else:
+        lines.append("  （无）")
+
+    not_accelerated = advice.get("not_accelerated") or []
+    lines.append(f"没加速 {len(not_accelerated)} 个：")
+    if not_accelerated:
+        for index, entry in enumerate(not_accelerated, start=1):
+            lines.append(
+                f"  {index}. {entry.get('function')}（{_pretty_location(record, entry)}）"
+                f" 占 {_pct(entry.get('share'))} — {entry.get('reason')}"
+            )
+            suggestion = entry.get("suggestion")
+            if isinstance(suggestion, dict):
+                gain = suggestion.get("est_gain")
+                lines.append(f"     预计收益：{gain}；改法见报告（含改前/改后代码）")
+            else:
+                lines.append("     暂无自动建议")
+    else:
+        lines.append("  （无）")
+    lines.append(f"报告：{report_path}")
+    lines.append(f"记录：{record_path}")
     return "\n".join(lines)

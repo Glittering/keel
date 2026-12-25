@@ -1,10 +1,10 @@
 # Keel（龙骨）
 
-> **普通 Python 的默认安全执行层、自适应原生加速层与证据验收层。**
+> **普通 Python 的一键加速器：安全运行、把热点自动编译成 C 内核、没加速的地方告诉你原因和改法。**
 
-写的时候是普通 Python；跑的时候自动进沙箱、按配额执行、热点自动变原生内核、失败自动退回；人只在异常和需要授权时出现。
+写的时候是普通 Python；`keel build` 摸底并预编译，`keel run` 直接跑（自动命中内核）；不符合条件的自动退回纯 Python，结果永远一致。
 
-**状态（2026-12-25）：M1、M2、M3、M4 完成** —— `keel run` 在默认沙箱与配额下运行普通 Python，产出 `runs.jsonl` 运行记录与 `report.md` 热点报告；M2 自动识别数值归约热点（如 `hello_hotloop.py` 的 `dot`），生成并编译 C 原生内核、加严格守卫、实测输出一致且 ≥1.2x 加速后写入缓存，下次运行自动启用，守卫不匹配则回退 Python 并记录原因；M3 的 `keel evidence` 把已有测试（unittest/pytest）、差分、fuzz/守卫与同机基准汇总成完整的 `EvidenceBundle` JSON 与 markdown 摘要并给出 `pass` / `fail` / `insufficient_evidence` 判决，`keel manifest` 记录测试文件哈希以拦截对测试的削弱；M4 的 `keel agent` 先跑基线产出可读诊断，接收外部编码 Agent 的结构化提案（`keel.m4.proposal.v1`），在隔离 `git worktree` 分支上应用并跑证据，通过才提交并产出带证据包的本地 PR 记录；`auto` 只对白名单低风险变换（局部注解、循环不变量提升、纯函数特化标记）自动合并并记录回滚命令，越界或证据失败安全回退/阻断；`skills/keel/SKILL.md` 教编码 Agent 使用；LLM 永不进入执行热路径。详见 [docs/PLAN.md](docs/PLAN.md)。
+**状态（2026-12-25）：M5-P0 完成（v0.6.0）** —— 主命令只有两条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，终端 4 行摘要）与 `keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）。M1–M4 的能力（安全执行、自适应原生内核、证据验收、Agent 闭环）继续保留，收进 `keel internal manifest|evidence|agent`（旧顶层命令仍可用，只是帮助里不显示）。M5 三阶段计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
 
 ---
 
@@ -65,51 +65,46 @@
    - 授权后：白名单内的低风险改动才自动合
 ```
 
-## 快速开始（M1–M4）
+## 快速开始（M5-P0）
 
 ```sh
 python3.13 -m venv .venv
-.venv/bin/pip install -e "python[optimize]"  # 核心 runner 纯标准库；optimize 额外安装 numpy
-.venv/bin/keel status                   # 查看当前阶段
-.venv/bin/keel plan                     # 查看规划文档位置
+.venv/bin/pip install -e "python[optimize]"   # 或 pip install "keel-rt[optimize]"（numpy 用于优化/加速示例）
 
-# 普通 Python 脚本在默认沙箱+配额下运行，写出记录和报告
-# 首次运行：观察热点 → 编译/验证 C 内核 → 写缓存（状态 prepared）
+# 1) 体检 + 预编译：分析热点 → 生成/验证 C 内核 → 写缓存 → 出报告
+.venv/bin/keel build examples/hello_hotloop.py --out .keel-out
+cat .keel-out/report.md     # 固定两栏：## 已加速 / ## 没加速（原因、改前改后代码、预计收益）
+
+# 2) 平时就这么跑：沙箱 + 配额，能加速的自动加速，终端 4 行摘要
 .venv/bin/keel run examples/hello_hotloop.py --out .keel-out
+# 需要细节（热点表、沙箱、配额、原始原因）时加 --verbose
 
-# 再次运行：命中缓存内核（状态 applied），守卫不匹配则回退（fallback）
-.venv/bin/keel run examples/hello_hotloop.py --out .keel-out
-
-# 无限循环：墙钟 1.2s 到点被杀，exit 137，timeout: true
+# 3) 超时配额：墙钟 1.2s 到点被杀，exit 137，status timeout
 .venv/bin/keel run examples/infinite_loop.py --out .keel-out --wall-ms 1200
 
-# 测试保护：记录已有测试文件哈希；之后任何改动/删除会被 evidence 拒绝
-.venv/bin/keel manifest path/to/tests --out .keel-test-manifest.json
-
-# 自动证据与验收：已有测试 + 差分 + fuzz/守卫 + 同机基准（含手动基准误差校验）
-# 默认使用已缓存的内核；也可 --kernel FILE 或 --candidate FILE 评估补丁
-.venv/bin/keel evidence examples/hello_hotloop.py \
-  --tests path/to/tests --test-manifest .keel-test-manifest.json --out .keel-out
-# 写出 .keel-out/evidence.json 与 evidence.md 并打印 markdown
-# 退出码：pass=0，fail=1，用法/输入错误=2，insufficient_evidence=3
-
-# Agent 闭环：先跑基线并给出可读诊断（无 --proposal 时只报告）
-.venv/bin/keel agent examples/hello_hotloop.py --out .keel-out/agent
-# 传入外部编码 Agent 写的提案 JSON，默认 --mode pr：隔离分支应用 → 证据通过才写本地 PR 记录
-.venv/bin/keel agent examples/hello_hotloop.py --proposal proposal.json --out .keel-out/agent
-# 只读报告：校验提案但不改文件、不建分支
-.venv/bin/keel agent examples/hello_hotloop.py --mode advisory --proposal proposal.json --out .keel-out/agent
-# 显式授权：仅单入口脚本 + 白名单变换 + 证据 pass 才自动合并（记录 git revert -m 1 回滚）；越界回退 PR
-.venv/bin/keel agent examples/hello_hotloop.py --mode auto --proposal proposal.json --out .keel-out/agent
-# 退出码：0 仅报告/PR 就绪/已合并/回退 PR；1 提案被拒绝或证据阻断；2 用法/输入错误
-
-# 测试（标准库 unittest，无第三方依赖；优化示例需 numpy）
-.venv/bin/python -m unittest discover -s tests -v
+# 4) AI / 验收流水线（普通人一般不用；旧写法 keel evidence/manifest/agent 仍兼容）
+.venv/bin/keel internal manifest tests --out .keel-test-manifest.json
+.venv/bin/keel internal evidence examples/hello_hotloop.py --tests tests --out .keel-out
+.venv/bin/keel internal agent examples/hello_hotloop.py --out .keel-out/agent
 ```
 
+### 当前能自动加速的写法
+
+```python
+def dot(a, b):              # 1~2 个位置参数；不带装饰器 / 默认值 / *args
+    total = 0.0             # 必须是 float 初值（写 0 会给出改成 0.0 的建议）
+    for x, y in zip(a, b):  # 或 for x in a
+        total += x * y      # 循环体只有一条累加：只含 + - * 与循环变量
+    return total
+```
+
+- 输入必须是 **numpy 连续（C-contiguous）float64** 一维数组；条件不满足时自动退回纯 Python（`fallback`），结果始终与 Python 一致；
+- 首次 `keel run` / `keel build` 会编译 + 差分/基准验证，实测 ≥1.2x 才启用并缓存；再次运行直接命中（`applied`）；
+- 不符合的写法不会静默跳过：报告「没加速」写明函数、位置、白话原因，并尽量给出改前/改后代码（当前覆盖：差一点就能编——整数初值、下标循环；字典/属性访问→numpy 向量化；循环里调函数；热点在入口脚本之外等）。
+
 默认输出目录为 `~/.keel`（可用 `KEEL_HOME` 覆盖）；`--out DIR` 指定本次输出目录：
-- `runs.jsonl`：每次运行追加一条 `RunRecord`（含 `sandbox.strength`、`exit`、`quota_used`、`profile`、`exception`、`optimization`、`artifacts`）；
-- `report.md`：最近一次运行的人类可读摘要（含 `## Optimization`：状态、后端、加速比、守卫/回退原因）；
+- `runs.jsonl`：每次运行追加一条 `RunRecord`（含 `sandbox.strength`、`exit`、`quota_used`、`profile`、`exception`、`optimization`、`advice`、`artifacts`）；
+- `report.md`：最近一次运行的人话报告（`## 已加速` / `## 没加速` + 原有 `## Hotspots` / `## Optimization` 细节）；
 - `profile.json`：最近一次 cProfile 原始数据（若进程被杀得早则可能没有）。
 
 原生内核缓存默认在 `<workspace>/.keel/cache/<key>/`（`KEEL_CACHE_DIR` 可覆盖），key 由代码哈希、函数/行号/模式、输入形状、平台和硬件指纹生成；删除缓存、改代码或换硬件指纹会自动重建。`KEEL_HW_FINGERPRINT` 可用于模拟/覆盖硬件指纹。
@@ -118,24 +113,25 @@ python3.13 -m venv .venv
 
 安全边界：沙箱强度显式记录并展示——macOS `partial`（`sandbox-exec`）；Linux `full`（`bwrap` 命令构造已实现，尚未在 Linux 实机验证）；无沙箱后端时 `none` + 警告。优化器父进程只做 AST 分析与编译，不执行用户代码、不改源文件；验证、基准与证据评估（差分/fuzz/守卫/测试）都在独立沙箱子进程内运行。
 
-`keel evidence` 的证据规则：测试在沙箱子进程用 unittest（有 pytest 标记且已安装 pytest 时用 pytest）运行；测试保护清单中的文件被修改或删除时直接 `rejected`、不计入通过数；内核候选需通过解释路径 vs 内核的 3 组差分、12 组 fuzz + 守卫正反例、同机中位基准（默认阈值 1.2x）与独立手动基准误差 ≤15%；补丁候选需通过基线 vs 候选的差分与 fuzz（基准不适用）。任一硬失败为 `fail`，证据缺失/未完成为 `insufficient_evidence`，全部通过才 `pass`。
+`keel internal evidence`（旧写法 `keel evidence` 兼容）的证据规则：测试在沙箱子进程用 unittest（有 pytest 标记且已安装 pytest 时用 pytest）运行；测试保护清单中的文件被修改或删除时直接 `rejected`、不计入通过数；内核候选需通过解释路径 vs 内核的 3 组差分、12 组 fuzz + 守卫正反例、同机中位基准（默认阈值 1.2x）与独立手动基准误差 ≤15%；补丁候选需通过基线 vs 候选的差分与 fuzz（基准不适用）。任一硬失败为 `fail`，证据缺失/未完成为 `insufficient_evidence`，全部通过才 `pass`。
 
-`keel agent` 的工作方式：外部编码 Agent 读 `diagnosis.md` / `evidence.md` 后写提案 `{"schema":"keel.m4.proposal.v1","summary":...,"transform":...,"changes":[{"path","content":完整文件}],"diagnosis":...,"evaluation":{"function","line","shapes"}}`；`keel agent` 校验提案（拒绝修改已有测试/测试清单/策略/越界/空改动）、在 `git worktree` + 新分支 `keel/agent-*` 中隔离应用并调用证据层评估（补丁候选：基线 vs 候选差分/fuzz + 测试保护），证据 `pass` 才提交并写出 `pr.json`/`pr.md`（附证据包与回滚信息）。`auto` 还需单个入口脚本改动且实际内容通过白名单校验（`local-annotation` / `loop-invariant-hoist` / `pure-specialization-marker`），才在干净工作区执行 `--no-ff` 合并并记录 `git revert -m 1 <merge>`；否则 `fallback_pr`。产物：`agent.json`、`diagnosis.md`、`evidence.json`/`evidence.md`、`pr.json`/`pr.md`、`test-manifest.json`、`audit.jsonl`。无网络/LLM 调用；编码 Agent 用法见 [skills/keel/SKILL.md](skills/keel/SKILL.md)。
+`keel internal agent`（旧写法 `keel agent` 兼容）的工作方式：外部编码 Agent 读 `diagnosis.md` / `evidence.md` 后写提案 `{"schema":"keel.m4.proposal.v1","summary":...,"transform":...,"changes":[{"path","content":完整文件}],"diagnosis":...,"evaluation":{"function","line","shapes"}}`；`keel agent` 校验提案（拒绝修改已有测试/测试清单/策略/越界/空改动）、在 `git worktree` + 新分支 `keel/agent-*` 中隔离应用并调用证据层评估（补丁候选：基线 vs 候选差分/fuzz + 测试保护），证据 `pass` 才提交并写出 `pr.json`/`pr.md`（附证据包与回滚信息）。`auto` 还需单个入口脚本改动且实际内容通过白名单校验（`local-annotation` / `loop-invariant-hoist` / `pure-specialization-marker`），才在干净工作区执行 `--no-ff` 合并并记录 `git revert -m 1 <merge>`；否则 `fallback_pr`。产物：`agent.json`、`diagnosis.md`、`evidence.json`/`evidence.md`、`pr.json`/`pr.md`、`test-manifest.json`、`audit.jsonl`。无网络/LLM 调用；编码 Agent 用法见 [skills/keel/SKILL.md](skills/keel/SKILL.md)。
 
 ## 文档
 
 - [docs/VISION.md](docs/VISION.md) —— 第一性原理、定位与取舍
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 系统架构、组件、数据对象、运行时序
 - [docs/PLAN.md](docs/PLAN.md) —— 里程碑、范围、验收标准、风险
-- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D021）
+- [docs/PLAN_M5.md](docs/PLAN_M5.md) —— M5 三阶段计划（体验收口 / 真加速 / AI 闭环产品化）
+- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D024）
 - `task_plan.md` / `findings.md` / `progress.md` —— 执行工作记忆、实测发现与执行日志
 
 ## 仓库结构
 
 ```text
 keel/
-├── python/src/keel/     # CLI、策略、沙箱、runner、观察、优化器/内核/守卫/缓存/验证、证据与验收、Agent 诊断/PR/auto、记录与报告
-├── tests/               # 标准库 unittest（102 条：单元 + 集成 + 证据流 + Agent 闭环 + fixtures）
+├── python/src/keel/     # CLI、策略、沙箱、runner、观察、优化器/内核/守卫/缓存/验证、建议引擎(advice)、证据与验收、Agent 诊断/PR/auto、记录与报告
+├── tests/               # 标准库 unittest（单元 + 集成 + 证据流 + Agent 闭环 + M5 build/CLI + fixtures）
 ├── examples/            # hello_hotloop.py、infinite_loop.py
 ├── runtime/             # Go daemon 占位（M2 评估后不抽离，见 D016）
 ├── skills/              # 编码 Agent 入口说明书 keel/SKILL.md（M4）
@@ -144,7 +140,7 @@ keel/
 
 ## 下一步
 
-M1（安全运行与观察）、M2（自适应原生加速）、M3（自动证据与验收）与 M4（Agent 闭环）均已完成并通过 102 条测试。M4 的本地 PR/auto 合并、拒绝/回退、审计与 Skill 已端到端验证（见 `findings.md` F014）；共享机器高负载下的计时验收漂移已用交错采样与配对差中位数修正（D021/F015）。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。后续可选：Linux bwrap 与 pytest 实机验证、接入托管 PR 服务。
+M0–M4 已完成；M5-P0（体验收口：`keel build`、人话报告、命令收敛）完成于 v0.6.0。接下来按 [docs/PLAN_M5.md](docs/PLAN_M5.md)：P1 扩大可编译模式 + 缓存命中免 profile；P2 `keel build --fix` 接外部编码 Agent 自动改代码并走证据/PR。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
 
 ## License
 

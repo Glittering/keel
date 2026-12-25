@@ -183,3 +183,13 @@
 - 发布动作：提交并打 tag `v0.4.0`；创建公开仓库 `Glittering/keel` 并推送 `main` 与 tag；`gh release create v0.4.0` 附 wheel/sdist；PyPI 上传需用户提供 API token（不写入仓库/日志）后执行 `twine upload python/dist/*`（`__token__`）。
 - 局限：发行名 `keel-runtime-py` 与导入名/仓库名 `keel` 不同，安装命令按 README；`python/LICENSE` 与根 `LICENSE` 需保持同步；PyPI 发布后不可覆盖同版本文件，后续版本需升版本号再发布。
 - **实际上传（2026-12-25）**：通过 BFace 在用户已登录的 PyPI（账号 `glittering`，2FA 已启用）创建 API token `keel-release-local`（权限 Upload packages，范围 Entire account，因项目首次上传前不存在）；token 取自页面剪贴板写入本机 `~/.pypirc`（`chmod 600`，未进入仓库/日志，剪贴板随后清空），`twine upload --non-interactive` 上传 wheel + sdist 成功；PyPI 页面 https://pypi.org/project/keel-runtime-py/0.4.0/ 。JSON API `https://pypi.org/pypi/keel-runtime-py/0.4.0/json` 返回 HTTP 200：`name=keel-runtime-py`、`version=0.4.0`、`license=MIT`、`requires_python=>=3.10`、Homepage/Repository/Issues 正确，文件为 `keel_runtime_py-0.4.0-py3-none-any.whl`（66603 bytes）与 `.tar.gz`（58526 bytes）。从 PyPI 安装到全新 Python 3.13 venv 后 `keel --version` → `keel 0.4.0`，`keel run infinite_loop.py --wall-ms 400` 正常触发超时配额（`status=timeout, reason=timeout`）。GitHub Release v0.4.0 说明已更新为 PyPI 可用并附两文件；仓库设置描述与 topics。
+
+## F017：M5-P0 —— 体验收口后 `keel build` 的“已加速 / 没加速”两类输出实测
+
+- 背景：用户要求把用法收敛成 `keel run` / `keel build` + 人话报告。实现后手工验收（仓库 `.venv`，Python 3.13，numpy 可用）：
+  - dict 列求和（30 万行 `sum(r["price"]*r["qty"])`）：报告选出 `total_prices`（旧版会误选 `<module>`），写白话原因“循环里在按字段/属性取值，纯 Python 逐条算最慢”，给出改后代码 `price = np.asarray([...]); return float(np.sum(price*qty))`，预计收益“高（数据已是 numpy 数组时）”。
+  - `int` 初值累加：原因“累加器初值是整数 0”，改后 `total = 0.0`。
+  - `for i in range(n): total += a[i]*b[i]`：原因“下标循环（P1 计划支持）”，改后 `for a_val, b_val in zip(a, b): ...`。
+  - `keel build examples/hello_hotloop.py`：`已加速 1 个 dot 110.1x（缓存命中）`；`keel run` 终端 4 行摘要（含 2 行脚本输出），`--verbose` 保留旧详细输出；`keel --help` 只列 `status/plan/run/build/internal`。
+- 注意：热点必须在 cwd 工作区内（`_is_user_source` 过滤）；`test_cpu_quota_kills_and_marks_cpu_limit` 本机 `RLIMIT_CPU` 不强制执行，仍失败且与改动无关；全量 115 条 → 114 通过。
+- 结论：P0 达成；给出真实边界——目前仍只自动编译 zip 型 float 累加（P1 扩面）。

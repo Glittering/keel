@@ -1,5 +1,7 @@
 # Keel Skill（给编码 Agent 的入口说明书）
 
+> M5-P0 起内部流水线命令改为 `keel internal manifest|evidence|agent ...`；旧写法 `keel evidence/...` 仍兼容（隐藏别名）。
+
 Keel 是普通 Python 的默认安全执行层、自适应原生加速层与证据验收层。本 Skill 只教编码
 Agent 怎么**使用** Keel；运行时安全、特化、守卫、回退、证据都不依赖本文件，也不依赖
 LLM 或网络。
@@ -26,7 +28,7 @@ LLM 或网络。
    只想要可读诊断时：
 
    ```sh
-   keel agent path/to/script.py --mode advisory --out .keel-out/agent
+   keel internal agent path/to/script.py --mode advisory --out .keel-out/agent
    ```
 
 2. **按报告写提案**（不要直接改用户工作区；把完整新文件内容写进 JSON）：
@@ -52,13 +54,13 @@ LLM 或网络。
 
    ```sh
    # 默认：隔离 worktree 中应用 → 测试保护 + 差分/fuzz → 通过才提交分支并开本地 PR
-   keel agent path/to/script.py --proposal proposal.json --out .keel-out/agent
+   keel internal agent path/to/script.py --proposal proposal.json --out .keel-out/agent
 
    # 只读报告：校验提案但不改任何文件
-   keel agent path/to/script.py --mode advisory --proposal proposal.json --out .keel-out/agent
+   keel internal agent path/to/script.py --mode advisory --proposal proposal.json --out .keel-out/agent
 
    # 显式授权：白名单低风险且证据通过才自动合入；越界自动回退到 PR
-   keel agent path/to/script.py --mode auto --proposal proposal.json --out .keel-out/agent
+   keel internal agent path/to/script.py --mode auto --proposal proposal.json --out .keel-out/agent
    ```
 
 4. **读产物并决定下一步**：`diagnosis.md`、`evidence.json` / `evidence.md`、

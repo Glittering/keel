@@ -1,4 +1,14 @@
-"""Keel CLI: `keel run <script.py>` (M1: sandbox + observe + record/report)."""
+"""Keel CLI.
+
+M5 surface (what a normal user sees):
+
+    keel run <script.py>      # run in sandbox, auto-accelerate, 4-line summary
+    keel build <script.py>    # analyze + precompile + plain-language report
+    keel internal ...         # AI / acceptance pipeline (manifest, evidence, agent)
+
+Legacy top-level `manifest` / `evidence` / `agent` still work (argv is rewritten
+to `internal ...`) so existing scripts and tests keep working.
+"""
 
 from __future__ import annotations
 
@@ -11,11 +21,13 @@ from . import __version__
 from . import agent as agent_layer
 from . import evidence
 from .policy import Policy
+from .report import render_build_summary
 from .runner import run_script
 
-STAGE = "M4 (Agent loop) — complete; next: post-M4 (release preparation)"
+STAGE = "M5-P0 (experience) — complete (v0.6.0); next: P1 speed, P2 AI fix loop"
+INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
 
-DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "DECISIONS.md"]
+DOCS = ["VISION.md", "ARCHITECTURE.md", "PLAN.md", "PLAN_M5.md", "DECISIONS.md"]
 
 
 def _repo_root() -> Path:
@@ -36,10 +48,9 @@ def cmd_status(_: argparse.Namespace) -> int:
         path = docs / name
         print(f"  [{'x' if path.exists() else ' '}] {name}")
     print()
-    print("run: `keel run <script.py> [--out DIR]`")
-    print("evidence: `keel evidence <script.py> --tests DIR [--test-manifest FILE] [--kernel FILE | --candidate FILE] [--out DIR]`")
-    print("manifest: `keel manifest <tests_dir> [--out FILE]`")
-    print("agent: `keel agent <script.py> [--mode advisory|pr|auto] [--proposal FILE] [--out DIR] [--tests DIR]`")
+    print("run:   `keel run <script.py> [--out DIR] [--verbose]`")
+    print("build: `keel build <script.py> [--out DIR]`")
+    print("internal (AI/acceptance): `keel internal manifest|evidence|agent ...`")
     return 0
 
 
@@ -52,13 +63,17 @@ def cmd_plan(_: argparse.Namespace) -> int:
     return 0
 
 
+def _policy_from_args(args: argparse.Namespace) -> Policy:
+    return Policy().with_quota(
+        wall_ms=args.wall_ms,
+        cpu_ms=args.cpu_ms,
+        mem_mb=args.mem_mb,
+    )
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     try:
-        policy = Policy().with_quota(
-            wall_ms=args.wall_ms,
-            cpu_ms=args.cpu_ms,
-            mem_mb=args.mem_mb,
-        )
+        policy = _policy_from_args(args)
     except ValueError as exc:
         print(f"keel run: invalid policy: {exc}", file=sys.stderr)
         return 2
@@ -71,9 +86,34 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"keel run: {exc}", file=sys.stderr)
         return 2
     sys.stdout.flush()
-    print(result.summary)
+    print(result.verbose_summary if args.verbose else result.summary)
     sys.stdout.flush()
     return result.exit_code
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    try:
+        policy = _policy_from_args(args)
+    except ValueError as exc:
+        print(f"keel build: invalid policy: {exc}", file=sys.stderr)
+        return 2
+    try:
+        result = run_script(args.script, policy=policy, out_dir=args.out)
+    except FileNotFoundError:
+        print(f"keel build: file not found: {args.script}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"keel build: {exc}", file=sys.stderr)
+        return 2
+    artifacts = result.record.get("artifacts") or []
+    report_path = Path(artifacts[0]) if artifacts else Path("report.md")
+    records_path = report_path.parent / "runs.jsonl"
+    sys.stdout.flush()
+    print(
+        render_build_summary(result.record, report_path=report_path, record_path=records_path)
+    )
+    sys.stdout.flush()
+    return 0 if result.record.get("status") == "ok" else 1
 
 
 def _cmd_manifest(args: argparse.Namespace) -> int:
@@ -177,86 +217,78 @@ def cmd_evidence(args: argparse.Namespace) -> int:
     return 0 if verdict == "pass" else (3 if verdict == "insufficient_evidence" else 1)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="keel", description="Keel runtime CLI")
-    parser.add_argument("--version", action="version", version=f"keel {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    p_status = sub.add_parser("status", help="show current stage and documentation")
-    p_status.set_defaults(func=cmd_status)
-
-    p_plan = sub.add_parser("plan", help="print the current plan")
-    p_plan.set_defaults(func=cmd_plan)
-
-    p_run = sub.add_parser(
-        "run",
-        help="run a Python script in the sandbox with default policy and write a report",
-    )
-    p_run.add_argument("script", help="Python entry script")
-    p_run.add_argument("--out", help="directory for runs.jsonl, report.md and profile.json")
-    p_run.add_argument(
+def _add_quota_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--out", help="directory for runs.jsonl, report.md and profile.json")
+    parser.add_argument(
         "--wall-ms",
         type=int,
         default=None,
         help="admin/platform wall-clock quota override in ms (default 30000)",
     )
-    p_run.add_argument(
+    parser.add_argument(
         "--cpu-ms",
         type=int,
         default=None,
         help="admin/platform CPU quota override in ms (default 10000)",
     )
-    p_run.add_argument(
+    parser.add_argument(
         "--mem-mb",
         type=int,
         default=None,
         help="admin/platform memory quota override in MB (default 512)",
     )
-    p_run.set_defaults(func=cmd_run)
 
-    p_manifest = sub.add_parser(
+
+def _add_manifest_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    p = sub.add_parser(
         "manifest",
         help="record hashes of the existing test files as a test-protection manifest",
     )
-    p_manifest.add_argument("tests", help="tests directory to hash")
-    p_manifest.add_argument("--out", help="write the manifest JSON to this file")
-    p_manifest.set_defaults(func=cmd_manifest)
+    p.add_argument("tests", help="tests directory to hash")
+    p.add_argument("--out", help="write the manifest JSON to this file")
+    p.set_defaults(func=cmd_manifest)
+    return p
 
-    p_agent = sub.add_parser(
+
+def _add_agent_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    p = sub.add_parser(
         "agent",
         help="diagnose a run and route an Agent proposal through PR/auto permissions",
     )
-    p_agent.add_argument("script", help="baseline Python entry script")
-    p_agent.add_argument(
+    p.add_argument("script", help="baseline Python entry script")
+    p.add_argument(
         "--mode",
         choices=("advisory", "pr", "auto"),
         default="pr",
         help="permission mode (default: pr)",
     )
-    p_agent.add_argument(
+    p.add_argument(
         "--proposal",
         help="Agent proposal JSON (schema keel.m4.proposal.v1); omit for report only",
     )
-    p_agent.add_argument("--out", help="directory for diagnosis, evidence, PR and audit artifacts")
-    p_agent.add_argument(
+    p.add_argument("--out", help="directory for diagnosis, evidence, PR and audit artifacts")
+    p.add_argument(
         "--tests", help="existing tests directory (default: <script_dir>/tests)"
     )
-    p_agent.set_defaults(func=cmd_agent)
+    p.set_defaults(func=cmd_agent)
+    return p
 
-    p_evidence = sub.add_parser(
+
+def _add_evidence_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    p = sub.add_parser(
         "evidence",
         help="build an EvidenceBundle for a kernel or patch candidate",
     )
-    p_evidence.add_argument("script", help="baseline Python entry script")
-    p_evidence.add_argument("--out", help="directory for evidence.json and evidence.md")
-    p_evidence.add_argument(
+    p.add_argument("script", help="baseline Python entry script")
+    p.add_argument("--out", help="directory for evidence.json and evidence.md")
+    p.add_argument(
         "--tests", help="existing tests directory (default: <script_dir>/tests)"
     )
-    p_evidence.add_argument(
+    p.add_argument(
         "--test-manifest",
         help="test-protection manifest JSON; protected tests must be unmodified",
     )
-    source = p_evidence.add_mutually_exclusive_group()
+    source = p.add_mutually_exclusive_group()
     source.add_argument(
         "--kernel",
         help="compiled native kernel to evaluate (default: cached verified kernel for the script)",
@@ -265,27 +297,77 @@ def build_parser() -> argparse.ArgumentParser:
         "--candidate",
         help="candidate Python file defining the replacement function to compare vs baseline",
     )
-    p_evidence.add_argument("--function", help="function name (default: from the cached plan)")
-    p_evidence.add_argument("--line", type=int, help="function definition line")
-    p_evidence.add_argument(
+    p.add_argument("--function", help="function name (default: from the cached plan)")
+    p.add_argument("--line", type=int, help="function definition line")
+    p.add_argument(
         "--shapes",
         help="JSON list of input shapes, e.g. '[[200000],[200000]]'",
     )
-    p_evidence.add_argument("--cache-dir", help="override the kernel cache directory")
-    p_evidence.add_argument("--bench-reps", type=int, default=7, help="benchmark repetitions")
-    p_evidence.add_argument(
+    p.add_argument("--cache-dir", help="override the kernel cache directory")
+    p.add_argument("--bench-reps", type=int, default=7, help="benchmark repetitions")
+    p.add_argument(
         "--manual-reps", type=int, default=9, help="independent manual benchmark repetitions"
     )
-    p_evidence.add_argument(
+    p.add_argument(
         "--threshold", type=float, default=evidence.SPEEDUP_THRESHOLD, help="required speedup"
     )
-    p_evidence.add_argument("--seed", type=int, default=7, help="deterministic input seed")
-    p_evidence.set_defaults(func=cmd_evidence)
+    p.add_argument("--seed", type=int, default=7, help="deterministic input seed")
+    p.set_defaults(func=cmd_evidence)
+    return p
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="keel",
+        description="Keel: run and accelerate ordinary Python (keel run / keel build)",
+    )
+    parser.add_argument("--version", action="version", version=f"keel {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="show version and the main commands")
+    p_status.set_defaults(func=cmd_status)
+
+    p_plan = sub.add_parser("plan", help="print the current plan")
+    p_plan.set_defaults(func=cmd_plan)
+
+    p_run = sub.add_parser(
+        "run",
+        help="run a Python script in the sandbox (auto-accelerate, 4-line summary)",
+    )
+    p_run.add_argument("script", help="Python entry script")
+    p_run.add_argument(
+        "--verbose", action="store_true", help="print the full detail summary"
+    )
+    _add_quota_args(p_run)
+    p_run.set_defaults(func=cmd_run)
+
+    p_build = sub.add_parser(
+        "build",
+        help="analyze hotspots, precompile kernels and write a plain-language report",
+    )
+    p_build.add_argument("script", help="Python entry script")
+    _add_quota_args(p_build)
+    p_build.set_defaults(func=cmd_build)
+
+    p_internal = sub.add_parser(
+        "internal", help="AI / acceptance pipeline (manifest, evidence, agent)"
+    )
+    internal_sub = p_internal.add_subparsers(dest="internal_command", required=True)
+    _add_manifest_parser(internal_sub)
+    _add_evidence_parser(internal_sub)
+    _add_agent_parser(internal_sub)
 
     return parser
 
 
+def _rewrite_legacy_alias(argv: list[str]) -> list[str]:
+    """`keel evidence ...` -> `keel internal evidence ...` (hidden compatibility)."""
+    if argv and argv[0] in INTERNAL_COMMANDS:
+        return ["internal", argv[0], *argv[1:]]
+    return argv
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_rewrite_legacy_alias(list(sys.argv[1:] if argv is None else argv)))
     return args.func(args)

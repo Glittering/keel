@@ -1,6 +1,6 @@
 # Keel M5 规划：从「Agent 验收工具」到「一键加速器」
 
-> 状态：**规划中（2026-12-25）**，待用户确认后按阶段实施。执行时每完成一步勾选。
+> 状态：**P0 完成（v0.6.0，2026-12-25）；P1、P2 待实施**。执行时每完成一步勾选。
 > 上游：`docs/VISION.md`（定位不变）、`docs/PLAN.md`（M0–M4 已完成）、`docs/DECISIONS.md`。
 > 本阶段要解决的用户原话：「现在的 keel 不是太好用……最简单的，不应该是用 keel run，或者 build 一下，
 > 然后 ai 就把代码给改好了，能够加速，能够用 C 等编译的地方都给处理好了。如果有些因为代码写的问题
@@ -42,7 +42,7 @@ keel build app.py    # 体检 + 预编译：分析热点 → 生成/验证 C 内
 
 ### 步骤
 
-1. **CLI 收敛**（`python/src/keel/cli.py`）
+1. [x] **CLI 收敛**（`python/src/keel/cli.py`）
    - 新增 `keel build <script> [--out DIR] [--wall-ms/-–cpu-ms/--mem-mb]`：
      沙箱基线运行（带 profile）→ 选热点 → 对可处理热点编译/验证/基准/写缓存 → 写报告；
      退出码：`0` 成功（含「有未加速项」）、`1` 基线运行失败、`2` 用法/输入错误。
@@ -50,15 +50,15 @@ keel build app.py    # 体检 + 预编译：分析热点 → 生成/验证 C 内
    - `keel internal manifest|evidence|agent` 接管原实现；顶层旧命令保留为隐藏别名（`--help` 不显示），
      退出码与产物路径不变，保证现有脚本/测试可用。
    - `keel status` 只显示版本、`run`/`build` 用法与 `internal` 提示；`plan` 保留。
-2. **热点选择修正**（新模块 `python/src/keel/advice.py`，`optimizer.analyze_record` 改用它）
+2. [x] **热点选择修正**（新模块 `python/src/keel/advice.py`，`optimizer.analyze_record` 改用它）
    - 候选只来自用户源码里的真实 `def`；过滤 `<module>`、`<built-in …>`、`_imp`/`importlib`/编解码等框架帧。
    - 按 self ms 排序取 top-N（默认 5），记录 `func / file / line / self_ms / share / calls`。
    - 回归用例：`<module>` 比热点函数更热时仍选热点函数（现在会错选 `<module>`）。
-3. **人话报告**（`python/src/keel/report.py`）
+3. [x] **人话报告**（`python/src/keel/report.py`）
    - `report.md` 新增固定两节：`## 已加速`、`## 没加速`；原有字段（沙箱、配额、热点表）保留。
    - 终端摘要与 `report.md` 共用同一份结构化数据（新增 `advice` 列表写进 `RunRecord`）。
    - 每句原因都是中文白话，不出现 `UnsupportedPattern` 的内部英文消息（内部消息只放 JSON）。
-4. **建议引擎（离线、确定性，先覆盖 6 类）**（`python/src/keel/advice.py`）
+4. [x] **建议引擎（离线、确定性，先覆盖 6 类）**（`python/src/keel/advice.py`）
    - A. 差一点就能编：int 累加器、`for i in range(len(a))`、`acc += a[i]*b[i]`、多累加器、带 `if` 的累加 →
      给「改成标准累加循环即可自动加速」的改法；
    - B. 循环里字典/对象属性访问（`r["price"]*r["qty"]`）→ 给 numpy 结构化/平行数组向量化改写 + 预估；
@@ -68,7 +68,7 @@ keel build app.py    # 体检 + 预编译：分析热点 → 生成/验证 C 内
    - F. 热点在第三方库内部 → 标注「非用户代码」，只给替代调用建议。
    - 每条建议字段：`kind / reason / before / after / est_gain(高|中|低) / confidence`；
      `after` 必须过 `ast.parse`；无法给建议时明确写「暂无自动建议」。
-5. **测试与验收**
+5. [x] **测试与验收**
    - 新增 `tests/test_m5_build.py`：build 产出两栏；未加速项含中文原因 + `before/after` + `est_gain`；
      `hello_hotloop` 的 build 报告「已加速」含 `dot`。
    - 新增 `tests/test_m5_cli_surface.py`：`keel --help` 顶层只列 `run/build/internal/status/plan`；
@@ -78,6 +78,13 @@ keel build app.py    # 体检 + 预编译：分析热点 → 生成/验证 C 内
    - 全量测试：除本机环境限制的 `test_cpu_quota_kills_and_marks_cpu_limit` 外全部通过。
 
 ---
+
+
+**P0 实施/验收记录（2026-12-25，v0.6.0）**：
+- 新增 `python/src/keel/advice.py`（`keel.m5.advice.v1`），`report.py` 新增「已加速 / 没加速」两节与 `render_build_summary`；`cli.py` 新增 `build`、`internal`，旧 `manifest/evidence/agent` 走 argv 别名；
+- 新测试 `tests/test_m5_build.py`（8 条）+ `tests/test_m5_cli_surface.py`（5 条）；更新 `test_run_basic` 的摘要断言与 `test_agent_cli_skill` 的 `status` 断言；
+- 手工验收：`total_prices(rows)` 30 万行 dict 求和 → 报告指向 `total_prices`（不再是 `<module>`），原因「循环里在按字段/属性取值」，改后代码 `np.asarray + np.sum`（`ast.parse` 通过），预计收益「高（数据已是 numpy 数组时）」；`int 0` 初值 → 建议改 `0.0`；`for i in range(n)` → 建议改 `zip`；
+- 全量测试：114/115 通过；唯一失败仍是本机环境限制的 `test_cpu_quota_kills_and_marks_cpu_limit`（与本次无关）。
 
 ## 2. M5-P1：真加速（v0.7.0）
 

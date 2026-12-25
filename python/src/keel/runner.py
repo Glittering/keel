@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import advice as _advice
 from . import optflow
 from . import record as _record
 from .policy import Policy
@@ -41,6 +42,7 @@ class RunResult:
     exit_code: int
     report_markdown: str
     summary: str
+    verbose_summary: str = ""
 
 
 def _ps_bin() -> str:
@@ -375,13 +377,29 @@ def run_script(
             optimization = optflow.error_optimization(exc)
     rec["optimization"] = optimization
 
+    # M5: human-readable advice (accelerated list + why not + how to fix).
+    try:
+        rec["advice"] = _advice.build_advice(rec, workspace=workspace)
+    except Exception as exc:  # advice must never crash the run
+        rec["advice"] = {
+            "schema": _advice.SCHEMA,
+            "available": False,
+            "accelerated": [],
+            "not_accelerated": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
     markdown = render_markdown(rec)
     report_path.write_text(markdown, encoding="utf-8")
     _record.append_jsonl(records_path, rec)
     summary = render_summary(rec, report_path=report_path, record_path=records_path)
+    verbose_summary = render_summary(
+        rec, report_path=report_path, record_path=records_path, verbose=True
+    )
     return RunResult(
         record=rec,
         exit_code=exit_info["code"],
         report_markdown=markdown,
         summary=summary,
+        verbose_summary=verbose_summary,
     )

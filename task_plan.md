@@ -74,3 +74,10 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 ## Errors Encountered
 
 记录在 `progress.md` 日志；关键失败与修正：F001 样例热点偏差、F002 macOS RLIMIT_AS/DATA 不可用、F005 嵌套 sandbox-exec 不可用、F013 M2 验收 #5 测试 wall 噪声（D019 改交替采样 CPU 时间）、F015 重载共享机器下 M2/M3 计时验收漂移（D021：bench/manual 交错采样、配对差中位数、有界重试；不放宽任何阈值）。
+
+## M5 计划（2026-12-25 起，见 `docs/PLAN_M5.md`）
+
+- 目标：把 Keel 从“给 AI 验收流水线用的工具”收敛成“普通人一键 Python 加速器”。
+- **P0 体验收口（v0.6.0）：完成** —— [x] CLI 只剩 `status/plan/run/build/internal`；[x] 热点只选用户 `def`（过滤 `<module>`）；[x] 报告「已加速 / 没加速（白话原因 + 改前改后代码 + 预计收益）」；[x] 离线建议引擎 `advice.py`（6+ 类）；[x] 测试 115 条（114 通过，`test_cpu_quota_*` 为本机环境限制）；README/ARCHITECTURE/DECISIONS(D024)/SKILL/PLAN_M5 更新；版本 0.6.0 发布 PyPI `keel-rt`。
+- P1 真加速（v0.7.0）：待实施（索引循环、多累加器、更多表达式、int64 溢出回退；缓存命中免 profile；`examples/optimize_me.py`）。
+- P2 AI 闭环产品化（v0.8.0）：待实施（`keel build --fix --agent-cmd ...` 走 M4 提案/证据/PR）。

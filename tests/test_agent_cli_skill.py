@@ -147,11 +147,13 @@ class AgentCliSkillTests(unittest.TestCase):
         )
         self.assertEqual(self.repo.agent_branches(), [branch])
 
-    def test_status_mentions_agent_command_and_completed_stage(self):
+    def test_status_mentions_internal_commands_and_completed_stage(self):
         result = run_keel(["status"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("internal", result.stdout.lower())
         self.assertIn("agent", result.stdout.lower())
-        self.assertIn("M4", result.stdout)
+        self.assertIn("M5", result.stdout)
+        self.assertIn("keel build", result.stdout)
 
 
 if __name__ == "__main__":

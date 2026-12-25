@@ -34,8 +34,9 @@ class BasicRunTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("dot=150000.000000", result.stdout)
         self.assertIn("keel run", result.stdout)
-        self.assertIn("top hotspots", result.stdout)
+        self.assertIn("加速：", result.stdout)
         self.assertIn("dot", result.stdout)
+        self.assertIn("报告：", result.stdout)
 
         records = read_records(self.out)
         self.assertEqual(len(records), 1)

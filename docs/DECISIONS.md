@@ -201,3 +201,9 @@
 - **决定**（用户确认）：PyPI 发行名改为 `keel-rt`；导入包与 CLI 仍为 `keel`；`pyproject.toml` 与 `keel.__version__` 升至 `0.5.0`；README/ARCHITECTURE/PLAN 更新安装命令；旧名 `keel-runtime-py` 保留已发布的 0.4.0 不再更新，新版本发布到 `keel-rt`；若 `keel-rt` 也不可用则回退 `keel-runtime-py`。
 - **代价/边界**：PyPI 上换名等于新建项目，旧安装不会自动升级到 `keel-rt`（需先 `pip uninstall keel-runtime-py` 再 `pip install keel-rt`）；`keel` 名称不可用，除非向 PyPI 提交 PEP 541 名称申请（成功率低、周期长）；后续发布继续使用当前同一 PyPI 账号 token。
 - **验证**：`python -m build python` 产出 `keel_rt-0.5.0-*.whl` / `.tar.gz`，`twine check` PASSED，`twine upload` 成功；PyPI JSON API 200（`name=keel-rt`、`version=0.5.0`、`license=MIT`、`requires_python=>=3.10`）；全新 Python 3.13 venv `pip install keel-rt` 后 `keel --version` → `keel 0.5.0`、`keel status` 正常；全量测试 101/102（唯一失败 `test_cpu_quota_kills_and_marks_cpu_limit` 为本机 `RLIMIT_CPU` 不生效的环境问题，用 3 行独立脚本复现，与改名无关）。
+
+## D024：M5 方向——从「Agent 验收工具」收敛为「一键加速器」（v0.6.0 起）
+
+- **背景**：用户反馈现有 Keel 用法乱（六个平级子命令）、加速面窄（只认一种模式）、没加速时只给英文内部原因、没有「先编译好再用」的 build 体验。要求：`keel run`/`build` 极简，能编译的热点自动编译成 C，没加速的标注原因、给改后代码与收益。
+- **决定**：（1）主命令只保留 `run` / `build`，内部流水线收进 `keel internal manifest|evidence|agent`，旧顶层命令保留为隐藏兼容别名；（2）热点选择过滤 `<module>`/builtin/框架帧，只选用户源码里的真实 `def`；（3）新增离线确定性建议引擎 `advice.py`（`keel.m5.advice.v1`），报告固定「已加速 / 没加速（原因+改前改后+预计收益）」；（4）M5 分三阶段：P0 体验收口（v0.6.0）、P1 扩大原生模式 + 缓存命中免 cProfile（v0.7.0）、P2 `keel build --fix` 接外部编码 Agent 走证据/PR（v0.8.0）；（5）边界：不做全量静态编译、不改用户源码、LLM 不进热路径、失败一律守卫回退。
+- **验证**：`docs/PLAN_M5.md` P0 验收记录；`tests/test_m5_build.py`、`tests/test_m5_cli_surface.py`；全量 114/115（唯一失败 `test_cpu_quota_kills_and_marks_cpu_limit` 为本机 `RLIMIT_CPU` 不生效的环境问题）。
