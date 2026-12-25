@@ -963,6 +963,683 @@ def dce(ir: dict[str, Any]) -> dict[str, Any]:
     return ir
 
 
+# ---------------------------------------------------------------------------
+# M6-S8: vector/parallel loop analysis
+# ---------------------------------------------------------------------------
+#
+# The analyzer returns descriptors for canonical reduction loops that codegen
+# can emit as contiguous SIMD/thread-pool loops (when `generate_c(...,
+# vectorize=True)` is requested).  It never mutates the IR; when a loop does
+# not match exactly, it is left to the generic codegen path.
+
+_VEC_CMP_OPS = ("<", "<=", ">", ">=", "==", "!=")
+_VEC_NUMERIC_VARS = ("float", "int", "bool")
+
+
+def _vec_const_ast(op: Any) -> dict[str, Any] | None:
+    value = op["const"]
+    ctype = _const_type(value)
+    if ctype == "bool":
+        return {"op": "const", "value": 1 if value else 0, "type": "int"}
+    if ctype not in ("float", "int"):
+        return None
+    if ctype == "int" and abs(value) > 2**53:
+        return None
+    return {"op": "const", "value": value, "type": ctype}
+
+
+def _vec_operand_ast(
+    op: Any, env: Mapping[str, dict[str, Any]], vars_table: Mapping[str, str]
+) -> dict[str, Any] | None:
+    if _is_const(op):
+        return _vec_const_ast(op)
+    if isinstance(op, str):
+        if op in env:
+            return env[op]
+        vtype = vars_table.get(op)
+        if vtype in _VEC_NUMERIC_VARS:
+            return {"op": "var", "name": op, "type": vtype}
+        return None
+    return None
+
+
+def _vec_numeric_ast(node: Mapping[str, Any]) -> bool:
+    op = node.get("op")
+    if op == "const":
+        return node.get("type") in ("float", "int")
+    if op == "var":
+        return node.get("type") in _VEC_NUMERIC_VARS
+    if op in ("elem", "field", "subscr", "acc"):
+        return node.get("type") == "float"
+    if op == "binop":
+        return node.get("type") == "float"
+    if op == "unary":
+        return node.get("type") == "float"
+    return False
+
+
+def _vec_expr_vars(node: Any) -> set[str]:
+    found: set[str] = set()
+
+    def walk(cur: Any) -> None:
+        if not isinstance(cur, Mapping):
+            return
+        if cur.get("op") == "var" and isinstance(cur.get("name"), str):
+            found.add(cur["name"])
+        for key in ("left", "right", "src", "value"):
+            child = cur.get(key)
+            if isinstance(child, Mapping):
+                walk(child)
+
+    walk(node)
+    return found
+
+
+def _vec_expr_has(node: Any, wanted: str) -> bool:
+    if not isinstance(node, Mapping):
+        return False
+    if node.get("op") == wanted:
+        return True
+    for key in ("left", "right", "src"):
+        child = node.get(key)
+        if isinstance(child, Mapping) and _vec_expr_has(child, wanted):
+            return True
+    return False
+
+
+def _vec_eval_instr(
+    instr: Mapping[str, Any],
+    env: dict[str, dict[str, Any]],
+    vars_table: Mapping[str, str],
+    info: dict[str, Any],
+) -> bool:
+    op = instr.get("op")
+    dst = instr.get("dst")
+    if not isinstance(dst, str):
+        return False
+    if op == "move":
+        ast = _vec_operand_ast(instr.get("src"), env, vars_table)
+        if ast is None or not _vec_numeric_ast(ast):
+            return False
+        env[dst] = ast
+        return True
+    if op == "binop":
+        if instr.get("kind") not in ("add", "sub", "mul"):
+            return False
+        if instr.get("type") != "float":
+            return False
+        left = _vec_operand_ast(instr.get("left"), env, vars_table)
+        right = _vec_operand_ast(instr.get("right"), env, vars_table)
+        if (
+            left is None
+            or right is None
+            or not _vec_numeric_ast(left)
+            or not _vec_numeric_ast(right)
+        ):
+            return False
+        env[dst] = {
+            "op": "binop",
+            "kind": instr["kind"],
+            "left": left,
+            "right": right,
+            "type": "float",
+        }
+        return True
+    if op == "unary":
+        if instr.get("kind") != "neg" or instr.get("type") != "float":
+            return False
+        src = _vec_operand_ast(instr.get("src"), env, vars_table)
+        if src is None or not _vec_numeric_ast(src):
+            return False
+        env[dst] = {"op": "unary", "kind": "neg", "src": src, "type": "float"}
+        return True
+    if op == "field_get":
+        if info["kind"] != "record" or instr.get("type") != "float":
+            return False
+        src = _vec_operand_ast(instr.get("src"), env, vars_table)
+        if src is None or src.get("op") != "elem":
+            return False
+        if not isinstance(src.get("type"), str) or not src["type"].startswith("record<"):
+            return False
+        slot = instr.get("slot")
+        if not isinstance(slot, int) or slot < 0:
+            return False
+        env[dst] = {
+            "op": "field",
+            "slot": slot,
+            "name": instr.get("field"),
+            "type": "float",
+        }
+        return True
+    if op == "subscr":
+        if info["kind"] != "range" or instr.get("elem") != "float":
+            return False
+        container = instr.get("container")
+        if not isinstance(container, str) or vars_table.get(container) not in (
+            "list",
+            "tuple",
+        ):
+            return False
+        index = _vec_operand_ast(instr.get("index"), env, vars_table)
+        if index is None or index.get("op") != "index":
+            return False
+        if container not in info["containers"]:
+            info["containers"].append(container)
+        if container not in info["indexed"]:
+            info["indexed"].append(container)
+        env[dst] = {"op": "subscr", "container": container, "type": "float"}
+        return True
+    return False
+
+
+def _vec_loop_info(
+    term: Mapping[str, Any],
+    defs: Mapping[str, list[tuple[str, Mapping[str, Any] | None]]],
+    vars_table: Mapping[str, str],
+    loop_blocks: set[str],
+) -> dict[str, Any] | None:
+    op = term.get("op")
+    if op == "iter_next":
+        it_var = term.get("iter")
+        elem_var = term.get("dst")
+        elem = term.get("elem")
+        if not isinstance(it_var, str) or not isinstance(elem_var, str):
+            return None
+        entries = defs.get(it_var) or []
+        if len(entries) != 1:
+            return None
+        init_block, init = entries[0]
+        if init is None or init.get("op") != "iter_init" or init_block in loop_blocks:
+            return None
+        if init.get("elem") != elem:
+            return None
+        source = init.get("src")
+        if not isinstance(source, str) or vars_table.get(source) not in (
+            "list",
+            "tuple",
+        ):
+            return None
+        if any(block in loop_blocks for block, _ in defs.get(source) or []):
+            return None
+        if elem == "float":
+            kind = "foreach"
+        elif isinstance(elem, str) and elem.startswith("record<"):
+            kind = "record"
+        else:
+            return None
+        return {
+            "kind": kind,
+            "elem": elem,
+            "elem_var": elem_var,
+            "index_var": None,
+            "iter_var": it_var,
+            "source": source,
+            "containers": [],
+            "indexed": [],
+        }
+    if op == "range_next":
+        idx_var = term.get("dst")
+        rg_var = term.get("iter")
+        if not isinstance(idx_var, str) or not isinstance(rg_var, str):
+            return None
+        entries = defs.get(rg_var) or []
+        if len(entries) != 1:
+            return None
+        init_block, init = entries[0]
+        if init is None or init.get("op") != "range_init" or init_block in loop_blocks:
+            return None
+        range_container = _resolve_len_container(
+            defs, init.get("stop"), loop_blocks
+        )
+        if not isinstance(range_container, str) or vars_table.get(
+            range_container
+        ) not in ("list", "tuple"):
+            return None
+        if any(
+            block in loop_blocks for block, _ in defs.get(range_container) or []
+        ):
+            return None
+        return {
+            "kind": "range",
+            "elem": "float",
+            "elem_var": None,
+            "index_var": idx_var,
+            "iter_var": rg_var,
+            "source": range_container,
+            "containers": [range_container],
+            "indexed": [],
+        }
+    return None
+
+
+def _vec_seed_env(info: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    if info["kind"] == "foreach":
+        return {
+            info["elem_var"]: {
+                "op": "elem",
+                "type": "float",
+            }
+        }
+    if info["kind"] == "record":
+        return {
+            info["elem_var"]: {
+                "op": "elem",
+                "type": info["elem"],
+            }
+        }
+    return {info["index_var"]: {"op": "index", "type": "int"}}
+
+
+def _vec_linear_descriptor(
+    header: str,
+    term: Mapping[str, Any],
+    block: Mapping[str, Any],
+    info: dict[str, Any],
+    vars_table: Mapping[str, str],
+) -> dict[str, Any] | None:
+    env = _vec_seed_env(info)
+    assigned: set[str] = set()
+    for instr in block["instrs"]:
+        if not _vec_eval_instr(instr, env, vars_table, info):
+            return None
+        dst = instr.get("dst")
+        if isinstance(dst, str):
+            assigned.add(dst)
+    non_temp = {name for name in assigned if not _TEMP_RE.match(name)}
+    if not non_temp:
+        return None
+    accs: list[dict[str, Any]] = []
+    for var in sorted(non_temp):
+        if vars_table.get(var) != "float":
+            return None
+        final = env.get(var)
+        if not isinstance(final, Mapping) or final.get("op") != "binop":
+            return None
+        if final.get("kind") != "add":
+            return None
+        left, right = final.get("left"), final.get("right")
+        acc_node = {"op": "var", "name": var, "type": "float"}
+        if left == acc_node and isinstance(right, Mapping):
+            rhs = right
+        elif right == acc_node and isinstance(left, Mapping):
+            rhs = left
+        else:
+            return None
+        if not _vec_numeric_ast(rhs):
+            return None
+        refs = _vec_expr_vars(rhs)
+        if refs & non_temp:
+            return None
+        if _vec_expr_has(rhs, "index"):
+            return None
+        if not (
+            _vec_expr_has(rhs, "elem")
+            or _vec_expr_has(rhs, "field")
+            or _vec_expr_has(rhs, "subscr")
+        ):
+            # A loop-carried reduction of a constant has no stream data and
+            # must stay on the generic path (the fast path needs a column).
+            return None
+        accs.append({"var": var, "expr": rhs})
+    if not accs:
+        return None
+    # Containers read by `subscr` are checked for loop invariance by the
+    # caller (`analyze_vector_loops`).
+    return {
+        "header": header,
+        "done": term.get("if_done"),
+        "body": term.get("continue"),
+        "kind": info["kind"],
+        "mode": "sum",
+        "elem": info["elem"],
+        "elem_var": info["elem_var"],
+        "index_var": info["index_var"],
+        "iter_var": info["iter_var"],
+        "source": info["source"],
+        "containers": info["containers"],
+        "indexed": info["indexed"],
+        "accs": accs,
+    }
+
+
+def _vec_parse_int_incr(
+    instrs: list[Mapping[str, Any]], count_var: str
+) -> bool:
+    """Match `tmp = count_var + 1; count_var = tmp` (exact int increment)."""
+    if len(instrs) != 2:
+        return False
+    add, move = instrs
+    if add.get("op") != "binop" or add.get("kind") != "add":
+        return False
+    if add.get("type") != "int":
+        return False
+    left, right = add.get("left"), add.get("right")
+    one = {"const": 1}
+    if not (
+        (left == count_var and right == one)
+        or (right == count_var and left == one)
+    ):
+        return False
+    if move.get("op") != "move" or move.get("dst") != count_var:
+        return False
+    return move.get("src") == add.get("dst")
+
+
+def _vec_branch_descriptor(
+    header: str,
+    term: Mapping[str, Any],
+    blocks_in_loop: set[str],
+    by_label: Mapping[str, dict[str, Any]],
+    info: dict[str, Any],
+    vars_table: Mapping[str, str],
+    defs: Mapping[str, list[tuple[str, Mapping[str, Any] | None]]],
+) -> dict[str, Any] | None:
+    body_label = term.get("continue")
+    if body_label not in by_label:
+        return None
+    body = by_label[body_label]
+    bterm = body.get("term") or {}
+    if bterm.get("op") != "branch":
+        return None
+    truthy = bterm.get("if_true")
+    falsy = bterm.get("if_false")
+    if (
+        not isinstance(truthy, str)
+        or not isinstance(falsy, str)
+        or truthy not in by_label
+        or falsy not in by_label
+    ):
+        return None
+    if truthy == falsy or truthy == header or falsy == header:
+        return None
+    expected_blocks = {header, body_label, truthy, falsy}
+    if blocks_in_loop != expected_blocks:
+        return None
+    for arm in (truthy, falsy):
+        arm_term = by_label[arm].get("term") or {}
+        if arm_term.get("op") != "jump" or arm_term.get("target") != header:
+            return None
+    instrs = body.get("instrs") or []
+    if not instrs:
+        return None
+    cmp_instr = instrs[-1]
+    if cmp_instr.get("op") != "cmp" or cmp_instr.get("dst") != bterm.get("cond"):
+        return None
+    if cmp_instr.get("kind") not in _VEC_CMP_OPS or cmp_instr.get("type") != "bool":
+        return None
+    env = _vec_seed_env(info)
+    entry_assigned: set[str] = set()
+    for instr in instrs[:-1]:
+        if not _vec_eval_instr(instr, env, vars_table, info):
+            return None
+        dst = instr.get("dst")
+        if isinstance(dst, str):
+            entry_assigned.add(dst)
+    left = _vec_operand_ast(cmp_instr.get("left"), env, vars_table)
+    right = _vec_operand_ast(cmp_instr.get("right"), env, vars_table)
+    if (
+        left is None
+        or right is None
+        or not _vec_numeric_ast(left)
+        or not _vec_numeric_ast(right)
+    ):
+        return None
+    cond = {"cmp": cmp_instr["kind"], "left": left, "right": right}
+
+    arms = []
+    for arm in (truthy, falsy):
+        instrs_arm = by_label[arm].get("instrs") or []
+        if instrs_arm:
+            arms.append((arm, instrs_arm))
+    if len(arms) != 1:
+        return None
+    _, update_instrs = arms[0]
+
+    # Conditional count: exactly one arm increments an integer by 1.
+    if update_instrs and update_instrs[0].get("op") == "binop":
+        add = update_instrs[0]
+        if add.get("type") == "int" and add.get("kind") == "add":
+            left_op, right_op = add.get("left"), add.get("right")
+            candidates = []
+            for v in (left_op, right_op):
+                if isinstance(v, str) and vars_table.get(v) == "int":
+                    candidates.append(v)
+            if len(candidates) == 1:
+                count_var = candidates[0]
+                if _vec_parse_int_incr(update_instrs, count_var):
+                    if count_var in entry_assigned or count_var in _vec_expr_vars(
+                        cond
+                    ):
+                        return None
+                    if _vec_expr_has(cond, "index") and info["kind"] != "range":
+                        return None
+                    if not (
+                        _vec_expr_has(cond, "elem")
+                        or _vec_expr_has(cond, "field")
+                        or _vec_expr_has(cond, "subscr")
+                    ):
+                        # Constant predicates (e.g. `if 1 > 0: n += 1`) have
+                        # no stream data; keep them on the generic path.
+                        return None
+                    # Ensure the condition is derived from loop data, not a
+                    # constant predicate that could hide side effects.
+                    return {
+                        "header": header,
+                        "done": term.get("if_done"),
+                        "body": body_label,
+                        "kind": info["kind"],
+                        "mode": "count",
+                        "elem": info["elem"],
+                        "elem_var": info["elem_var"],
+                        "index_var": info["index_var"],
+                        "iter_var": info["iter_var"],
+                        "source": info["source"],
+                        "containers": info["containers"],
+                        "indexed": info["indexed"],
+                        "count_var": count_var,
+                        "cond": cond,
+                    }
+            return None
+
+    # Max/min update: `if elem > acc: acc = elem` (or the min counterpart).
+    if len(arms) == 1:
+        acc_var = None
+        elem_ast = None
+        norm_cmp = None
+        if left.get("op") == "var" and right.get("op") != "var":
+            cand = left.get("name")
+            if (
+                isinstance(cand, str)
+                and vars_table.get(cand) == "float"
+                and not _vec_expr_vars(right) & {cand}
+                and (_vec_expr_has(right, "elem") or _vec_expr_has(right, "field") or _vec_expr_has(right, "subscr"))
+            ):
+                acc_var = cand
+                elem_ast = right
+                rev = {"<": ">", ">": "<"}
+                if cmp_instr["kind"] in rev:
+                    norm_cmp = rev[cmp_instr["kind"]]
+        elif right.get("op") == "var" and left.get("op") != "var":
+            cand = right.get("name")
+            if (
+                isinstance(cand, str)
+                and vars_table.get(cand) == "float"
+                and not _vec_expr_vars(left) & {cand}
+                and (_vec_expr_has(left, "elem") or _vec_expr_has(left, "field") or _vec_expr_has(left, "subscr"))
+            ):
+                acc_var = cand
+                elem_ast = left
+                norm_cmp = cmp_instr["kind"]
+        if acc_var is None or elem_ast is None or norm_cmp not in (">", "<"):
+            return None
+        if acc_var in entry_assigned:
+            return None
+        if any(
+            block in {header, body_label}
+            for block, _ in defs.get(acc_var) or []
+        ):
+            return None
+        env_arm = dict(env)
+        assigned_arm: set[str] = set()
+        for instr in update_instrs:
+            if not _vec_eval_instr(instr, env_arm, vars_table, info):
+                return None
+            dst = instr.get("dst")
+            if isinstance(dst, str):
+                assigned_arm.add(dst)
+        non_temp_arm = {v for v in assigned_arm if not _TEMP_RE.match(v)}
+        if non_temp_arm != {acc_var}:
+            return None
+        if env_arm.get(acc_var) != elem_ast:
+            return None
+        return {
+            "header": header,
+            "done": term.get("if_done"),
+            "body": body_label,
+            "kind": info["kind"],
+            "mode": "max" if norm_cmp == ">" else "min",
+            "elem": info["elem"],
+            "elem_var": info["elem_var"],
+            "index_var": info["index_var"],
+            "iter_var": info["iter_var"],
+            "source": info["source"],
+            "containers": info["containers"],
+            "indexed": info["indexed"],
+            "acc_var": acc_var,
+            "cond": {"cmp": norm_cmp, "left": elem_ast, "right": {"op": "acc", "type": "float"}},
+        }
+    return None
+
+
+def analyze_vector_loops(ir: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return fast-loop descriptors for optimized IR (`keel.m6.ir.v1`).
+
+    Supported canonical shapes (float-only arithmetic):
+      * `for x in xs: acc += <expr(x, invariants)>` (list/tuple of float)
+      * `for r in rows: acc += <expr(r["field"], ...)>` (list/tuple of dict/tuple)
+      * `for i in range(len(a)): acc += <expr(a[i], b[i], ...)>`
+      * `if x > threshold: cnt += 1` conditional count
+      * `if x > m: m = x` / `if x < m: m = x` max/min
+    Adjacent sum loops over the same sequence are fused into one descriptor.
+    """
+    blocks, by_label, succs, preds, dom = _cfg(ir)
+    vars_table = ir.get("vars") or {}
+    defs = _unique_defs(ir)
+    loops, _ = _natural_loops(ir)
+    descs: list[dict[str, Any]] = []
+    for loop in loops:
+        header = loop["header"]
+        block = by_label[header]
+        term = block.get("term") or {}
+        if term.get("op") not in ("iter_next", "range_next"):
+            continue
+        loop_blocks = set(loop["blocks"])
+        info = _vec_loop_info(term, defs, vars_table, loop_blocks)
+        if info is None:
+            continue
+        body_label = term.get("continue")
+        if not isinstance(body_label, str) or body_label not in by_label:
+            continue
+        body_block = by_label[body_label]
+        body_term = body_block.get("term") or {}
+        desc: dict[str, Any] | None = None
+        if body_term.get("op") == "jump" and body_term.get("target") == header:
+            if loop_blocks == {header, body_label}:
+                desc = _vec_linear_descriptor(
+                    header, term, body_block, info, vars_table
+                )
+                if desc is not None:
+                    # Every indexed container must be loop-invariant.
+                    bad = False
+                    for cname in desc["indexed"]:
+                        for cblock, _ in defs.get(cname) or []:
+                            if cblock in loop_blocks:
+                                bad = True
+                                break
+                        if bad:
+                            break
+                    if bad:
+                        desc = None
+        elif body_term.get("op") == "branch":
+            desc = _vec_branch_descriptor(
+                header,
+                term,
+                loop_blocks,
+                by_label,
+                info,
+                vars_table,
+                defs,
+            )
+        if desc is not None:
+            desc["_loop_blocks"] = sorted(loop_blocks)
+            descs.append(desc)
+
+    # Fuse adjacent `for x in xs` sum loops over the same unchanged sequence.
+    fused: list[dict[str, Any]] = []
+    consumed: set[str] = set()
+    for i, first in enumerate(descs):
+        if first["header"] in consumed:
+            continue
+        if first.get("mode") == "sum" and first.get("kind") in ("foreach", "record"):
+            done_label = first.get("done")
+            done_block = by_label.get(done_label) if isinstance(done_label, str) else None
+            if done_block is not None:
+                for second in descs[i + 1 :]:
+                    if second["header"] in consumed:
+                        continue
+                    if (
+                        second.get("mode") != "sum"
+                        or second.get("kind") != first.get("kind")
+                        or second.get("source") != first.get("source")
+                        or second.get("elem") != first.get("elem")
+                    ):
+                        continue
+                    if second.get("body") == first.get("header"):
+                        continue
+                    # The first loop's exit block must only prepare the second
+                    # loop's iterator and jump straight to its header.
+                    d_instrs = done_block.get("instrs") or []
+                    d_term = done_block.get("term") or {}
+                    if (
+                        len(d_instrs) != 1
+                        or d_instrs[0].get("op") not in ("iter_init",)
+                        or d_instrs[0].get("dst") != second.get("iter_var")
+                        or d_instrs[0].get("src") != first.get("source")
+                        or d_term.get("op") != "jump"
+                        or d_term.get("target") != second["header"]
+                    ):
+                        continue
+                    first_blocks = set(first.get("_loop_blocks") or [])
+                    second_blocks = set(second.get("_loop_blocks") or [])
+                    first_acc_vars = {acc["var"] for acc in first["accs"]}
+                    second_acc_vars = {acc["var"] for acc in second["accs"]}
+                    if first_acc_vars & second_acc_vars:
+                        continue
+                    if any(
+                        blk in first_blocks or blk == done_label
+                        for var in second_acc_vars
+                        for blk, _ in defs.get(var) or []
+                    ):
+                        continue
+                    # Second-loop accumulators must already be initialized on
+                    # every path reaching the fused loop.
+                    if not all(
+                        any(blk in dom.get(first["header"], set()) for blk, _ in defs.get(var) or [])
+                        for var in second_acc_vars
+                    ):
+                        continue
+                    first["accs"] = list(first["accs"]) + list(second["accs"])
+                    first["fused_headers"] = [first["header"], second["header"]]
+                    first["fused_done"] = second["done"]
+                    first["_loop_blocks"] = sorted(first_blocks | second_blocks)
+                    consumed.add(second["header"])
+                    break
+        fused.append(first)
+    for desc in fused:
+        desc.pop("_loop_blocks", None)
+    return fused
+
+
 _PASS_FUNCTIONS = {
     "copy_prop": copy_prop,
     "constant_fold": constant_fold,

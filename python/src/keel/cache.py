@@ -29,7 +29,7 @@ from typing import Any
 SCHEMA = "keel.m2.cache.v1"
 BACKEND = "clang-llvm"
 # M6: bytecode specialization kernels (Python list/tuple/scalar loops).
-BYTECODE_SCHEMA = "keel.m6.cache.v1"
+BYTECODE_SCHEMA = "keel.m6.cache.v2"
 BYTECODE_BACKEND = "bytecode-c"
 
 

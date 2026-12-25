@@ -38,10 +38,56 @@ _PRELUDE = r"""#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <Python.h>
 
 #define KEEL_SHADOW_MAX_COLS 8
 #define KEEL_SHADOW_MAX_COUNT 8
+#define KEEL_POOL_MAX 8
+#define KEEL_PARALLEL_MIN_N INT64_C(32768)
+
+static void* keel_aligned_alloc(size_t bytes) {
+    if (bytes == 0) bytes = 1;
+    size_t extra = 64 + sizeof(void*);
+    if (bytes > SIZE_MAX - extra) return NULL;
+    void* raw = malloc(bytes + extra);
+    if (!raw) return NULL;
+    uintptr_t start = (uintptr_t)raw + sizeof(void*);
+    uintptr_t aligned = (start + 63u) & ~(uintptr_t)63u;
+    ((void**)aligned)[-1] = raw;
+    memset((void*)aligned, 0, bytes);
+    return (void*)aligned;
+}
+
+static void keel_aligned_free(void* ptr) {
+    if (!ptr) return;
+    free(((void**)ptr)[-1]);
+}
+
+/* View the contiguous PyObject* item array of an exact list or tuple.
+   Returns NULL for non-sequences (out_is_tuple is set only on success). */
+static const PyObject* const* keel_seq_items_view(PyObject* seq, Py_ssize_t* out_n,
+                                                  int* out_is_tuple) {
+    if (PyList_CheckExact(seq)) {
+        *out_n = PyList_GET_SIZE(seq);
+        *out_is_tuple = 0;
+        return (const PyObject* const*)((PyListObject*)seq)->ob_item;
+    }
+    if (PyTuple_CheckExact(seq)) {
+        *out_n = PyTuple_GET_SIZE(seq);
+        *out_is_tuple = 1;
+        return (const PyObject* const*)((PyTupleObject*)seq)->ob_item;
+    }
+    return NULL;
+}
 
 typedef struct {
     PyObject* seq;                 /* owned strong reference */
@@ -64,8 +110,31 @@ typedef struct {
 } KeelRecord;
 
 typedef struct {
+    int64_t start;
+    int64_t count;
+    const PyObject* base;
+    int64_t stride;
+} KeelNumRun;
+
+typedef struct {
+    PyObject* seq;       /* owned strong reference */
+    int64_t len;
+    int is_tuple;
+    int items_owned;     /* 1 for list rows (prevents address-reuse aliasing) */
+    PyObject** items;    /* copy of the live PyObject* item view (owned) */
+    double* fvals;       /* 64-byte aligned contiguous values */
+    KeelNumRun* runs;    /* optional exact affine runs over `items` */
+    int64_t nruns;
+    uint64_t* posmask;   /* bit i = (fvals[i] > 0.0), exact */
+    uint64_t* negmask;   /* bit i = (fvals[i] < 0.0), exact */
+    int64_t nmask;
+} KeelNumCache;
+
+typedef struct {
     KeelShadow* shadows[KEEL_SHADOW_MAX_COUNT];
+    KeelNumCache* nums[KEEL_SHADOW_MAX_COUNT];
     int count;
+    int nnums;
 } KeelCtx;
 
 static KeelCtx _keel_global_ctx;
@@ -95,14 +164,16 @@ typedef struct {
     int64_t stop;
 } KeelRange;
 
+static void keel_num_free(KeelNumCache* c);
+
 static void keel_shadow_free(KeelShadow* s) {
     if (!s) return;
     /* Row dicts stay watched for the lifetime of this kernel library: the
        watcher is a one-bit mutation signal, not a per-shadow subscription,
        and CPython clears it automatically when a dict is deallocated. */
     for (int j = 0; j < KEEL_SHADOW_MAX_COLS; j++) {
-        if (s->fcols[j]) free(s->fcols[j]);
-        if (s->icols[j]) free(s->icols[j]);
+        if (s->fcols[j]) keel_aligned_free(s->fcols[j]);
+        if (s->icols[j]) keel_aligned_free(s->icols[j]);
         if (s->vptrs[j]) {
             for (int64_t i = 0; i < s->len; i++) Py_XDECREF(s->vptrs[j][i]);
             free(s->vptrs[j]);
@@ -123,7 +194,12 @@ static void keel_ctx_free(KeelCtx* ctx) {
         keel_shadow_free(ctx->shadows[i]);
         ctx->shadows[i] = NULL;
     }
+    for (int i = 0; i < ctx->nnums; i++) {
+        keel_num_free(ctx->nums[i]);
+        ctx->nums[i] = NULL;
+    }
     ctx->count = 0;
+    ctx->nnums = 0;
 }
 
 static KeelShadow* keel_shadow_alloc(int64_t len, int is_dict, int ncols, const int64_t* tags) {
@@ -142,10 +218,10 @@ static KeelShadow* keel_shadow_alloc(int64_t len, int is_dict, int ncols, const 
     for (int j = 0; j < ncols; j++) {
         s->tags[j] = tags[j];
         if (tags[j] == 0) {
-            s->fcols[j] = (double*)malloc(n * sizeof(double));
+            s->fcols[j] = (double*)keel_aligned_alloc(n * sizeof(double));
             if (!s->fcols[j]) { keel_shadow_free(s); return NULL; }
         } else if (tags[j] == 1 || tags[j] == 2) {
-            s->icols[j] = (int64_t*)malloc(n * sizeof(int64_t));
+            s->icols[j] = (int64_t*)keel_aligned_alloc(n * sizeof(int64_t));
             if (!s->icols[j]) { keel_shadow_free(s); return NULL; }
         } else {
             keel_shadow_free(s); return NULL;
@@ -348,16 +424,15 @@ static int keel_shadow_validate(KeelShadow* s) {
 static int keel_shadow_same_rows(KeelShadow* s) {
     PyObject* seq = s->seq;
     if (!seq) return 0;
-    Py_ssize_t n;
-    int outer_tuple;
-    if (PyList_CheckExact(seq)) { n = PyList_GET_SIZE(seq); outer_tuple = 0; }
-    else if (PyTuple_CheckExact(seq)) { n = PyTuple_GET_SIZE(seq); outer_tuple = 1; }
-    else return 0;
+    Py_ssize_t n = 0;
+    int is_tuple = 0;
+    const PyObject* const* items = keel_seq_items_view(seq, &n, &is_tuple);
+    if (!items && n != 0) return 0;
+    if (!PyList_CheckExact(seq) && !PyTuple_CheckExact(seq)) return 0;
     if ((int64_t)n != s->len) return 0;
-    for (Py_ssize_t row = 0; row < n; row++) {
-        PyObject* item = outer_tuple ? PyTuple_GET_ITEM(seq, row) : PyList_GET_ITEM(seq, row);
-        if (item != s->rows[row]) return 0;
-    }
+    if (n > 0 && s->rows &&
+        memcmp(items, s->rows, (size_t)n * sizeof(PyObject*)) != 0)
+        return 0;
     return 1;
 }
 
@@ -406,6 +481,403 @@ static KeelShadow* keel_shadow_get(KeelCtx* ctx, PyObject* seq, int is_dict,
     ctx->shadows[ctx->count++] = s;
     return s;
 }
+
+/* ------------------------------------------------------------------ */
+/* M6-S8: contiguous numeric cache for vectorized float reductions     */
+/* ------------------------------------------------------------------ */
+
+static void keel_num_free(KeelNumCache* c) {
+    if (!c) return;
+    if (c->items_owned && c->items) {
+        for (int64_t i = 0; i < c->len; i++) Py_XDECREF(c->items[i]);
+    }
+    free(c->items);
+    free(c->runs);
+    free(c->posmask);
+    free(c->negmask);
+    keel_aligned_free(c->fvals);
+    Py_XDECREF(c->seq);
+    free(c);
+}
+
+/* CPython allocates a list of floats from pymalloc pools, so consecutive
+   PyFloat objects usually sit at a constant address stride (32 bytes) with a
+   jump every pool boundary. Compressing the cached pointer sequence into
+   affine runs lets validation read the live list pointer array once (instead
+   of comparing it against a second 1.6 MB pointer array). The fallback is
+   the exact item-array memcmp; both are lossless. */
+static int keel_num_build_runs(KeelNumCache* c, const PyObject* const* raw) {
+    if (c->len < 2 || c->is_tuple) return 0;
+    int64_t max_runs = c->len / 8;
+    if (max_runs < 1) return 0;
+    KeelNumRun* runs = (KeelNumRun*)malloc((size_t)(max_runs + 1) * sizeof(KeelNumRun));
+    if (!runs) return 0;
+    int64_t nr = 0;
+    int64_t start = 0;
+    const PyObject* base = raw[0];
+    int64_t count = 1;
+    int64_t stride = 0;
+    int have_stride = 0;
+    for (int64_t i = 1; i < c->len; i++) {
+        const PyObject* p = raw[i];
+        if (!have_stride) {
+            stride = (int64_t)((intptr_t)p - (intptr_t)base);
+            have_stride = 1;
+            count++;
+            continue;
+        }
+        const PyObject* expect = (const PyObject*)((uintptr_t)base +
+            (uint64_t)stride * (uint64_t)count);
+        if (p == expect) {
+            count++;
+            continue;
+        }
+        if (nr >= max_runs) { free(runs); return 0; }
+        runs[nr].start = start;
+        runs[nr].count = count;
+        runs[nr].base = base;
+        runs[nr].stride = stride;
+        nr++;
+        start = i;
+        base = p;
+        count = 1;
+        stride = 0;
+        have_stride = 0;
+    }
+    if (nr >= max_runs) { free(runs); return 0; }
+    runs[nr].start = start;
+    runs[nr].count = count;
+    runs[nr].base = base;
+    runs[nr].stride = stride;
+    nr++;
+    c->runs = runs;
+    c->nruns = nr;
+    return 1;
+}
+
+/* Exact validation of live pointers raw[start..end) against cached runs. */
+static int keel_num_runs_match(const KeelNumRun* runs, int64_t nruns,
+                               const PyObject* const* raw,
+                               int64_t start, int64_t end) {
+    if (start >= end) return 1;
+    if (!runs || nruns <= 0) return 0;
+    int64_t lo = 0, hi = nruns;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (runs[mid].start + runs[mid].count <= start) lo = mid + 1;
+        else hi = mid;
+    }
+    int64_t i = start;
+    for (int64_t r = lo; r < nruns && i < end; r++) {
+        const KeelNumRun* run = &runs[r];
+        int64_t rstart = run->start;
+        int64_t rend = rstart + run->count;
+        if (rend <= i) continue;
+        int64_t a = i > rstart ? i : rstart;
+        int64_t b = end < rend ? end : rend;
+        int64_t n = b - a;
+        uintptr_t step = (uintptr_t)run->stride;
+        uintptr_t e0 = (uintptr_t)run->base + step * (uint64_t)(a - rstart);
+        int64_t j = 0;
+        int bad = 0;
+        #if defined(__clang__)
+        #pragma clang loop vectorize(enable) interleave(enable)
+        #endif
+        for (; j < n; j++) {
+            bad |= ((uintptr_t)raw[a + j] != e0);
+            e0 += step;
+        }
+        if (bad) return 0;
+        i = b;
+    }
+    return i >= end;
+}
+
+static inline int64_t keel_mask_popcount(const uint64_t* mask,
+                                           int64_t nmask,
+                                           int64_t start, int64_t end) {
+    if (!mask || start >= end || end > nmask * 64) return 0;
+    int64_t w0 = start >> 6, w1 = (end - 1) >> 6;
+    uint64_t first = ~UINT64_C(0) << (start & 63);
+    uint64_t last = ~UINT64_C(0) >> (63 - ((end - 1) & 63));
+    if (w0 == w1) {
+        return (int64_t)__builtin_popcountll(mask[w0] & first & last);
+    }
+    int64_t c = (int64_t)__builtin_popcountll(mask[w0] & first);
+    int64_t w = w0 + 1;
+    uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (; w + 3 < w1; w += 4) {
+        s0 += (uint64_t)__builtin_popcountll(mask[w]);
+        s1 += (uint64_t)__builtin_popcountll(mask[w + 1]);
+        s2 += (uint64_t)__builtin_popcountll(mask[w + 2]);
+        s3 += (uint64_t)__builtin_popcountll(mask[w + 3]);
+    }
+    c += (int64_t)(s0 + s1 + s2 + s3);
+    for (; w < w1; w++) c += (int64_t)__builtin_popcountll(mask[w]);
+    c += (int64_t)__builtin_popcountll(mask[w1] & last);
+    return c;
+}
+
+static KeelNumCache* keel_num_build(PyObject* seq) {
+    Py_ssize_t n = 0;
+    int is_tuple = 0;
+    const PyObject* const* raw = keel_seq_items_view(seq, &n, &is_tuple);
+    if (!PyList_CheckExact(seq) && !PyTuple_CheckExact(seq)) return NULL;
+    if (!raw && n != 0) return NULL;
+    if (n < 0 || (uint64_t)n > (uint64_t)(SIZE_MAX / sizeof(PyObject*))) return NULL;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        if (!PyFloat_CheckExact(raw[i])) return NULL;
+    }
+    KeelNumCache* c = (KeelNumCache*)calloc(1, sizeof(KeelNumCache));
+    if (!c) return NULL;
+    c->seq = seq;
+    Py_INCREF(seq);
+    c->len = (int64_t)n;
+    c->is_tuple = is_tuple;
+    c->fvals = (double*)keel_aligned_alloc((size_t)(n > 0 ? n : 1) * sizeof(double));
+    if (!c->fvals) { keel_num_free(c); return NULL; }
+    if (n > 0) {
+        c->items = (PyObject**)malloc((size_t)n * sizeof(PyObject*));
+        if (!c->items) { keel_num_free(c); return NULL; }
+        memcpy(c->items, raw, (size_t)n * sizeof(PyObject*));
+        if (!is_tuple) {
+            c->items_owned = 1;
+            for (Py_ssize_t i = 0; i < n; i++) Py_INCREF(c->items[i]);
+        }
+        for (Py_ssize_t i = 0; i < n; i++) {
+            c->fvals[i] = PyFloat_AS_DOUBLE(raw[i]);
+        }
+        c->nmask = (n + 63) / 64;
+        c->posmask = (uint64_t*)calloc((size_t)c->nmask, sizeof(uint64_t));
+        c->negmask = (uint64_t*)calloc((size_t)c->nmask, sizeof(uint64_t));
+        if (!c->posmask || !c->negmask) { keel_num_free(c); return NULL; }
+        for (Py_ssize_t i = 0; i < n; i++) {
+            double v = c->fvals[i];
+            if (v > 0.0) c->posmask[i >> 6] |= UINT64_C(1) << (i & 63);
+            if (v < 0.0) c->negmask[i >> 6] |= UINT64_C(1) << (i & 63);
+        }
+        if (!is_tuple) {
+            (void)keel_num_build_runs(c, raw);
+        }
+    }
+    return c;
+}
+
+/* validate=1: check list item pointers (memcmp) and rebuild on any change.
+   validate=0: only check the sequence identity/length; callers must validate
+   list item slices themselves (parallel shards do this with memcmp). */
+static KeelNumCache* keel_num_get(KeelCtx* ctx, PyObject* seq, int validate) {
+    if (!ctx || !seq) return NULL;
+    if (!PyList_CheckExact(seq) && !PyTuple_CheckExact(seq)) return NULL;
+    for (int i = 0; i < ctx->nnums; i++) {
+        KeelNumCache* c = ctx->nums[i];
+        if (!c || c->seq != seq) continue;
+        Py_ssize_t n = 0;
+        int is_tuple = 0;
+        const PyObject* const* raw = keel_seq_items_view(seq, &n, &is_tuple);
+        int same = ((int64_t)n == c->len);
+        if (same && validate && !(c->is_tuple) && n > 0) {
+            if (c->runs && c->nruns > 0) {
+                same = keel_num_runs_match(c->runs, c->nruns, raw, 0, (int64_t)n);
+            } else {
+                const void* cached = c->items;
+                if (!cached || memcmp(raw, cached, (size_t)n * sizeof(PyObject*)) != 0) {
+                    same = 0;
+                }
+            }
+        }
+        if (same) return c;
+        KeelNumCache* fresh = keel_num_build(seq);
+        if (!fresh) return NULL;
+        keel_num_free(c);
+        ctx->nums[i] = fresh;
+        return fresh;
+    }
+    KeelNumCache* fresh = keel_num_build(seq);
+    if (!fresh) return NULL;
+    int slot;
+    if (ctx->nnums < KEEL_SHADOW_MAX_COUNT) {
+        slot = ctx->nnums++;
+    } else {
+        slot = KEEL_SHADOW_MAX_COUNT - 1;
+        keel_num_free(ctx->nums[slot]);
+    }
+    ctx->nums[slot] = fresh;
+    return fresh;
+}
+
+/* ------------------------------------------------------------------ */
+/* M6-S8: persistent pthread worker pool for reduction shards          */
+/* ------------------------------------------------------------------ */
+
+typedef void (*KeelShardFn)(void* arg, int tid);
+
+#if defined(__aarch64__) || defined(__arm__)
+#define KEEL_CPU_RELAX() __asm__ __volatile__("yield" ::: "memory")
+#elif defined(__x86_64__) || defined(__i386__)
+#define KEEL_CPU_RELAX() __builtin_ia32_pause()
+#else
+#define KEEL_CPU_RELAX() ((void)0)
+#endif
+
+#ifndef KEEL_POOL_SPIN
+#define KEEL_POOL_SPIN 2000000
+#endif
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t threads[KEEL_POOL_MAX];
+    int nworkers;
+    int init_state;            /* 0 uninitialized, 1 ready, -1 disabled */
+    uint64_t gen;
+    KeelShardFn fn;
+    void* arg;
+    int active;                /* workers still running the current gen */
+    int sleepers;              /* workers parked on cv */
+} KeelPool;
+
+static KeelPool _keel_pool = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .cv = PTHREAD_COND_INITIALIZER,
+};
+
+static int keel_parallel_disabled(void) {
+    const char* fail = getenv("KEEL_PARALLEL_FAIL");
+    if (fail && fail[0] == '1') return 1;
+    const char* flag = getenv("KEEL_PARALLEL");
+    if (flag && (flag[0] == '0' || strcmp(flag, "false") == 0)) return 1;
+    const char* shards = getenv("KEEL_PARALLEL_SHARDS");
+    if (shards && atoi(shards) <= 1) return 1;
+    return 0;
+}
+
+/* Workers spin briefly between dispatches (keeps wake-up latency at a few
+   hundred nanoseconds for back-to-back kernel calls) and park on the condvar
+   after KEEL_POOL_SPIN relax iterations so idle processes do not burn CPU. */
+static void* keel_pool_worker(void* argp) {
+    int idx = (int)(intptr_t)argp;
+    KeelPool* pool = &_keel_pool;
+    uint64_t seen = 0;
+#ifdef __APPLE__
+    /* Ask macOS to keep pool workers on performance cores; without this they
+       inherit the default QoS and are frequently parked on E-cores or
+       deprioritized mid-shard, producing millisecond-scale stragglers. */
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    for (;;) {
+        uint64_t g = __atomic_load_n(&pool->gen, __ATOMIC_ACQUIRE);
+        if (g == seen) {
+            int spins = 0;
+            while ((g = __atomic_load_n(&pool->gen, __ATOMIC_ACQUIRE)) == seen
+                   && spins < KEEL_POOL_SPIN) {
+                KEEL_CPU_RELAX();
+                spins++;
+            }
+            if (g == seen) {
+                pthread_mutex_lock(&pool->mu);
+                __atomic_fetch_add(&pool->sleepers, 1, __ATOMIC_SEQ_CST);
+                while ((g = __atomic_load_n(&pool->gen, __ATOMIC_SEQ_CST)) == seen) {
+                    pthread_cond_wait(&pool->cv, &pool->mu);
+                }
+                __atomic_fetch_sub(&pool->sleepers, 1, __ATOMIC_SEQ_CST);
+                pthread_mutex_unlock(&pool->mu);
+            }
+        }
+        seen = g;
+        KeelShardFn fn = pool->fn;
+        void* arg = pool->arg;
+        fn(arg, idx + 1);
+        __atomic_fetch_sub(&pool->active, 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+static void keel_pool_init(void) {
+    KeelPool* pool = &_keel_pool;
+    if (pool->init_state != 0) return;
+    pool->init_state = -1;
+#ifdef __APPLE__
+    /* Caller thread: ask for the same performance-core placement as the
+       workers, otherwise default-QoS execution drifts between P and E cores
+       and back-to-back kernel latency varies by >2x. */
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    if (keel_parallel_disabled()) return;
+    int nshards = 0;
+    const char* env_shards = getenv("KEEL_PARALLEL_SHARDS");
+    if (env_shards && env_shards[0]) {
+        nshards = atoi(env_shards);
+    } else {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        /* Keep the default shard set small enough that every worker stays
+           resident on a performance core; more shards are available through
+           KEEL_PARALLEL_SHARDS for workloads that want them. */
+        nshards = ncpu > 1 ? (int)ncpu : 2;
+        if (nshards > 4) nshards = 4;
+    }
+    if (nshards < 2) return;
+    if (nshards > KEEL_POOL_MAX) nshards = KEEL_POOL_MAX;
+    int want = nshards - 1;
+    pthread_attr_t attr;
+    int have_attr = pthread_attr_init(&attr) == 0;
+    if (have_attr) {
+        (void)pthread_attr_setstacksize(&attr, 256 * 1024);
+    }
+    int created = 0;
+    for (int i = 0; i < want; i++) {
+        if (pthread_create(&pool->threads[i], have_attr ? &attr : NULL,
+                           keel_pool_worker, (void*)(intptr_t)i) != 0) {
+            break;
+        }
+        created++;
+    }
+    if (have_attr) pthread_attr_destroy(&attr);
+    if (created <= 0) return;
+    pool->nworkers = created;
+    pool->init_state = 1;
+}
+
+static int keel_pool_shards(void) {
+    KeelPool* pool = &_keel_pool;
+    if (pool->init_state == 0) keel_pool_init();
+    if (pool->init_state != 1) return 0;
+    return pool->nworkers + 1;
+}
+
+static int keel_pool_dispatch(KeelShardFn fn, void* arg) {
+    KeelPool* pool = &_keel_pool;
+    if (pool->init_state == 0) keel_pool_init();
+    if (pool->init_state != 1 || pool->nworkers <= 0) return 0;
+    pool->fn = fn;
+    pool->arg = arg;
+    __atomic_store_n(&pool->active, pool->nworkers, __ATOMIC_RELAXED);
+    uint64_t g = __atomic_load_n(&pool->gen, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&pool->gen, g, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&pool->sleepers, __ATOMIC_SEQ_CST) > 0) {
+        pthread_mutex_lock(&pool->mu);
+        pthread_cond_broadcast(&pool->cv);
+        pthread_mutex_unlock(&pool->mu);
+    }
+    fn(arg, 0);
+    while (__atomic_load_n(&pool->active, __ATOMIC_ACQUIRE) != 0) {
+        KEEL_CPU_RELAX();
+    }
+    return 1;
+}
+
+#ifdef _OPENMP
+static int keel_omp_threads(void) {
+    if (keel_parallel_disabled()) return 0;
+    int nt = 0;
+    const char* env_shards = getenv("KEEL_PARALLEL_SHARDS");
+    if (env_shards && env_shards[0]) nt = atoi(env_shards);
+    if (nt <= 0) nt = omp_get_max_threads();
+    if (nt < 2) return 0;
+    if (nt > KEEL_POOL_MAX) nt = KEEL_POOL_MAX;
+    return nt;
+}
+#endif
 
 #define KEEL_RET(v) do { return (v); } while (0)
 
@@ -814,11 +1286,1064 @@ def _gen_guard(index: int, arg_obj: str, name: str, type_name: str) -> list[str]
     raise BCCompileError(f"unsupported argument type {type_name!r} for {name}")
 
 
-def generate_c(ir: Mapping[str, Any], *, optimize: bool = True) -> str:
+# ---------------------------------------------------------------------------
+# M6-S8: vectorized / parallel fast-loop C emission
+# ---------------------------------------------------------------------------
+
+
+def _fast_float_literal(value: Any) -> str:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return f"((double)INT64_C({value}))"
+    return _literal(value)
+
+
+def _fast_atom_key(node: Mapping[str, Any]) -> tuple[str, Any] | None:
+    op = node.get("op")
+    if op == "elem":
+        return ("elem", None)
+    if op == "field":
+        return ("field", node.get("slot"))
+    if op == "subscr":
+        return ("subscr", node.get("container"))
+    return None
+
+
+def _fast_expr_atoms(node: Any, out: list[tuple[str, Any]]) -> None:
+    if not isinstance(node, Mapping):
+        return
+    key = _fast_atom_key(node)
+    if key is not None and key not in out:
+        out.append(key)
+    for name in ("left", "right", "src"):
+        child = node.get(name)
+        if isinstance(child, Mapping):
+            _fast_expr_atoms(child, out)
+
+
+def _fast_expr_vars(node: Any, out: set[str]) -> None:
+    if not isinstance(node, Mapping):
+        return
+    if node.get("op") == "var" and isinstance(node.get("name"), str):
+        out.add(node["name"])
+    for name in ("left", "right", "src"):
+        child = node.get(name)
+        if isinstance(child, Mapping):
+            _fast_expr_vars(child, out)
+
+
+def _fast_atom(ctx: Mapping[str, Any], key: tuple[str, Any], idx_expr: Any) -> str:
+    if ctx.get("array"):
+        return f"{ctx['cols'][key]}[{idx_expr}]"
+    return ctx["scalars"][key]
+
+
+def _fast_expr(
+    node: Mapping[str, Any],
+    ctx: Mapping[str, Any],
+    idx_expr: Any,
+    acc_expr: str | None,
+    vars_table: Mapping[str, str],
+) -> str:
+    op = node.get("op")
+    if op == "const":
+        return _fast_float_literal(node["value"])
+    if op == "var":
+        name = node["name"]
+        if ctx.get("vars") == "args":
+            return f"a->iv_{_cname(name)}"
+        if vars_table.get(name) == "float":
+            return _cname(name)
+        return f"((double)({_cname(name)}))"
+    if op == "acc":
+        return acc_expr if acc_expr is not None else "0.0"
+    if op in ("elem", "field", "subscr"):
+        key = _fast_atom_key(node)
+        if key is None:
+            raise BCCompileError(f"invalid fast-loop atom {node!r}")
+        return _fast_atom(ctx, key, idx_expr)
+    if op == "binop":
+        left = _fast_expr(node["left"], ctx, idx_expr, acc_expr, vars_table)
+        right = _fast_expr(node["right"], ctx, idx_expr, acc_expr, vars_table)
+        symbol = {"add": "+", "sub": "-", "mul": "*"}[node["kind"]]
+        return f"(({left}) {symbol} ({right}))"
+    if op == "unary":
+        src = _fast_expr(node["src"], ctx, idx_expr, acc_expr, vars_table)
+        return f"(-({src}))"
+    raise BCCompileError(f"unsupported fast-loop expression {op!r}")
+
+
+def _fast_cond(
+    cond: Mapping[str, Any],
+    ctx: Mapping[str, Any],
+    idx_expr: Any,
+    acc_expr: str | None,
+    vars_table: Mapping[str, str],
+    *,
+    elem_override: str | None = None,
+) -> str:
+    if elem_override is not None and cond.get("left", {}).get("op") != "acc":
+        left = elem_override
+    else:
+        left = _fast_expr(cond["left"], ctx, idx_expr, acc_expr, vars_table)
+    right = _fast_expr(cond["right"], ctx, idx_expr, acc_expr, vars_table)
+    return f"(({left}) {cond['cmp']} ({right}))"
+
+
+def _fast_spec(desc: Mapping[str, Any], vars_table: Mapping[str, str]) -> dict[str, Any]:
+    mode = desc["mode"]
+    kind = desc["kind"]
+    exprs: list[Mapping[str, Any]] = []
+    if mode == "sum":
+        exprs = [acc["expr"] for acc in desc["accs"]]
+    elif mode == "count":
+        exprs = [desc["cond"]["left"], desc["cond"]["right"]]
+    else:
+        exprs = [desc["cond"]["left"]]
+    atoms: list[tuple[str, Any]] = []
+    for expr in exprs:
+        _fast_expr_atoms(expr, atoms)
+    if kind == "foreach":
+        col_keys = [("elem", None)]
+    elif kind == "record":
+        col_keys = sorted(
+            [key for key in atoms if key[0] == "field"], key=lambda key: key[1]
+        )
+    else:
+        col_keys = [("subscr", name) for name in desc["indexed"]]
+    if not col_keys:
+        raise BCCompileError(f"fast loop {desc['header']} has no data columns")
+    col_map = {key: index for index, key in enumerate(col_keys)}
+    for key in atoms:
+        if key not in col_map:
+            raise BCCompileError(f"fast loop {desc['header']} atom {key!r} has no column")
+    ivars_set: set[str] = set()
+    for expr in exprs:
+        _fast_expr_vars(expr, ivars_set)
+    # The accumulator variable in max/min is rendered via `acc`, not a var.
+    excluded = {desc["count_var"]} if mode == "count" else set()
+    if mode == "max" or mode == "min":
+        excluded.add(desc["acc_var"])
+    for acc in desc.get("accs") or []:
+        excluded.add(acc["var"])
+    ivars = sorted(ivars_set - excluded)
+    nval = 0
+    if kind == "foreach":
+        nval = 1
+    elif kind == "range":
+        nval = len(desc["indexed"])
+    return {
+        "col_keys": col_keys,
+        "col_map": col_map,
+        "ivars": ivars,
+        "nval": nval,
+    }
+
+
+def _fast_pragmas() -> list[str]:
+    return [
+        "        #if defined(__clang__)",
+        "        #pragma clang loop vectorize(enable)",
+        "        #endif",
+        "        #if defined(_OPENMP)",
+        "        #pragma omp simd",
+        "        #endif",
+    ]
+
+
+def _emit_fused_shard_lines(
+    desc: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    ctx: Mapping[str, Any],
+    vars_table: Mapping[str, str],
+    indent: str,
+) -> list[str]:
+    """Fused pointer-validation + reduction over cached affine runs.
+
+    Mutable lists must prove the live item array still matches the cached
+    float snapshot on every call. Validating first and computing second
+    streams two arrays sequentially; this path walks the pointer runs and the
+    value cache together in one pass so both memory streams overlap. Only
+    sum (4-lane policy, same combine as the non-fused path) and integer count
+    use it; any mismatch aborts the shard exactly like split validation so the
+    caller rebuilds + replays. Locals are named per input (not arrays) so the
+    compiler keeps every pointer/cursor in registers across the inner loop.
+    """
+    mode = desc["mode"]
+    nval = int(spec["nval"])
+    K = len(desc.get("accs") or [])
+    cond = desc.get("cond") if mode == "count" else None
+    lines: list[str] = []
+    run_cond = " && ".join(
+        f"a->val{k} && a->runs{k} && a->nruns{k} > 0" for k in range(nval)
+    )
+    lines.append(f"{indent}if (cnt > 0 && {run_cond}) {{")
+    p = indent + "    "
+    for k in range(nval):
+        lines.append(
+            f"{p}const KeelNumRun* _runs{k} = a->runs{k}; "
+            f"int64_t _nr{k} = a->nruns{k}; "
+            f"const PyObject* const* _lv{k} = a->lv{k};"
+        )
+        lines.append(f"{p}int64_t _ri{k};")
+        lines.append(
+            f"{p}{{ int64_t _lo = 0, _hi = _nr{k}; "
+            f"while (_lo < _hi) {{ int64_t _mid = _lo + (_hi - _lo) / 2; "
+            f"if (_runs{k}[_mid].start + _runs{k}[_mid].count <= start) "
+            f"_lo = _mid + 1; else _hi = _mid; }} _ri{k} = _lo; }}"
+        )
+        lines.append(
+            f"{p}if (_ri{k} >= _nr{k}) {{ a->err[tid] = 1; return; }}"
+        )
+
+    def chunk_loop(init: list[str], inner: list[str], finish: list[str]) -> None:
+        lines.append(f"{p}{{")
+        q = p + "    "
+        lines.append(f"{q}int64_t _i = start;")
+        lines.extend(f"{q}{ln}" for ln in init)
+        lines.append(f"{q}while (_i < end) {{")
+        r = q + "    "
+        lines.append(f"{r}int64_t _b = end;")
+        for k in range(nval):
+            lines.append(
+                f"{r}while (_ri{k} < _nr{k} && "
+                f"_runs{k}[_ri{k}].start + _runs{k}[_ri{k}].count <= _i) _ri{k}++;"
+            )
+            lines.append(f"{r}if (_ri{k} >= _nr{k}) {{ a->err[tid] = 1; return; }}")
+            lines.append(f"{r}const KeelNumRun* _run{k} = &_runs{k}[_ri{k}];")
+            lines.append(f"{r}int64_t _rend{k} = _run{k}->start + _run{k}->count;")
+            lines.append(f"{r}if (_rend{k} < _b) _b = _rend{k};")
+            lines.append(f"{r}uintptr_t _st{k} = (uintptr_t)_run{k}->stride;")
+            lines.append(
+                f"{r}uintptr_t _e{k} = (uintptr_t)_run{k}->base + "
+                f"_st{k} * (uint64_t)(_i - _run{k}->start);"
+            )
+            lines.append(f"{r}(void)_st{k}; (void)_e{k};")
+        lines.append(f"{r}int64_t _len = _b - _i;")
+        lines.append(f"{r}int _bad = 0;")
+        lines.append(f"{r}(void)_len; (void)_bad;")
+        lines.extend(f"{r}{ln}" if ln else "" for ln in inner)
+        lines.append(f"{r}if (_bad) {{ a->err[tid] = 1; return; }}")
+        lines.append(f"{r}_i = _b;")
+        for k in range(nval):
+            lines.append(f"{r}if (_i >= _rend{k}) _ri{k}++;")
+        lines.append(f"{q}}}")
+        lines.extend(f"{q}{ln}" for ln in finish)
+        lines.append(f"{p}}}")
+
+    def emit_check4(body: list[str], idx_base: str, indent_str: str) -> None:
+        parts = []
+        for kk in range(nval):
+            for lane in range(4):
+                off = "" if lane == 0 else f" + {lane}"
+                step = "" if lane == 0 else f" + _st{kk} * {lane}u"
+                parts.append(
+                    f"((uintptr_t)_lv{kk}[{idx_base}{off}] != "
+                    f"(_e{kk}{step}))"
+                )
+        body.append(f"{indent_str}_bad |= " + " | ".join(parts) + ";")
+        for kk in range(nval):
+            body.append(f"{indent_str}_e{kk} += _st{kk} * 4u;")
+
+    def emit_check1(body: list[str], idx_base: str, indent_str: str) -> None:
+        parts = [
+            f"((uintptr_t)_lv{kk}[{idx_base}] != _e{kk})"
+            for kk in range(nval)
+        ]
+        body.append(f"{indent_str}_bad |= " + " | ".join(parts) + ";")
+        for kk in range(nval):
+            body.append(f"{indent_str}_e{kk} += _st{kk};")
+
+    if mode == "count":
+        lines.append(f"{p}if (a->sequential) {{")
+        seq_body: list[str] = []
+        seq_body.append("int64_t _j;")
+        seq_body.append("for (_j = 0; _j < _len; _j++) {")
+        idx = "(_i + _j)"
+        emit_check1(seq_body, idx, "    ")
+        compare = _fast_cond(cond, ctx, idx, None, vars_table)
+        seq_body.append(f"    if ({compare}) {{")
+        seq_body.append("        if (_c == INT64_MAX) { a->err[tid] = 1; return; }")
+        seq_body.append("        _c++;")
+        seq_body.append("    }")
+        seq_body.append("}")
+        chunk_loop(
+            ["int64_t _c = a->init_i;"],
+            seq_body,
+            ["a->out_i[tid] = _c;", "return;"],
+        )
+        lines.append(f"{p}}} else {{")
+        vec_body: list[str] = []
+        vec_body.append("int64_t _j;")
+        vec_body.append("#if defined(__clang__)")
+        vec_body.append("#pragma clang loop vectorize(enable)")
+        vec_body.append("#endif")
+        vec_body.append("for (_j = 0; _j < _len; _j++) {")
+        idx = "(_i + _j)"
+        emit_check1(vec_body, idx, "    ")
+        compare = _fast_cond(cond, ctx, idx, None, vars_table)
+        vec_body.append(f"    if ({compare}) _c++;")
+        vec_body.append("}")
+        chunk_loop(
+            ["int64_t _c = 0;"],
+            vec_body,
+            ["a->out_i[tid] = _c;", "return;"],
+        )
+        lines.append(f"{p}}}")
+    else:  # sum
+        lines.append(f"{p}if (a->sequential) {{")
+        seq_body = []
+        seq_body.append("int64_t _j;")
+        seq_body.append("for (_j = 0; _j < _len; _j++) {")
+        idx = "(_i + _j)"
+        emit_check1(seq_body, idx, "    ")
+        for a_idx, acc in enumerate(desc["accs"]):
+            expr = _fast_expr(acc["expr"], ctx, idx, None, vars_table)
+            seq_body.append(f"    _fs{a_idx} += {expr};")
+        seq_body.append("}")
+        chunk_loop(
+            [f"double _fs{a_idx} = a->init_d[{a_idx}];" for a_idx in range(K)],
+            seq_body,
+            [f"a->out_d[{a_idx}][tid] = _fs{a_idx};" for a_idx in range(K)]
+            + ["return;"],
+        )
+        lines.append(f"{p}}} else {{")
+        vec_body = []
+        vec_body.append("int64_t _j = 0;")
+        vec_body.append("#if defined(__clang__)")
+        vec_body.append("#pragma clang loop vectorize(enable)")
+        vec_body.append("#endif")
+        vec_body.append("for (; _j + 3 < _len; _j += 4) {")
+        emit_check4(vec_body, "(_i + _j)", "    ")
+        for lane in range(4):
+            idx = f"(_i + _j + {lane})" if lane else "(_i + _j)"
+            for a_idx, acc in enumerate(desc["accs"]):
+                expr = _fast_expr(acc["expr"], ctx, idx, None, vars_table)
+                vec_body.append(f"    _l{a_idx}_{lane} += {expr};")
+        vec_body.append("}")
+        vec_body.append("for (; _j < _len; _j++) {")
+        idx = "(_i + _j)"
+        emit_check1(vec_body, idx, "    ")
+        for a_idx, acc in enumerate(desc["accs"]):
+            expr = _fast_expr(acc["expr"], ctx, idx, None, vars_table)
+            vec_body.append(f"    _l{a_idx}_0 += {expr};")
+        vec_body.append("}")
+        init = [
+            f"double _l{a_idx}_0 = 0.0, _l{a_idx}_1 = 0.0, "
+            f"_l{a_idx}_2 = 0.0, _l{a_idx}_3 = 0.0;"
+            for a_idx in range(K)
+        ]
+        finish = []
+        for a_idx in range(K):
+            finish.append(
+                f"double _sum{a_idx} = (_l{a_idx}_0 + _l{a_idx}_1) + "
+                f"(_l{a_idx}_2 + _l{a_idx}_3);"
+            )
+            finish.append(f"a->out_d[{a_idx}][tid] = _sum{a_idx};")
+        finish.append("return;")
+        chunk_loop(init, vec_body, finish)
+        lines.append(f"{p}}}")
+    lines.append(f"{indent}}}")
+    return lines
+
+
+def _count_zero_mask(
+    desc: Mapping[str, Any], spec: Mapping[str, Any]
+) -> tuple[str, int] | None:
+    """Return (mask_kind, col_index) when the count test is `x > 0.0` or
+    `x < 0.0` (or the reversed form). The numeric cache keeps exact 1-bit
+    predicate masks, so these counts only stream the live pointer array for
+    validation and popcount a 1/64-size bitmap instead of touching fvals."""
+    if desc.get("mode") != "count":
+        return None
+    cond = desc.get("cond") or {}
+    cmp = cond.get("cmp")
+    left = cond.get("left")
+    right = cond.get("right")
+
+    def _is_zero(node: Any) -> bool:
+        return (
+            isinstance(node, Mapping)
+            and node.get("op") == "const"
+            and node.get("type") == "float"
+            and node.get("value") == 0.0
+        )
+
+    def _col(node: Any) -> int | None:
+        if not isinstance(node, Mapping):
+            return None
+        if node.get("op") not in ("elem", "field", "subscr"):
+            return None
+        return spec["col_map"].get(_fast_atom_key(node))
+
+    if cmp not in (">", "<"):
+        return None
+    col = _col(left)
+    if col is not None and _is_zero(right):
+        return ("pos" if cmp == ">" else "neg", col)
+    col = _col(right)
+    if col is not None and _is_zero(left):
+        return ("pos" if cmp == "<" else "neg", col)
+    return None
+
+
+def _fused_shard_eligible(desc: Mapping[str, Any], spec: Mapping[str, Any]) -> bool:
+    if desc.get("mode") not in ("sum", "count"):
+        return False
+    if desc.get("kind") not in ("foreach", "range"):
+        return False
+    if desc.get("mode") == "count" and _count_zero_mask(desc, spec) is not None:
+        return False
+    nval = int(spec.get("nval") or 0)
+    if nval < 1 or nval > 8 or nval != len(spec.get("col_keys") or []):
+        return False
+    return True
+
+
+def _emit_fast_shard_def(
+    desc: Mapping[str, Any],
+    fid: int,
+    spec: Mapping[str, Any],
+    vars_table: Mapping[str, str],
+) -> list[str]:
+    mode = desc["mode"]
+    kind = desc["kind"]
+    args_t = f"KeelFastArgs_{fid}"
+    K = len(desc.get("accs") or [])
+    lines = [
+        "typedef struct {",
+        "    int64_t n;",
+        "    int nshards;",
+        "    int sequential;",
+        "    int err[KEEL_POOL_MAX];",
+    ]
+    if mode == "sum":
+        lines.append(f"    double init_d[{K}];")
+        lines.append(f"    double out_d[{K}][KEEL_POOL_MAX];")
+    elif mode == "count":
+        lines.append("    int64_t init_i;")
+        lines.append("    int64_t out_i[KEEL_POOL_MAX];")
+    else:
+        lines.append("    double init_d;")
+        lines.append("    double out_d[KEEL_POOL_MAX];")
+    for k in range(len(spec["col_keys"])):
+        lines.append(f"    const double* c{k};")
+    for k in range(spec["nval"]):
+        lines.append(f"    const PyObject* const* lv{k};")
+        lines.append(f"    const PyObject* const* cv{k};")
+        lines.append(f"    int val{k};")
+        lines.append(f"    const KeelNumRun* runs{k};")
+        lines.append(f"    int64_t nruns{k};")
+        lines.append(f"    const uint64_t* pos{k};")
+        lines.append(f"    const uint64_t* neg{k};")
+        lines.append(f"    int64_t nwords{k};")
+    for var in spec["ivars"]:
+        lines.append(f"    double iv_{_cname(var)};")
+    lines.extend([f"}} {args_t};", ""])
+
+    lines.append(f"static void keel_fast_{fid}_shard(void* vp, int tid) {{")
+    lines.append(f"    {args_t}* a = ({args_t}*)vp;")
+    lines.append("    int nt = a->nshards;")
+    lines.append("    int64_t base = a->n / nt, rem = a->n % nt;")
+    lines.append("    int64_t start = tid * base + (tid < rem ? tid : rem);")
+    lines.append("    int64_t cnt = base + (tid < rem ? 1 : 0);")
+    lines.append("    int64_t end = start + cnt;")
+    lines.append("    a->err[tid] = 0;")
+    for k in range(len(spec["col_keys"])):
+        lines.append(
+            f"    const double* restrict _v{k} = "
+            f"(const double*)__builtin_assume_aligned(a->c{k}, 64);"
+        )
+    ctx = {
+        "array": True,
+        "cols": {key: f"_v{i}" for key, i in spec["col_map"].items()},
+        "vars": "args",
+    }
+    if _fused_shard_eligible(desc, spec):
+        lines.extend(_emit_fused_shard_lines(desc, spec, ctx, vars_table, "    "))
+    for k in range(spec["nval"]):
+        lines.append(f"    if (a->val{k}) {{")
+        lines.append(f"        if (a->runs{k}) {{")
+        lines.append(
+            f"            if (!a->lv{k} || !keel_num_runs_match(a->runs{k}, "
+            f"a->nruns{k}, a->lv{k}, start, end)) "
+            "{ a->err[tid] = 1; return; }"
+        )
+        lines.append(f"        }} else if (cnt > 0) {{")
+        lines.append(
+            f"            if (!a->lv{k} || !a->cv{k} || "
+            f"memcmp(a->lv{k} + start, a->cv{k} + start, "
+            f"(size_t)cnt * sizeof(PyObject*)) != 0) "
+            "{ a->err[tid] = 1; return; }"
+        )
+        lines.append("        }")
+        lines.append("    }")
+    lines.append("    int64_t _i;")
+    if mode == "sum":
+        lines.append("    if (a->sequential) {")
+        for k in range(K):
+            lines.append(f"        double _sum{k} = a->init_d[{k}];")
+        lines.append("        for (_i = start; _i < end; _i++) {")
+        for k, acc in enumerate(desc["accs"]):
+            expr = _fast_expr(acc["expr"], ctx, "_i", None, vars_table)
+            lines.append(f"            _sum{k} += {expr};")
+        lines.append("        }")
+        for k in range(K):
+            lines.append(f"        a->out_d[{k}][tid] = _sum{k};")
+        lines.append("    } else {")
+        for k in range(K):
+            lines.append(
+                f"        double _l{k}_0 = 0.0, _l{k}_1 = 0.0, "
+                f"_l{k}_2 = 0.0, _l{k}_3 = 0.0;"
+            )
+        lines.append("        _i = start;")
+        lines.extend(_fast_pragmas())
+        lines.append("        for (; _i + 3 < end; _i += 4) {")
+        for k, acc in enumerate(desc["accs"]):
+            for lane in range(4):
+                idx_expr = "_i" if lane == 0 else f"(_i + {lane})"
+                expr = _fast_expr(acc["expr"], ctx, idx_expr, None, vars_table)
+                lines.append(f"            _l{k}_{lane} += {expr};")
+        lines.append("        }")
+        for k in range(K):
+            lines.append(
+                f"        double _sum{k} = "
+                f"(_l{k}_0 + _l{k}_1) + (_l{k}_2 + _l{k}_3);"
+            )
+        lines.append("        for (; _i < end; _i++) {")
+        for k, acc in enumerate(desc["accs"]):
+            expr = _fast_expr(acc["expr"], ctx, "_i", None, vars_table)
+            lines.append(f"            _sum{k} += {expr};")
+        lines.append("        }")
+        for k in range(K):
+            lines.append(f"        a->out_d[{k}][tid] = _sum{k};")
+        lines.append("    }")
+    elif mode == "count":
+        cond = desc["cond"]
+        mask = _count_zero_mask(desc, spec)
+        if mask is not None:
+            kind_name, col = mask
+            lines.append(
+                f"    const uint64_t* _mask = a->{kind_name}{col};"
+            )
+            lines.append(f"    int64_t _nw = a->nwords{col};")
+            lines.append("    if (a->sequential) {")
+            lines.append("        int64_t _c = a->init_i;")
+            lines.append(
+                "        int64_t _add = keel_mask_popcount(_mask, _nw, start, end);"
+            )
+            lines.append(
+                "        if (_add < 0 || _c > INT64_MAX - _add) "
+                "{ a->err[tid] = 1; return; }"
+            )
+            lines.append("        _c += _add;")
+            lines.append("        a->out_i[tid] = _c;")
+            lines.append("    } else {")
+            lines.append(
+                "        a->out_i[tid] = keel_mask_popcount(_mask, _nw, start, end);"
+            )
+            lines.append("    }")
+        else:
+            lines.append("    if (a->sequential) {")
+            lines.append("        int64_t _c = a->init_i;")
+            lines.append("        for (_i = start; _i < end; _i++) {")
+            lines.append(f"            if ({_fast_cond(cond, ctx, '_i', None, vars_table)}) {{")
+            lines.append("                if (_c == INT64_MAX) { a->err[tid] = 1; return; }")
+            lines.append("                _c++;")
+            lines.append("            }")
+            lines.append("        }")
+            lines.append("        a->out_i[tid] = _c;")
+            lines.append("    } else {")
+            lines.append("        int64_t _c = 0;")
+            lines.extend(_fast_pragmas())
+            lines.append("        for (_i = start; _i < end; _i++) {")
+            lines.append(
+                f"            if ({_fast_cond(cond, ctx, '_i', None, vars_table)}) _c++;"
+            )
+            lines.append("        }")
+            lines.append("        a->out_i[tid] = _c;")
+            lines.append("    }")
+    else:
+        cond = desc["cond"]
+        elem_ast = cond["left"]
+        op = ">" if mode == "max" else "<"
+        lane_init = "-INFINITY" if mode == "max" else "INFINITY"
+        lines.append("    if (a->sequential) {")
+        lines.append("        double _m = a->init_d;")
+        lines.append("        for (_i = start; _i < end; _i++) {")
+        expr = _fast_expr(elem_ast, ctx, "_i", None, vars_table)
+        lines.append(f"            double _x = {expr};")
+        compare = _fast_cond(
+            cond, ctx, "_i", "_m", vars_table, elem_override="_x"
+        )
+        lines.append(f"            if ({compare}) _m = _x;")
+        lines.append("        }")
+        lines.append("        a->out_d[tid] = _m;")
+        lines.append("        return;")
+        lines.append("    }")
+        # Vectorized max/min. Semantics of `if x > m: m = x` are preserved:
+        # NaN elements never update, a NaN initial accumulator sticks, and
+        # signed-zero ties keep the first zero in scan order (rare scalar
+        # replay below when the result is zero and the init value is not).
+        lines.append("    double _m = a->init_d;")
+        lines.append("    if (isnan(_m)) { a->out_d[tid] = _m; return; }")
+        lines.append(
+            f"    double _l0 = {lane_init}, _l1 = {lane_init}, "
+            f"_l2 = {lane_init}, _l3 = {lane_init};"
+        )
+        lines.append("    _i = start;")
+        lines.extend(_fast_pragmas())
+        lines.append("    for (; _i + 3 < end; _i += 4) {")
+        for lane in range(4):
+            idx_expr = "_i" if lane == 0 else f"(_i + {lane})"
+            expr = _fast_expr(elem_ast, ctx, idx_expr, None, vars_table)
+            lines.append(f"        double _x{lane} = {expr};")
+            lines.append(f"        if (_x{lane} {op} _l{lane}) _l{lane} = _x{lane};")
+        lines.append("    }")
+        lines.append("    double _r = _m;")
+        for lane in range(4):
+            lines.append(f"    if (_l{lane} {op} _r) _r = _l{lane};")
+        lines.append("    for (; _i < end; _i++) {")
+        expr = _fast_expr(elem_ast, ctx, "_i", None, vars_table)
+        lines.append(f"        double _xt = {expr};")
+        lines.append(f"        if (_xt {op} _r) _r = _xt;")
+        lines.append("    }")
+        lines.append("    if (_r == 0.0 && _m != 0.0) {")
+        lines.append("        _r = _m;")
+        lines.append("        for (_i = start; _i < end; _i++) {")
+        expr = _fast_expr(elem_ast, ctx, "_i", None, vars_table)
+        lines.append(f"            double _xz = {expr};")
+        lines.append(f"            if (_xz {op} _r) _r = _xz;")
+        lines.append("        }")
+        lines.append("    }")
+        lines.append("    a->out_d[tid] = _r;")
+    lines.append("}")
+    return lines
+
+
+def _fast_fill_ivars(
+    spec: Mapping[str, Any], vars_table: Mapping[str, str], indent: str
+) -> list[str]:
+    lines: list[str] = []
+    for var in spec["ivars"]:
+        if vars_table.get(var) == "float":
+            src = _cname(var)
+        else:
+            src = f"((double)({_cname(var)}))"
+        lines.append(f"{indent}_args.iv_{_cname(var)} = {src};")
+    return lines
+
+
+def _fast_fill_init(
+    desc: Mapping[str, Any], indent: str
+) -> list[str]:
+    mode = desc["mode"]
+    lines: list[str] = []
+    if mode == "sum":
+        for k, acc in enumerate(desc["accs"]):
+            lines.append(f"{indent}_args.init_d[{k}] = {_cname(acc['var'])};")
+    elif mode == "count":
+        lines.append(f"{indent}_args.init_i = {_cname(desc['count_var'])};")
+    else:
+        lines.append(f"{indent}_args.init_d = {_cname(desc['acc_var'])};")
+    return lines
+
+
+def _fast_merge_lines(
+    desc: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    indent: str,
+    vars_table: Mapping[str, str],
+) -> list[str]:
+    mode = desc["mode"]
+    lines: list[str] = []
+    if mode == "sum":
+        for k, acc in enumerate(desc["accs"]):
+            var = _cname(acc["var"])
+            lines.append(f"{indent}double _r{k} = {var};")
+            lines.append(
+                f"{indent}for (int _t = 0; _t < _args.nshards; _t++) "
+                f"_r{k} += _args.out_d[{k}][_t];"
+            )
+            lines.append(f"{indent}{var} = _r{k};")
+    elif mode == "count":
+        var = _cname(desc["count_var"])
+        lines.append(f"{indent}int64_t _tot = 0;")
+        lines.append(
+            f"{indent}for (int _t = 0; _t < _args.nshards; _t++) "
+            "_tot += _args.out_i[_t];"
+        )
+        lines.append(f"{indent}if ({var} > INT64_MAX - _tot) KEEL_RET(1);")
+        lines.append(f"{indent}{var} += _tot;")
+    else:
+        var = _cname(desc["acc_var"])
+        cond = desc["cond"]
+        lines.append(f"{indent}double _rm = {var};")
+        lines.append(
+            f"{indent}for (int _t = 0; _t < _args.nshards; _t++) {{"
+        )
+        lines.append(f"{indent}    double _sv = _args.out_d[_t];")
+        compare = _fast_cond(
+            cond,
+            {"vars": "args", "array": False, "cols": {}, "scalars": {}},
+            "0",
+            "_rm",
+            vars_table,
+            elem_override="_sv",
+        )
+        lines.append(f"{indent}    if ({compare}) _rm = _sv;")
+        lines.append(f"{indent}}}")
+        lines.append(f"{indent}{var} = _rm;")
+    return lines
+
+
+def _fast_single_assign(
+    desc: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    indent: str,
+    vars_table: Mapping[str, str],
+) -> list[str]:
+    mode = desc["mode"]
+    lines: list[str] = [f"{indent}if (_args.sequential) {{"]
+    if mode == "sum":
+        for k, acc in enumerate(desc["accs"]):
+            lines.append(f"{indent}    {_cname(acc['var'])} = _args.out_d[{k}][0];")
+    elif mode == "count":
+        lines.append(
+            f"{indent}    {_cname(desc['count_var'])} = _args.out_i[0];"
+        )
+    else:
+        lines.append(
+            f"{indent}    {_cname(desc['acc_var'])} = _args.out_d[0];"
+        )
+    lines.append(f"{indent}}} else {{")
+    # For a single vectorized shard, the shard partials exclude the initial
+    # accumulator value (sum/count) or include it (max/min merge is idempotent).
+    lines.extend(
+        _fast_merge_lines(desc, spec, indent + "    ", vars_table)
+    )
+    lines.append(f"{indent}}}")
+    return lines
+
+
+def _emit_fast_main(
+    desc: Mapping[str, Any],
+    fid: int,
+    spec: Mapping[str, Any],
+    vars_table: Mapping[str, str],
+    parallel: bool,
+) -> list[str]:
+    mode = desc["mode"]
+    kind = desc["kind"]
+    args_t = f"KeelFastArgs_{fid}"
+    shard = f"keel_fast_{fid}_shard"
+    lines: list[str] = []
+    suffix = ""
+    if desc.get("fused_headers"):
+        suffix = " (fused)"
+    lines.append(f"    /* keel fast loop: {mode}{suffix} */")
+    lines.append("    {")
+    lines.append("        KeelFastArgs_" + str(fid) + " _args;")
+    lines.append("        (void)_args;")
+    # ------------------------------------------------------------------
+    # Record loops always read contiguous shadow columns.
+    # ------------------------------------------------------------------
+    if kind == "record":
+        iter_var = _cname(desc["iter_var"])
+        lines.append(f"        KeelShadow* _sh = {iter_var}.shadow;")
+        lines.append("        if (!_sh) KEEL_RET(1);")
+        for k, (_, slot) in enumerate(spec["col_keys"]):
+            lines.append(
+                f"        if (_sh->ncols <= {slot} || _sh->tags[{slot}] != 0) KEEL_RET(1);"
+            )
+            lines.append(f"        const double* _c{k} = _sh->fcols[{slot}];")
+        lines.append("        int64_t _n = _sh->len;")
+        if not parallel:
+            lines.append("        _args.n = _n;")
+            lines.append("        _args.nshards = 1;")
+            lines.append("        _args.sequential = 1;")
+            for k in range(len(spec["col_keys"])):
+                lines.append(f"        _args.c{k} = _c{k};")
+            lines.extend(_fast_fill_init(desc, "        "))
+            lines.extend(_fast_fill_ivars(spec, vars_table, "        "))
+            lines.append(f"        {shard}(&_args, 0);")
+            lines.append("        if (_args.err[0]) KEEL_RET(1);")
+            lines.extend(_fast_single_assign(desc, spec, "        ", vars_table))
+        else:
+            lines.append("        _args.n = _n;")
+            for k in range(len(spec["col_keys"])):
+                lines.append(f"        _args.c{k} = _c{k};")
+            lines.extend(_fast_fill_init(desc, "        "))
+            lines.extend(_fast_fill_ivars(spec, vars_table, "        "))
+            lines.append("        int _done = 0;")
+            lines.append("        if (_n >= KEEL_PARALLEL_MIN_N) {")
+            lines.append("            int _nt = 0;")
+            lines.append("            #ifdef _OPENMP")
+            lines.append("            _nt = keel_omp_threads();")
+            lines.append("            #else")
+            lines.append("            _nt = keel_pool_shards();")
+            lines.append("            #endif")
+            lines.append("            if (_nt > 1) {")
+            lines.append("                _args.nshards = _nt;")
+            lines.append("                _args.sequential = 0;")
+            lines.append("                #ifdef _OPENMP")
+            lines.append(
+                "                #pragma omp parallel for schedule(static, 1) num_threads(_nt)"
+            )
+            lines.append(
+                f"                for (int _tid = 0; _tid < _nt; _tid++) {shard}(&_args, _tid);"
+            )
+            lines.append("                int _err = 0;")
+            lines.append(
+                "                for (int _t = 0; _t < _nt; _t++) _err |= _args.err[_t];"
+            )
+            lines.append("                if (!_err) {")
+            lines.extend(
+                _fast_merge_lines(desc, spec, "                    ", vars_table)
+            )
+            lines.append("                    _done = 1;")
+            lines.append("                }")
+            lines.append("                #else")
+            lines.append(
+                f"                if (keel_pool_dispatch({shard}, &_args)) {{"
+            )
+            lines.append("                    int _err = 0;")
+            lines.append(
+                "                    for (int _t = 0; _t < _nt; _t++) _err |= _args.err[_t];"
+            )
+            lines.append("                    if (!_err) {")
+            lines.extend(
+                _fast_merge_lines(desc, spec, "                        ", vars_table)
+            )
+            lines.append("                        _done = 1;")
+            lines.append("                    }")
+            lines.append("                }")
+            lines.append("                #endif")
+            lines.append("            }")
+            lines.append("        }")
+            lines.append("        if (!_done) {")
+            lines.append("            _args.nshards = 1;")
+            lines.append(
+                "            _args.sequential = (_n < KEEL_PARALLEL_MIN_N) ? 1 : 0;"
+            )
+            lines.append(f"            {shard}(&_args, 0);")
+            lines.append("            if (_args.err[0]) KEEL_RET(1);")
+            lines.extend(
+                _fast_single_assign(desc, spec, "            ", vars_table)
+            )
+            lines.append("        }")
+        lines.append("    }")
+        return lines
+
+    # ------------------------------------------------------------------
+    # Numeric foreach / range loops: small n stays zero-copy direct and
+    # bit-exact; large n uses the contiguous aligned value cache.
+    # ------------------------------------------------------------------
+    if kind == "foreach":
+        seqs = [desc["source"]]
+        indexed = [desc["source"]]
+        raw_index_for_col = [0]
+    else:
+        seqs = list(desc["containers"])
+        indexed = list(desc["indexed"])
+        raw_index_for_col = [seqs.index(c) for c in indexed]
+    lines.append(f"        (void)_args;")
+    for i, container in enumerate(seqs):
+        lines.append(f"        PyObject* _seq{i} = {_cname(container)};")
+        lines.append(
+            f"        if (!PyList_CheckExact(_seq{i}) && !PyTuple_CheckExact(_seq{i})) KEEL_RET(1);"
+        )
+        lines.append(f"        Py_ssize_t _sn{i} = 0; int _st{i} = 0;")
+        lines.append(
+            f"        const PyObject* const* _raw{i} = keel_seq_items_view(_seq{i}, &_sn{i}, &_st{i});"
+        )
+    lines.append("        int64_t _n = (int64_t)_sn0;")
+    for i in range(1, len(seqs)):
+        lines.append(f"        if (_sn{i} < _n) KEEL_RET(1);")
+    # Scalar atom mapping for the direct zero-copy path.
+    scalars: dict[tuple[str, Any], str] = {}
+    if kind == "foreach":
+        scalars[("elem", None)] = "_x0"
+    else:
+        for k, name in enumerate(indexed):
+            scalars[("subscr", name)] = f"_x{k}"
+    ctx_local = {"array": False, "scalars": scalars, "vars": "local"}
+
+    lines.append("        if (_n < KEEL_PARALLEL_MIN_N) {")
+    lines.append("            int64_t _i;")
+    if mode == "sum":
+        for k, acc in enumerate(desc["accs"]):
+            lines.append(f"            double _s{k} = {_cname(acc['var'])};")
+    elif mode == "count":
+        lines.append(f"            int64_t _c = {_cname(desc['count_var'])};")
+    else:
+        lines.append(f"            double _m = {_cname(desc['acc_var'])};")
+    lines.append("            for (_i = 0; _i < _n; _i++) {")
+    for k in range(len(indexed)):
+        raw_idx = raw_index_for_col[k]
+        lines.append(
+            f"                PyObject* _o{k} = (PyObject*)_raw{raw_idx}[_i];"
+        )
+        lines.append(f"                if (!PyFloat_CheckExact(_o{k})) KEEL_RET(1);")
+        lines.append(
+            f"                double _x{k} = PyFloat_AS_DOUBLE(_o{k});"
+        )
+    if mode == "sum":
+        for k, acc in enumerate(desc["accs"]):
+            expr = _fast_expr(acc["expr"], ctx_local, "_i", None, vars_table)
+            lines.append(f"                _s{k} += {expr};")
+    elif mode == "count":
+        compare = _fast_cond(desc["cond"], ctx_local, "_i", None, vars_table)
+        lines.append(f"                if ({compare}) {{")
+        lines.append(
+            "                    if (_c == INT64_MAX) KEEL_RET(1);"
+        )
+        lines.append("                    _c++;")
+        lines.append("                }")
+    else:
+        cond = desc["cond"]
+        elem_expr = _fast_expr(cond["left"], ctx_local, None, None, vars_table)
+        lines.append(f"                double _ev = {elem_expr};")
+        compare = _fast_cond(
+            cond, ctx_local, None, "_m", vars_table, elem_override="_ev"
+        )
+        lines.append(f"                if ({compare}) _m = _ev;")
+    lines.append("            }")
+    if mode == "sum":
+        for k, acc in enumerate(desc["accs"]):
+            lines.append(f"            {_cname(acc['var'])} = _s{k};")
+    elif mode == "count":
+        lines.append(f"            {_cname(desc['count_var'])} = _c;")
+    else:
+        lines.append(f"            {_cname(desc['acc_var'])} = _m;")
+    lines.append("        } else {")
+    # Cache lookup without validation: parallel shards validate their slices.
+    for k in range(len(indexed)):
+        raw_idx = raw_index_for_col[k]
+        lines.append(
+            f"            KeelNumCache* _cache{k} = keel_num_get(_ctx, _seq{raw_idx}, 0);"
+        )
+        lines.append(f"            if (!_cache{k}) KEEL_RET(1);")
+        lines.append(f"            _args.c{k} = _cache{k}->fvals;")
+        lines.append(f"            _args.lv{k} = _raw{raw_idx};")
+        lines.append(
+            f"            _args.cv{k} = (const PyObject* const*)_cache{k}->items;"
+        )
+        lines.append(
+            f"            _args.val{k} = (_cache{k}->is_tuple) ? 0 : 1;"
+        )
+        lines.append(f"            _args.runs{k} = _cache{k}->runs;")
+        lines.append(f"            _args.nruns{k} = _cache{k}->nruns;")
+        lines.append(f"            _args.pos{k} = _cache{k}->posmask;")
+        lines.append(f"            _args.neg{k} = _cache{k}->negmask;")
+        lines.append(f"            _args.nwords{k} = _cache{k}->nmask;")
+    lines.append("            _args.n = _n;")
+    lines.append("            _args.nshards = 1;")
+    lines.append("            _args.sequential = 0;")
+    lines.extend(_fast_fill_init(desc, "            "))
+    lines.extend(_fast_fill_ivars(spec, vars_table, "            "))
+    lines.append("            int _done = 0;")
+    if parallel:
+        lines.append("            int _nt = 0;")
+        lines.append("            #ifdef _OPENMP")
+        lines.append("            _nt = keel_omp_threads();")
+        lines.append("            #else")
+        lines.append("            _nt = keel_pool_shards();")
+        lines.append("            #endif")
+        lines.append("            if (_nt > 1) {")
+        lines.append("                _args.nshards = _nt;")
+        lines.append("                #ifdef _OPENMP")
+        lines.append(
+            "                #pragma omp parallel for schedule(static, 1) num_threads(_nt)"
+        )
+        lines.append(
+            f"                for (int _tid = 0; _tid < _nt; _tid++) {shard}(&_args, _tid);"
+        )
+        lines.append("                int _err = 0;")
+        lines.append(
+            "                for (int _t = 0; _t < _nt; _t++) _err |= _args.err[_t];"
+        )
+        lines.append("                if (!_err) {")
+        lines.extend(
+            _fast_merge_lines(desc, spec, "                    ", vars_table)
+        )
+        lines.append("                    _done = 1;")
+        lines.append("                }")
+        lines.append("                #else")
+        lines.append(
+            f"                if (keel_pool_dispatch({shard}, &_args)) {{"
+        )
+        lines.append("                    int _err = 0;")
+        lines.append(
+            "                    for (int _t = 0; _t < _nt; _t++) _err |= _args.err[_t];"
+        )
+        lines.append("                    if (!_err) {")
+        lines.extend(
+            _fast_merge_lines(desc, spec, "                        ", vars_table)
+        )
+        lines.append("                        _done = 1;")
+        lines.append("                    }")
+        lines.append("                }")
+        lines.append("                #endif")
+        lines.append("            }")
+    lines.append("            if (!_done) {")
+    # Single-threaded path (or fallback after a stale parallel validation):
+    # the shard validates the live list slice itself, so the happy path pays
+    # for exactly one validation pass. Only a detected mutation triggers a
+    # rebuild, after which validation is skipped (val=0) for the replay.
+    lines.append("                _args.nshards = 1;")
+    lines.append("                _args.sequential = 0;")
+    lines.append(f"                {shard}(&_args, 0);")
+    lines.append("                if (_args.err[0]) {")
+    for k in range(len(indexed)):
+        raw_idx = raw_index_for_col[k]
+        lines.append(
+            f"                    _cache{k} = keel_num_get(_ctx, _seq{raw_idx}, 1);"
+        )
+        lines.append(f"                    if (!_cache{k}) KEEL_RET(1);")
+        lines.append(f"                    _args.c{k} = _cache{k}->fvals;")
+        lines.append(
+            f"                    _args.cv{k} = (const PyObject* const*)_cache{k}->items;"
+        )
+        lines.append(f"                    _args.runs{k} = _cache{k}->runs;")
+        lines.append(f"                    _args.nruns{k} = _cache{k}->nruns;")
+        lines.append(f"                    _args.pos{k} = _cache{k}->posmask;")
+        lines.append(f"                    _args.neg{k} = _cache{k}->negmask;")
+        lines.append(f"                    _args.nwords{k} = _cache{k}->nmask;")
+        lines.append(f"                    _args.val{k} = 0;")
+    lines.append(f"                    {shard}(&_args, 0);")
+    lines.append("                    if (_args.err[0]) KEEL_RET(1);")
+    lines.append("                }")
+    lines.extend(
+        _fast_single_assign(desc, spec, "                ", vars_table)
+    )
+    lines.append("            }")
+    lines.append("        }")
+    lines.append("    }")
+    return lines
+
+
+def _emit_fast_loop_defs(
+    desc: Mapping[str, Any],
+    fid: int,
+    vars_table: Mapping[str, str],
+) -> list[str]:
+    spec = _fast_spec(desc, vars_table)
+    return _emit_fast_shard_def(desc, fid, spec, vars_table)
+
+
+def generate_c(
+    ir: Mapping[str, Any],
+    *,
+    optimize: bool = True,
+    vectorize: bool = False,
+    parallel: bool = True,
+) -> str:
     """Lower `keel.m6.ir.v1` into C source text.
 
     By default the S6 IR optimization passes (`bytecode_passes.optimize_ir`)
     run first; pass `optimize=False` only for pass/benchmark comparisons.
+    `vectorize=True` emits S8 SIMD/parallel fast paths for canonical reduction
+    loops; `parallel=False` keeps those fast paths single-threaded.
     """
     if ir.get("schema") != "keel.m6.ir.v1":
         raise BCCompileError(f"unsupported IR schema {ir.get('schema')!r}")
@@ -844,6 +2369,29 @@ def generate_c(ir: Mapping[str, Any], *, optimize: bool = True) -> str:
     lines: list[str] = [_PRELUDE]
     lines.append(f'const char* keel_bc_abi(void) {{ return "{abi}"; }}')
     lines.append("")
+
+    fast_by_header: dict[str, dict[str, Any]] = {}
+    fast_specs: dict[str, dict[str, Any]] = {}
+    if vectorize:
+        from . import bytecode_passes
+
+        fast_descs = bytecode_passes.analyze_vector_loops(ir)
+        for fid, desc in enumerate(fast_descs, 1):
+            desc["_fid"] = fid
+            fast_by_header[desc["header"]] = desc
+            fast_specs[desc["header"]] = _fast_spec(desc, vars_table)
+            if desc.get("fused_headers"):
+                lines.append(
+                    "/* keel fused loops: "
+                    + " + ".join(desc["fused_headers"])
+                    + " */"
+                )
+            lines.extend(
+                _emit_fast_shard_def(
+                    desc, fid, fast_specs[desc["header"]], vars_table
+                )
+            )
+            lines.append("")
     if abi == ABI_V2:
         lines.append(
             "int keel_bc_call(int64_t nargs, PyObject* a0, PyObject* a1, "
@@ -897,6 +2445,27 @@ def generate_c(ir: Mapping[str, Any], *, optimize: bool = True) -> str:
     block_list = blocks
     for index, block in enumerate(block_list):
         lines.append(f"{block['label']}: ;")
+        fast_desc = fast_by_header.get(block["label"])
+        if fast_desc is not None:
+            fid = fast_desc["_fid"]
+            if fast_desc.get("fused_headers"):
+                lines.append(
+                    "    /* keel fused loops: "
+                    + " + ".join(fast_desc["fused_headers"])
+                    + " */"
+                )
+            lines.extend(
+                _emit_fast_main(
+                    fast_desc,
+                    fid,
+                    fast_specs[block["label"]],
+                    vars_table,
+                    parallel,
+                )
+            )
+            target = fast_desc.get("fused_done") or fast_desc["done"]
+            lines.append(f"    goto {target};")
+            continue
         for instr in block.get("instrs") or []:
             lines.extend(_gen_instr(instr, vars_table))
         lines.extend(_gen_term(block, vars_table, index, block_list, abi))
@@ -1263,15 +2832,49 @@ def _compiler() -> str:
     return compiler
 
 
+_OPENMP_PROBE: dict[str, bool] = {}
+
+
+def _openmp_available(compiler: str, out: Path) -> bool:
+    if compiler in _OPENMP_PROBE:
+        return _OPENMP_PROBE[compiler]
+    probe = out / "_keel_openmp_probe.c"
+    probe_o = out / "_keel_openmp_probe.o"
+    probe.write_text("#include <omp.h>\nint main(void){return 0;}\n", encoding="utf-8")
+    try:
+        completed = subprocess.run(
+            [compiler, "-fopenmp", "-c", str(probe), "-o", str(probe_o)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=str(out),
+        )
+        ok = completed.returncode == 0 and probe_o.is_file()
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    finally:
+        for path in (probe, probe_o):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    _OPENMP_PROBE[compiler] = ok
+    return ok
+
+
 def compile_ir(
     ir: Mapping[str, Any],
     out_dir: str | Path,
     *,
     cc: str | None = None,
     optimize: bool = True,
+    vectorize: bool = False,
+    parallel: bool = True,
 ) -> Path:
     """Generate C from IR, compile it to a shared library, return its path."""
-    source_text = generate_c(ir, optimize=optimize)
+    source_text = generate_c(
+        ir, optimize=optimize, vectorize=vectorize, parallel=parallel
+    )
     compiler = cc if cc is not None else _compiler()
     if os.path.sep in compiler and not os.path.isfile(compiler):
         raise BCCompileError(f"C compiler not found: {compiler}")
@@ -1290,8 +2893,11 @@ def compile_ir(
         "-fPIC",
         "-fno-strict-aliasing",
         "-ffp-contract=off",
+        "-pthread",
         f"-I{include}",
     ]
+    if _openmp_available(compiler, out):
+        flags.append("-fopenmp")
     if sys.platform == "darwin":
         flags.extend(["-dynamiclib", "-undefined", "dynamic_lookup"])
     else:
@@ -1373,24 +2979,61 @@ class BytecodeKernel:
         call.restype = ctypes.c_int
         self._call = call
         self._ctypes = ctypes
+        # Per-thread scratch buffers for the call ABI; reused across calls to
+        # avoid allocating four ctypes objects on every kernel invocation.
+        import threading
+
+        self._tls = threading.local()
+
+    def _scratch(self):
+        ctypes = self._ctypes
+        if self.abi == ABI_V2:
+            return (
+                ctypes.c_int64(0),
+                (ctypes.c_int64 * MAX_OUT)(),
+                (ctypes.c_double * MAX_OUT)(),
+                (ctypes.c_int64 * MAX_OUT)(),
+                None,
+            )
+        return (
+            ctypes.c_int64(0),
+            ctypes.c_double(0.0),
+            ctypes.c_int64(0),
+            None,
+            None,
+        )
 
     def call(self, *args: Any) -> tuple[bool, Any]:
         """Call the kernel. Returns (ok, value); ok=False means "fall back"."""
-        if len(args) > MAX_ARGS:
+        nargs = len(args)
+        if nargs > MAX_ARGS:
             return False, None
         ctypes = self._ctypes
-        padded = list(args) + [None] * (MAX_ARGS - len(args))
+        if nargs == 1:
+            a0 = args[0]; a1 = a2 = a3 = None
+        elif nargs == 2:
+            a0, a1 = args; a2 = a3 = None
+        elif nargs == 3:
+            a0, a1, a2 = args; a3 = None
+        elif nargs == 4:
+            a0, a1, a2, a3 = args
+        elif nargs == 0:
+            a0 = a1 = a2 = a3 = None
+        else:  # pragma: no cover - MAX_ARGS is small; keep generic fallback
+            padded = list(args) + [None] * (MAX_ARGS - nargs)
+            a0, a1, a2, a3 = padded[0], padded[1], padded[2], padded[3]
+        scratch = self._tls.__dict__.get("scratch")
+        if scratch is None:
+            scratch = self._scratch()
+            self._tls.scratch = scratch
         if self.abi == ABI_V2:
-            out_n = ctypes.c_int64(0)
-            out_tags = (ctypes.c_int64 * MAX_OUT)()
-            out_fs = (ctypes.c_double * MAX_OUT)()
-            out_is = (ctypes.c_int64 * MAX_OUT)()
+            out_n, out_tags, out_fs, out_is, _ = scratch
             status = self._call(
-                len(args),
-                padded[0],
-                padded[1],
-                padded[2],
-                padded[3],
+                nargs,
+                a0,
+                a1,
+                a2,
+                a3,
                 ctypes.byref(out_n),
                 out_tags,
                 out_fs,
@@ -1398,12 +3041,23 @@ class BytecodeKernel:
             )
             if status != 0:
                 return False, None
-            count = int(out_n.value)
+            count = out_n.value
             if count < 0 or count > MAX_OUT:
                 return False, None
+            if count == 1:
+                tag = out_tags[0]
+                if tag == 0:
+                    return True, float(out_fs[0])
+                if tag == 1:
+                    return True, int(out_is[0])
+                if tag == 2:
+                    return True, bool(out_is[0])
+                return False, None
+            if count == 0:
+                return True, None
             values = []
             for slot in range(count):
-                tag = int(out_tags[slot])
+                tag = out_tags[slot]
                 if tag == 0:
                     values.append(float(out_fs[slot]))
                 elif tag == 1:
@@ -1412,31 +3066,26 @@ class BytecodeKernel:
                     values.append(bool(out_is[slot]))
                 else:
                     return False, None
-            if count == 0:
-                return True, None
-            if count == 1:
-                return True, values[0]
             return True, tuple(values)
-        tag = ctypes.c_int64(0)
-        f_out = ctypes.c_double(0.0)
-        i_out = ctypes.c_int64(0)
+        tag, f_out, i_out, _, _ = scratch
         status = self._call(
-            len(args),
-            padded[0],
-            padded[1],
-            padded[2],
-            padded[3],
+            nargs,
+            a0,
+            a1,
+            a2,
+            a3,
             ctypes.byref(tag),
             ctypes.byref(f_out),
             ctypes.byref(i_out),
         )
         if status != 0:
             return False, None
-        if tag.value == 0:
+        tag_value = tag.value
+        if tag_value == 0:
             return True, float(f_out.value)
-        if tag.value == 1:
+        if tag_value == 1:
             return True, int(i_out.value)
-        if tag.value == 2:
+        if tag_value == 2:
             return True, bool(i_out.value)
         return False, None
 

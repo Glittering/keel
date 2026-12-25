@@ -290,3 +290,22 @@
 - 关键一致性修复：shadow 释放时调用 `PyDict_Unwatch` 会把共享 dict 的 watcher 摘掉，后续原地改值不触发 epoch，缓存返回陈旧值；改为释放时永不 unwatch，靠 CPython dict 析构时自动清除 watcher bit。3.12+ 用 Dict Watcher epoch 快路径；3.10/3.11 或超过进程 watcher 上限（约 8 个）时退化为每次全量校验，结果正确。
 - 边界（写入 D031）：未实现 `LOAD_ATTR`（`r.price` 仍走解释执行，属 backlog）；未建 `bytecode_layout.py`；trace 采样只看前 16 个元素；dict 行含额外非数值字段或字段列 >8 会在 build 被拒绝（运行时内核忽略未访问的额外字段），「仅按被访问字段建列」为 backlog；持久影子缓存最多 8 个序列并强引用容器（可能延迟大列表释放）；tuple 布局 1..4 字段、dict 布局最多 8 列。
 - 测试/回归：`tests/test_m6_layout.py` 11 条；M6 七套件 76 条在 **Python 3.13.15 与 3.14.7** 均全绿；`tests/test_m5_build.py` 8 条（`DICT_SUM_SCRIPT` 改为混合字段形状以保留 M5 未加速建议路径覆盖）；全量 **207 条 → 206 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+
+## F026：M6-S8 —— 向量化与并行实测（vs `clang -O3 -ffp-contract=off` 单线程 C）
+
+- 测试：`tests/test_m6_vector.py` 12 条（先写测试提交 `89b6464` 确认红，后实现全绿）；M6 八套件 88 条在 **Python 3.13.15 与 3.14.7** 均全绿；`tests/test_m5_build.py` 8 条通过；全量回归 **219 条 → 218 通过**（唯一失败仍为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。
+- 基准套件（Python 3.13.15，macOS；n=200000；xs/ys=`random.Random(7).uniform(-5,5)`；C 参考 `clang -O3 -ffp-contract=off` 单线程；配对交替 3 次预热 + 61 次中位数；比值 = C 时间 / Keel 内核时间）：
+
+  | 模式 | sum | dot | max | count | 几何平均 |
+  |---|---:|---:|---:|---:|---:|
+  | 单线程（`KEEL_PARALLEL=0`） | 1.512x | 0.723x | 1.726x | 0.741x | **1.088x**（要求 ≥1.0） |
+  | 多核（默认 4 分片） | 1.686x | 2.937x | 5.407x | 2.429x | **2.840x**（要求 ≥2.0） |
+
+  说明：以上为一次代表运行；该共享开发机上单核频率/负载波动会让单项比值摆动（例如 sum 多核 1.7x–6.6x、dot 0.7x–0.87x、count 0.6x–0.74x），因此测量取 3 次预热 + 61 次交替配对中位数；改进后基准断言连续 8/8 轮通过（改前 31 次采样 1 次预热为 6/8）。
+- 关键数据路径与性能归因：
+  1. 可变 list 每次调用必须校验 live `ob_item` 指针序列；sum/count 融合“校验+计算”避免二次搬运；max/dot 走向量化 4-lane 归约（dot 为 sum 模式 range 两列，走融合路径）。
+  2. count（`x > 0.0`）使用缓存中精确 1-bit `posmask`，不再读 `fvals`，只做 width 4 interleaved 4 的指针校验 + 25KB popcount；`KeelNumCache` 建缓存时同时生成 `posmask/negmask`/`runs`。
+  3. 校验循环简化后 clang `-Rpass=loop-vectorize` 确认 width 4 interleaved 4；8-lane 手工展开版本不 interleave。
+  4. 修复 fused 分支缺少 `if (a->sequential) ... else ...` 包裹导致总是执行慢的逐元素顺序分支（count 曾退化到 ~600–800us，修复后回到 ~37us 量级）；修复后非融合路径/融合路径均保持语义：NaN/±0/溢出/过期缓存重放差分全部通过。
+- 过程数据（帮助理解而非最终结论）：未加 count 掩码前单线程几何平均反复在 0.86–0.96x（count 0.28–0.53x）；加掩码后 8/8 轮通过。4 核 P-core（M4，共 10 逻辑核）上 `KEEL_PARALLEL_SHARDS=2/3/4/6/8` 的 count 单独扩展曾测得 52/36/27.5/21/14.4us（单线程 91us 的同一慢频时段），说明线程池扩展性正常；多核基准需使用新进程/新 dylib（每内核库独立线程池，禁用后 `init_state=-1` 不会重新启用，属已知边界）。
+- 已知边界：mutable list 的 sum/dot/max 每次多读一份指针数组，单线程相对 C 理论天花板约 1.0–1.1x；count 掩码只覆盖零阈值 `>0.0`/`<0.0`（含反向写法），其它条件走通用 `fvals` 路径；最大值/最小值保持 NaN/±0/初始值语义（必要时标量重放）；持久线程池在进程内留下少量空闲线程；OpenMP 仅在探测到 `-fopenmp` 的编译器启用（macOS 本机走 pthread）。

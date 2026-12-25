@@ -448,7 +448,7 @@ def cold_optimization(
     build_dir = Path(tempfile.mkdtemp(prefix="keel-bc-opt-"))
     try:
         try:
-            kernel_path = bytecode_codegen.compile_ir(ir, build_dir)
+            kernel_path = bytecode_codegen.compile_ir(ir, build_dir, vectorize=True)
             source_c = (build_dir / "bytecode_kernel.c").read_text(encoding="utf-8")
         except bytecode_codegen.BCCompileError as exc:
             return {

@@ -230,10 +230,12 @@ class VectorAnalysisTests(unittest.TestCase):
         self.assertIn("keel fused loops", c_fused)
         self.assertEqual(c_fused.count("static void keel_fast_"), 1)
 
-        # Default codegen must stay unchanged/compatible (no fast loops).
+        # Default codegen must stay unchanged/compatible (no fast loops in the
+        # generated kernel body; the runtime prelude is shared).
         c_default = generate_c(_ir(sum_squares, [1.0, 2.0]))
-        self.assertNotIn("keel_pool_dispatch", c_default)
-        self.assertNotIn("#pragma clang loop vectorize(enable)", c_default)
+        c_default_body = c_default.split("keel_bc_abi", 1)[1]
+        self.assertNotIn("keel_pool_dispatch", c_default_body)
+        self.assertNotIn("#pragma clang loop vectorize(enable)", c_default_body)
 
     def test_unsafe_or_unsupported_loops_are_not_analyzed(self):
         # Loops with side-effecting / unsupported calls are already rejected by
@@ -637,9 +639,10 @@ class VectorBenchmarkTests(unittest.TestCase):
             samples.append((time.perf_counter() - start) * 1000.0)
         return statistics.median(samples)
 
-    def _paired_medians(self, kernel_call, reference_call, reps=31):
-        kernel_call()
-        reference_call()
+    def _paired_medians(self, kernel_call, reference_call, reps=61):
+        for _ in range(3):
+            kernel_call()
+            reference_call()
         kernel_times = []
         ref_times = []
         for rep in range(reps):
@@ -735,7 +738,7 @@ class VectorBenchmarkTests(unittest.TestCase):
                     else:
                         kernel, _ = _make_kernel(self, fn, [1.0, 2.0])
                     k_ms, r_ms = self._paired_medians(
-                        lambda: make_call(kernel), ref_call, reps=31
+                        lambda: make_call(kernel), ref_call, reps=61
                     )
                     ratios[name] = r_ms / k_ms if k_ms > 0 else 0.0
                 return ratios
