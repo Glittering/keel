@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from . import agent as agent_layer
 from . import evidence
 from .policy import Policy
 from .runner import run_script
@@ -90,6 +91,32 @@ def _cmd_manifest(args: argparse.Namespace) -> int:
 
 def cmd_manifest(args: argparse.Namespace) -> int:
     return _cmd_manifest(args)
+
+
+def cmd_agent(args: argparse.Namespace) -> int:
+    try:
+        result = agent_layer.run_agent(
+            args.script,
+            mode=args.mode,
+            proposal=args.proposal,
+            out=args.out,
+            tests=args.tests,
+        )
+    except FileNotFoundError:
+        print(f"keel agent: file not found: {args.script}", file=sys.stderr)
+        return 2
+    except (ValueError, OSError) as exc:
+        print(f"keel agent: {exc}", file=sys.stderr)
+        return 2
+    diagnosis_path = Path(result["diagnosis_path"])
+    try:
+        print(diagnosis_path.read_text(encoding="utf-8"), end="")
+    except OSError:
+        pass
+    print()
+    print(agent_layer.render_summary(result))
+    sys.stdout.flush()
+    return int(result.get("exit_code", 1))
 
 
 def cmd_evidence(args: argparse.Namespace) -> int:
@@ -193,6 +220,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_manifest.add_argument("tests", help="tests directory to hash")
     p_manifest.add_argument("--out", help="write the manifest JSON to this file")
     p_manifest.set_defaults(func=cmd_manifest)
+
+    p_agent = sub.add_parser(
+        "agent",
+        help="diagnose a run and route an Agent proposal through PR/auto permissions",
+    )
+    p_agent.add_argument("script", help="baseline Python entry script")
+    p_agent.add_argument(
+        "--mode",
+        choices=("advisory", "pr", "auto"),
+        default="pr",
+        help="permission mode (default: pr)",
+    )
+    p_agent.add_argument(
+        "--proposal",
+        help="Agent proposal JSON (schema keel.m4.proposal.v1); omit for report only",
+    )
+    p_agent.add_argument("--out", help="directory for diagnosis, evidence, PR and audit artifacts")
+    p_agent.add_argument(
+        "--tests", help="existing tests directory (default: <script_dir>/tests)"
+    )
+    p_agent.set_defaults(func=cmd_agent)
 
     p_evidence = sub.add_parser(
         "evidence",

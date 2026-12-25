@@ -664,3 +664,806 @@ def check_whitelist(transform: str, before: str, after: str) -> tuple[bool, str]
         return _check_loop_hoist(before, after)
     except SyntaxError as exc:
         return False, f"cannot parse proposed change: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Workflow: isolated git worktree -> evidence -> PR / auto merge / audit log
+
+
+class _AuditLog:
+    def __init__(self, out_dir: Path):
+        self.path = out_dir / "audit.jsonl"
+        if self.path.exists():
+            self.path.unlink()
+        self.events: list[dict[str, Any]] = []
+
+    def record(self, event: str, **fields: Any) -> dict[str, Any]:
+        from .record import utc_now_iso
+
+        item = {"ts": utc_now_iso(), "event": event, **fields}
+        self.events.append(item)
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(item, ensure_ascii=False, sort_keys=True, default=str) + "\n"
+            )
+        return item
+
+
+def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _git(workspace: Path, *args: str, check: bool = True) -> Any:
+    import subprocess
+
+    result = subprocess.run(
+        ["git", *args],
+        cwd=str(workspace),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+    return result
+
+
+def _git_identity() -> list[str]:
+    return [
+        "-c",
+        "user.name=Keel Agent",
+        "-c",
+        "user.email=keel-agent@localhost",
+    ]
+
+
+def _derive_evaluation(
+    workspace: Path,
+    baseline_path: Path,
+    explicit: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from . import optflow
+    from .record import sha256_file
+
+    explicit = dict(explicit or {})
+    function = explicit.get("function")
+    line = explicit.get("line")
+    shapes = explicit.get("shapes")
+    if function and line is not None and shapes is not None:
+        return {"function": function, "line": int(line), "shapes": shapes}
+
+    code_hash = sha256_file(baseline_path)
+    cache_dir = optflow.cache_dir_for(workspace)
+    hardware, platform_info = optflow.environment()
+    plans = optflow.load_plans(cache_dir, code_hash, hardware, platform_info)
+    for plan in plans:
+        if function is not None and plan.get("function") != function:
+            continue
+        if line is not None and int(plan.get("line", -1)) != int(line):
+            continue
+        if function is None:
+            function = plan.get("function")
+        if line is None:
+            line = plan.get("line")
+        if shapes is None:
+            shapes = plan.get("shapes")
+        break
+    if not function or line is None or shapes is None:
+        raise ProposalRejected(
+            "cannot evaluate patch evidence: missing function/line/shapes; "
+            "run `keel run` first to prepare a cached plan or add proposal.evaluation"
+        )
+    return {"function": str(function), "line": int(line), "shapes": shapes}
+
+
+def _check_auto_whitelist(
+    normalized: Mapping[str, Any], workspace: Path, entry_rel: str
+) -> dict[str, Any]:
+    changes = list(normalized.get("changes") or [])
+    transform = str(normalized.get("transform"))
+    if len(changes) != 1 or changes[0].get("path") != entry_rel:
+        return {
+            "eligible": False,
+            "transform": transform,
+            "reason": "auto-merge whitelist only covers a single change to the entry script",
+        }
+    before_path = workspace / entry_rel
+    if not before_path.is_file():
+        return {
+            "eligible": False,
+            "transform": transform,
+            "reason": "entry script does not exist in the base workspace",
+        }
+    before = before_path.read_text(encoding="utf-8")
+    after = str(changes[0].get("content"))
+    ok, reason = check_whitelist(transform, before, after)
+    return {"eligible": bool(ok), "transform": transform, "reason": reason}
+
+
+def _render_pr_markdown(
+    pr: Mapping[str, Any], diagnosis: str, bundle: Mapping[str, Any]
+) -> str:
+    from . import evidence as _evidence
+
+    lines = [
+        f"# {pr.get('title')}",
+        "",
+        f"- **Status**: `{pr.get('status')}`",
+        f"- **Branch**: `{pr.get('branch')}` → `{pr.get('base_branch')}`",
+        f"- **Base commit**: `{pr.get('base_commit')}`",
+        f"- **Head commit**: `{pr.get('head_commit')}`",
+        f"- **Transform**: `{pr.get('transform')}`",
+        "- **Whitelist**: "
+        + (
+            "eligible"
+            if (pr.get("whitelist") or {}).get("eligible")
+            else f"not eligible ({(pr.get('whitelist') or {}).get('reason')})"
+        ),
+        "",
+        "## Summary",
+        "",
+        str(pr.get("summary")),
+        "",
+        "## Files changed",
+        "",
+    ]
+    for path in pr.get("changed_files") or []:
+        lines.append(f"- `{path}`")
+    evidence_info = pr.get("evidence") or {}
+    lines += [
+        "",
+        "## Evidence",
+        "",
+        f"- **Bundle**: `{evidence_info.get('bundle_id')}`",
+        f"- **Verdict**: `{evidence_info.get('verdict')}`",
+        f"- **Artifact**: `{evidence_info.get('path')}`",
+        "",
+        _evidence.render_markdown(bundle).rstrip(),
+        "",
+        "## Diagnosis",
+        "",
+        diagnosis.rstrip(),
+        "",
+        "## Rollback",
+        "",
+        f"- **Strategy**: {pr.get('rollback', {}).get('strategy')}",
+        f"- **Command**: `{pr.get('rollback', {}).get('command')}`",
+        "",
+        "## Audit",
+        "",
+        f"- Audit log: `{pr.get('audit_log')}`",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _default_agent_out() -> Path:
+    from .record import default_out_dir
+
+    return default_out_dir() / "agent"
+
+
+def run_agent(
+    script: str | Path,
+    *,
+    mode: str = "pr",
+    proposal: Mapping[str, Any] | str | Path | None = None,
+    out: str | Path | None = None,
+    tests: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run the M4 agent workflow for one baseline script.
+
+    Always runs the baseline in the sandbox and produces a readable diagnosis
+    and audit log. With a proposal, validates it, applies it only inside an
+    isolated git worktree, builds an EvidenceBundle, and either opens a PR
+    (local branch + PR artifacts), auto-merges a whitelisted passing change, or
+    safely rejects/blocks. The caller's workspace is never left dirty.
+    """
+    import os
+    import secrets
+    import shutil
+    import tempfile
+    import time
+
+    from . import evidence
+    from .record import sha256_file, utc_now_iso
+
+    if mode not in ("advisory", "pr", "auto"):
+        raise ValueError(f"invalid agent mode {mode!r} (choose advisory, pr or auto)")
+
+    workspace = Path.cwd().resolve()
+    script_arg = str(script)
+    script_path = Path(script_arg)
+    if not script_path.is_absolute():
+        script_path = workspace / script_path
+    script_path = script_path.resolve()
+    if not script_path.is_file():
+        raise FileNotFoundError(script_arg)
+    try:
+        script_rel = script_path.relative_to(workspace).as_posix()
+    except ValueError:
+        script_rel = script_arg.replace(os.sep, "/")
+
+    out_path = (
+        Path(out).expanduser().resolve() if out is not None else _default_agent_out().resolve()
+    )
+    out_path.mkdir(parents=True, exist_ok=True)
+    for stale in (
+        "evidence.json",
+        "evidence.md",
+        "pr.json",
+        "pr.md",
+        "test-manifest.json",
+        "agent.json",
+        "diagnosis.md",
+    ):
+        path = out_path / stale
+        if path.exists():
+            path.unlink()
+    audit = _AuditLog(out_path)
+    audit.record("agent_started", mode=mode, script=script_rel, workspace=str(workspace))
+
+    if tests is None:
+        tests_path = script_path.parent / "tests"
+    else:
+        raw_tests = Path(tests)
+        tests_path = raw_tests if raw_tests.is_absolute() else workspace / raw_tests
+    tests_path = tests_path.resolve()
+    try:
+        tests_rel = tests_path.relative_to(workspace).as_posix()
+    except ValueError:
+        tests_rel = None
+
+    # ---- baseline run + initial diagnosis (always, in any mode) ----------
+    from .runner import run_script
+
+    run_out = out_path / "run"
+    run_out.mkdir(parents=True, exist_ok=True)
+    baseline_result = run_script(script_rel, out_dir=run_out)
+    record = baseline_result.record
+    run_info = {
+        "run_id": record.get("run_id"),
+        "out": str(run_out),
+        "record": str(run_out / "runs.jsonl"),
+        "report": str(run_out / "report.md"),
+    }
+    audit.record(
+        "baseline_run",
+        run_id=record.get("run_id"),
+        status=record.get("status"),
+        exit_code=(record.get("exit") or {}).get("code"),
+        optimization=(record.get("optimization") or {}).get("status"),
+        report=run_info["report"],
+    )
+    try:
+        source_text = script_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        source_text = None
+
+    def base_result(
+        *,
+        status: str,
+        mode_effective: str,
+        exit_code: int,
+        reasons: list[str],
+        summary: str | None = None,
+        transform: str | None = None,
+        changed_files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "schema": AGENT_SCHEMA,
+            "created_at": utc_now_iso(),
+            "status": status,
+            "mode": mode,
+            "mode_effective": mode_effective,
+            "script": script_rel,
+            "workspace": str(workspace),
+            "out": str(out_path),
+            "exit_code": exit_code,
+            "reasons": list(reasons),
+            "diagnosis_path": str(out_path / "diagnosis.md"),
+            "audit_log": str(out_path / "audit.jsonl"),
+            "evidence": None,
+            "branch": None,
+            "base_branch": None,
+            "base_commit": None,
+            "head_commit": None,
+            "merge_commit": None,
+            "pr": None,
+            "changed_files": changed_files or [],
+            "transform": transform,
+            "summary": summary,
+            "whitelist": None,
+            "rollback": None,
+            "run": run_info,
+        }
+
+    def finish(result: dict[str, Any], diagnosis_text: str) -> dict[str, Any]:
+        audit.record(
+            "agent_finished",
+            status=result.get("status"),
+            exit_code=result.get("exit_code"),
+            reasons=result.get("reasons", []),
+        )
+        (out_path / "diagnosis.md").write_text(diagnosis_text, encoding="utf-8")
+        result["diagnosis_path"] = str(out_path / "diagnosis.md")
+        result["audit_log"] = str(out_path / "audit.jsonl")
+        _write_json(out_path / "agent.json", result)
+        return result
+
+    if record.get("status") != "ok":
+        reason = (
+            "baseline run did not finish with status ok "
+            f"(status `{record.get('status')}`); no changes applied"
+        )
+        audit.record("baseline_failed", reason=reason)
+        diagnosis_text = diagnose(record, source_text=source_text)
+        return finish(
+            base_result(
+                status="blocked" if proposal is not None else "report_only",
+                mode_effective="advisory",
+                exit_code=1,
+                reasons=[reason],
+            ),
+            diagnosis_text,
+        )
+
+    # ---- no proposal: report-only diagnosis ------------------------------
+    if proposal is None:
+        diagnosis_text = diagnose(record, source_text=source_text)
+        audit.record("report_only", reason="no proposal supplied; nothing applied")
+        return finish(
+            base_result(
+                status="report_only",
+                mode_effective="advisory",
+                exit_code=0,
+                reasons=["no proposal supplied; nothing applied"],
+            ),
+            diagnosis_text,
+        )
+
+    # ---- load + validate proposal (safety gates before any git change) ----
+    raw: dict[str, Any] | None = None
+    notes: str | None = None
+    normalized: dict[str, Any] | None = None
+    rejection: str | None = None
+    try:
+        loaded = load_proposal(proposal) if isinstance(proposal, (str, Path)) else proposal
+        if not isinstance(loaded, Mapping):
+            raise ProposalRejected("invalid proposal: expected a JSON object")
+        raw = dict(loaded)
+        raw_diag = raw.get("diagnosis")
+        if isinstance(raw_diag, str):
+            notes = raw_diag
+        normalized = validate_proposal(
+            raw, workspace=workspace, tests_dir=tests_path, entry=script_rel
+        )
+        if not any(c["path"] == script_rel for c in normalized["changes"]):
+            raise ProposalRejected(
+                f"proposal must change the entry script `{script_rel}` so its "
+                "evidence can be evaluated"
+            )
+    except ProposalRejected as exc:
+        rejection = str(exc)
+
+    diagnosis_text = diagnose(record, source_text=source_text, agent_notes=notes)
+    if rejection is not None:
+        transform = raw.get("transform") if isinstance(raw, Mapping) else None
+        audit.record(
+            "proposal_rejected",
+            reason=rejection,
+            mode=mode,
+            transform=transform,
+        )
+        return finish(
+            base_result(
+                status="rejected",
+                mode_effective=mode,
+                exit_code=1,
+                reasons=[rejection],
+                summary=raw.get("summary") if isinstance(raw, Mapping) else None,
+                transform=transform if isinstance(transform, str) else None,
+            ),
+            diagnosis_text,
+        )
+    assert normalized is not None
+    summary = normalized["summary"]
+    transform = normalized["transform"]
+    changed_files = [change["path"] for change in normalized["changes"]]
+    audit.record(
+        "proposal_validated",
+        summary=summary,
+        transform=transform,
+        changes=changed_files,
+    )
+
+    # ---- advisory: never apply anything ----------------------------------
+    if mode == "advisory":
+        reason = "advisory mode: proposal not applied (no files changed)"
+        audit.record("proposal_not_applied", reason=reason, changes=changed_files)
+        return finish(
+            base_result(
+                status="report_only",
+                mode_effective="advisory",
+                exit_code=0,
+                reasons=[reason],
+                summary=summary,
+                transform=transform,
+                changed_files=changed_files,
+            ),
+            diagnosis_text,
+        )
+
+    # ---- evaluation spec + whitelist check + git preconditions -----------
+    try:
+        evaluation = _derive_evaluation(
+            workspace, script_path, normalized.get("evaluation")
+        )
+        whitelist = _check_auto_whitelist(normalized, workspace, script_rel)
+        inside = _git(workspace, "rev-parse", "--is-inside-work-tree", check=False)
+        if inside.returncode != 0 or inside.stdout.strip() != "true":
+            raise ProposalRejected(
+                "workspace is not a git repository; cannot isolate changes on a branch"
+            )
+        dirty = _git(
+            workspace, "status", "--porcelain", "--untracked-files=no"
+        ).stdout.strip()
+        if dirty:
+            raise ProposalRejected(
+                "workspace is not clean (uncommitted tracked changes); "
+                "refusing to modify it"
+            )
+        base_branch = _git(workspace, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        if not base_branch or base_branch == "HEAD":
+            raise ProposalRejected(
+                "workspace is on a detached HEAD; checkout a branch before running agent"
+            )
+        base_commit = _git(workspace, "rev-parse", "HEAD").stdout.strip()
+    except ProposalRejected as exc:
+        audit.record("proposal_rejected", reason=str(exc), mode=mode, transform=transform)
+        return finish(
+            base_result(
+                status="rejected",
+                mode_effective=mode,
+                exit_code=1,
+                reasons=[str(exc)],
+                summary=summary,
+                transform=transform,
+                changed_files=changed_files,
+            ),
+            diagnosis_text,
+        )
+
+    audit.record(
+        "whitelist_checked",
+        transform=transform,
+        eligible=whitelist["eligible"],
+        reason=whitelist["reason"],
+    )
+    manifest = {
+        "schema": evidence.TEST_MANIFEST_SCHEMA,
+        "files": evidence.snapshot_tests(tests_path),
+    }
+    _write_json(out_path / "test-manifest.json", manifest)
+
+    # ---- isolated worktree: apply, evaluate, commit, merge or reject ------
+    token = f"{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
+    branch = f"keel/agent-{token}"
+    temp_root = Path(tempfile.mkdtemp(prefix="keel-agent-wt-"))
+    worktree = temp_root / "wt"
+    worktree_added = False
+    cleaned = False
+
+    def cleanup_worktree(keep_branch: bool) -> None:
+        nonlocal cleaned
+        if cleaned:
+            return
+        cleaned = True
+        if worktree_added:
+            removed = _git(
+                workspace, "worktree", "remove", "--force", str(worktree), check=False
+            )
+            if removed.returncode != 0:
+                shutil.rmtree(worktree, ignore_errors=True)
+            _git(workspace, "worktree", "prune", check=False)
+        shutil.rmtree(temp_root, ignore_errors=True)
+        if not keep_branch:
+            _git(workspace, "branch", "-D", branch, check=False)
+
+    try:
+        _git(
+            workspace,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            str(worktree),
+            base_commit,
+        )
+        worktree_added = True
+        audit.record(
+            "branch_created",
+            branch=branch,
+            base_branch=base_branch,
+            base_commit=base_commit,
+        )
+        for change in normalized["changes"]:
+            destination = worktree / change["path"]
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(change["content"], encoding="utf-8")
+        audit.record("changes_applied", branch=branch, files=changed_files)
+        candidate_source_text = (worktree / script_rel).read_text(
+            encoding="utf-8", errors="replace"
+        )
+
+        worktree_tests = (
+            worktree / tests_rel if tests_rel is not None else tests_path
+        )
+        try:
+            bundle = evidence.build_evidence(
+                script=str(script_path),
+                baseline_entry=script_rel,
+                candidate_path=str(worktree / script_rel),
+                function=evaluation["function"],
+                line=evaluation["line"],
+                shapes=evaluation["shapes"],
+                tests_dir=str(worktree_tests),
+                test_manifest=manifest,
+                workspace=str(worktree),
+            )
+        except (ValueError, OSError) as exc:
+            reason = f"evidence build failed: {type(exc).__name__}: {exc}"
+            audit.record("evidence_error", reason=reason)
+            cleanup_worktree(False)
+            return finish(
+                base_result(
+                    status="blocked",
+                    mode_effective=mode,
+                    exit_code=1,
+                    reasons=[reason],
+                    summary=summary,
+                    transform=transform,
+                    changed_files=changed_files,
+                ),
+                diagnosis_text,
+            )
+
+        _write_json(out_path / "evidence.json", bundle)
+        (out_path / "evidence.md").write_text(
+            evidence.render_markdown(bundle), encoding="utf-8"
+        )
+        evidence_info: dict[str, Any] = {
+            "bundle_id": bundle.get("bundle_id"),
+            "verdict": bundle.get("verdict"),
+            "path": str(out_path / "evidence.json"),
+            "markdown_path": str(out_path / "evidence.md"),
+            "reasons": list(bundle.get("reasons") or []),
+        }
+        audit.record(
+            "evidence_built",
+            bundle_id=evidence_info["bundle_id"],
+            verdict=evidence_info["verdict"],
+            reasons=evidence_info["reasons"],
+        )
+        diagnosis_text = diagnose(
+            record,
+            bundle=bundle,
+            source_text=candidate_source_text,
+            agent_notes=notes,
+        )
+
+        if bundle.get("verdict") != "pass":
+            reasons = list(bundle.get("reasons") or []) or [
+                f"evidence verdict `{bundle.get('verdict')}` is not pass"
+            ]
+            audit.record(
+                "proposal_blocked",
+                verdict=bundle.get("verdict"),
+                reasons=reasons,
+                branch=branch,
+            )
+            cleanup_worktree(False)
+            blocked = base_result(
+                status="blocked",
+                mode_effective=mode,
+                exit_code=1,
+                reasons=reasons,
+                summary=summary,
+                transform=transform,
+                changed_files=changed_files,
+            )
+            blocked["evidence"] = evidence_info
+            blocked["whitelist"] = whitelist
+            blocked["base_branch"] = base_branch
+            blocked["base_commit"] = base_commit
+            return finish(blocked, diagnosis_text)
+
+        # Commit inside the isolated worktree only.
+        _git(worktree, "add", "-A")
+        _git(
+            worktree,
+            *_git_identity(),
+            "commit",
+            "-q",
+            "-m",
+            f"keel(agent): {summary}",
+        )
+        head_commit = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+        audit.record("commit_created", branch=branch, commit=head_commit)
+
+        status = "pr_ready"
+        mode_effective = "pr"
+        reasons: list[str] = []
+        merge_commit: str | None = None
+        rollback: dict[str, Any] = {
+            "strategy": "delete unmerged branch",
+            "command": f"git branch -D {branch}",
+            "base_commit": base_commit,
+            "merge_commit": None,
+        }
+
+        if mode == "auto":
+            if not whitelist["eligible"]:
+                reason = f"auto-merge whitelist rejected: {whitelist['reason']}"
+                reasons.append(reason)
+                audit.record("auto_fallback", reason=reason, branch=branch)
+                status = "fallback_pr"
+                mode_effective = "pr"
+            else:
+                merge_error: str | None = None
+                dirty_now = _git(
+                    workspace, "status", "--porcelain", "--untracked-files=no"
+                ).stdout.strip()
+                branch_now = _git(
+                    workspace, "rev-parse", "--abbrev-ref", "HEAD"
+                ).stdout.strip()
+                head_now = _git(workspace, "rev-parse", "HEAD").stdout.strip()
+                if dirty_now:
+                    merge_error = "workspace is not clean before auto-merge"
+                elif branch_now != base_branch or head_now != base_commit:
+                    merge_error = "workspace branch/HEAD changed during agent run"
+                else:
+                    merge_message = f"keel(agent): merge {branch} ({summary})"
+                    merged = _git(
+                        workspace,
+                        *_git_identity(),
+                        "merge",
+                        "--no-ff",
+                        "--no-edit",
+                        "-m",
+                        merge_message,
+                        branch,
+                        check=False,
+                    )
+                    if merged.returncode != 0:
+                        merge_error = (
+                            "git merge failed: "
+                            f"{(merged.stderr or merged.stdout or '').strip()}"
+                        )
+                        if (
+                            _git(
+                                workspace,
+                                "rev-parse",
+                                "-q",
+                                "--verify",
+                                "MERGE_HEAD",
+                                check=False,
+                            ).returncode
+                            == 0
+                        ):
+                            _git(workspace, "merge", "--abort", check=False)
+                if merge_error is not None:
+                    reason = f"auto-merge fallback: {merge_error}"
+                    reasons.append(reason)
+                    audit.record("auto_fallback", reason=merge_error, branch=branch)
+                    status = "fallback_pr"
+                    mode_effective = "pr"
+                else:
+                    merge_commit = _git(workspace, "rev-parse", "HEAD").stdout.strip()
+                    rollback = {
+                        "strategy": "git revert (merge commit)",
+                        "command": f"git revert -m 1 {merge_commit} --no-edit",
+                        "base_commit": base_commit,
+                        "merge_commit": merge_commit,
+                    }
+                    audit.record(
+                        "auto_merged",
+                        branch=branch,
+                        merge_commit=merge_commit,
+                        rollback=rollback,
+                    )
+                    status = "merged"
+                    mode_effective = "auto"
+
+        pr_payload: dict[str, Any] = {
+            "schema": PR_SCHEMA,
+            "title": f"keel(agent): {summary}",
+            "status": status,
+            "summary": summary,
+            "branch": branch,
+            "base_branch": base_branch,
+            "base_commit": base_commit,
+            "head_commit": head_commit,
+            "merge_commit": merge_commit,
+            "merged": merge_commit is not None,
+            "changed_files": changed_files,
+            "transform": transform,
+            "whitelist": whitelist,
+            "diagnosis_path": str(out_path / "diagnosis.md"),
+            "evidence": evidence_info,
+            "audit_log": str(out_path / "audit.jsonl"),
+            "rollback": rollback,
+            "reasons": reasons,
+        }
+        _write_json(out_path / "pr.json", pr_payload)
+        (out_path / "pr.md").write_text(
+            _render_pr_markdown(pr_payload, diagnosis_text, bundle),
+            encoding="utf-8",
+        )
+        audit.record(
+            "pr_created",
+            branch=branch,
+            pr_json=str(out_path / "pr.json"),
+            pr_markdown=str(out_path / "pr.md"),
+            bundle_id=evidence_info["bundle_id"],
+            verdict=evidence_info["verdict"],
+            merged=merge_commit is not None,
+        )
+
+        cleanup_worktree(True)  # keep the review branch (even after auto-merge)
+        result = base_result(
+            status=status,
+            mode_effective=mode_effective,
+            exit_code=0,
+            reasons=reasons,
+            summary=summary,
+            transform=transform,
+            changed_files=changed_files,
+        )
+        result.update(
+            {
+                "evidence": evidence_info,
+                "branch": branch,
+                "base_branch": base_branch,
+                "base_commit": base_commit,
+                "head_commit": head_commit,
+                "merge_commit": merge_commit,
+                "pr": {
+                    "json": str(out_path / "pr.json"),
+                    "markdown": str(out_path / "pr.md"),
+                },
+                "whitelist": whitelist,
+                "rollback": rollback,
+            }
+        )
+        return finish(result, diagnosis_text)
+    finally:
+        if not cleaned:
+            cleanup_worktree(False)
+
+
+def render_summary(result: Mapping[str, Any]) -> str:
+    """One-line terminal summary for `keel agent`."""
+    parts = [
+        f"keel agent: status={result.get('status')}",
+        f"mode={result.get('mode')}",
+        f"effective={result.get('mode_effective')}",
+    ]
+    evidence_info = result.get("evidence")
+    if isinstance(evidence_info, Mapping) and evidence_info:
+        parts.append(f"verdict={evidence_info.get('verdict')}")
+        parts.append(f"bundle={evidence_info.get('bundle_id')}")
+    if result.get("branch"):
+        parts.append(f"branch={result.get('branch')}")
+    if result.get("merge_commit"):
+        parts.append(f"merge={result.get('merge_commit')}")
+    if result.get("reasons"):
+        parts.append("reasons=" + "; ".join(str(r) for r in result["reasons"]))
+    parts.append(f"artifacts={result.get('out')}")
+    return " | ".join(parts)

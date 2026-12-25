@@ -667,6 +667,7 @@ def build_evidence(
     shapes: list[list[int]] | None = None,
     cache_dir: str | Path | None = None,
     workspace: str | Path | None = None,
+    baseline_entry: str | None = None,
     bench_reps: int = 7,
     manual_reps: int = 9,
     threshold: float = SPEEDUP_THRESHOLD,
@@ -863,7 +864,7 @@ def build_evidence(
             "shapes": resolved_shapes,
         }
     baseline = {
-        "entry": script_text,
+        "entry": baseline_entry if baseline_entry is not None else script_text,
         "code_hash": code_hash,
         "run_id": None,
     }

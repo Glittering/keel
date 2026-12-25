@@ -153,6 +153,16 @@
 - 结果：13/13 通过。
 - 下一步：S2 隔离分支/PR/证据/审计工作流测试先行。
 
+### S2 隔离 worktree 分支、PR 产物、证据与审计（完成）
+
+- 测试先行提交 `f2d8d5e`：`tests/test_agent_workspace.py`（5 条：PR 模式生成隔离分支/commit/PR 记录/issues、带证据包与完整审计日志且工作区保持干净；advisory 只输出诊断不改文件不建分支；无提案仅报告；修改已有测试被拒绝并入审计且不改工作区；脏工作区拒绝且不改动）+ `tests/agent_helpers.py` 临时 git 仓库夹具；红测 CLI 无 `agent` 子命令。
+- 实现：
+  - `agent.py` 工作流：`run_agent` 先运行基线（复用 `runner.run_script`）并生成诊断；提案经 `validate_proposal` 安全检查；advisory 不应用；pr/auto 在独立 `git worktree` + 新分支 `keel/agent-<time>-<token>` 中写入完整文件、快照测试清单、调用 `evidence.build_evidence`（补丁候选：基线 vs 候选差分/fuzz + 测试保护）；证据通过才在 worktree 内提交、写 `pr.json`/`pr.md`（引用证据包）、保留分支供审；证据不通过则删除 worktree 和分支并 blocked；拒绝路径写审计 `proposal_rejected` 与原因；受保护测试/策略/路径越界/脏工作区拒绝；baseline/evidence/PR/审核事件写入 `audit.jsonl`；`agent.json` 汇总 schema `keel.m4.agent.v1`。
+  - `evidence.build_evidence` 新增可选 `baseline_entry`，使基线快照评估时保留仓库相对入口名。
+  - `cli.py` 新增 `keel agent SCRIPT [--mode advisory|pr|auto] [--proposal FILE] [--out DIR] [--tests DIR]`，打印诊断与摘要。
+- 结果：5/5 通过（约 4.6s）。
+- 下一步：S3 auto 白名单合并/越界回退 PR/证据失败阻断测试先行。
+
 ### M3 完成与收尾（2026-12-25）
 
 - 记录决策 D018（证据核心与沙箱评估子进程、确定性 bundle/verdict 规则、哈希清单测试保护、双通道基准误差校验、CLI 接口与退出码）；记录 F012：端到端实测 pass（speedup 111.67x vs 手动 116.80x，误差 4.39% ≤15%，CLI wall 约 0.50s）、伪造内核 42.0 被差分 3/3 与 fuzz 12/12 捕获判 fail、削弱测试被保护 `rejected` 判 fail、空测试 insufficient_evidence、补丁候选 pass/fail。

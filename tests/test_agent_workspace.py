@@ -116,7 +116,7 @@ class AgentWorkspaceTests(unittest.TestCase):
             "pr_created",
         ):
             self.assertIn(required, events, events)
-        self.assertEqual(agent["audit_log"], str(out / "audit.jsonl"))
+        self.assertEqual(agent["audit_log"], str((out / "audit.jsonl").resolve()))
         self.assertTrue((out / "test-manifest.json").is_file())
 
     def test_advisory_mode_only_diagnoses_and_never_touches_workspace(self):
