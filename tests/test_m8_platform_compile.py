@@ -105,6 +105,25 @@ def _gnu_compiler() -> str | None:
 
 
 class GeneratedLoopStructureTests(unittest.TestCase):
+    def test_omp_simd_only_attaches_to_canonical_control_predicates(self):
+        # GCC additionally requires an OpenMP canonical control predicate
+        # (loop variable alone on one side); `_i + 3 < end` is rejected with
+        # "invalid controlling predicate".  Manual 4-lane loops must not carry
+        # `#pragma omp simd`.
+        pattern = re.compile(
+            r"#pragma\s+omp\s+simd(?:\s*\n\s*#endif)?\s*\n\s*"
+            r"for\s*\(([^;]*);\s*([^;]*);([^)]*)\)"
+        )
+        for name, source in _generated_sources().items():
+            for match in pattern.finditer(source):
+                condition = " ".join(match.group(2).split())
+                with self.subTest(case=name, condition=condition):
+                    self.assertRegex(
+                        condition,
+                        r"^[A-Za-z_]\w*\s*(?:<|<=|>|>=)\s*[^<>]+$",
+                        f"{name}: omp simd on non-canonical predicate {condition!r}",
+                    )
+
     def test_pragma_guarded_loops_have_non_empty_for_initializer(self):
         sources = _generated_sources()
         for name, source in sources.items():
