@@ -10,11 +10,19 @@ insufficient_evidence verdict. No LLM is involved.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
-from .record import utc_now_iso
+from .record import sha256_file, utc_now_iso
 
 SCHEMA = "keel.m3.evidence.v1"
 TEST_MANIFEST_SCHEMA = "keel.m3.test-manifest.v1"
@@ -45,6 +53,450 @@ def _fmt(value: Any) -> str:
 
 def _text(value: Any) -> str:
     return "" if value is None else str(value)
+
+
+def _tail(text: str, limit: int = 1200) -> str:
+    stripped = (text or "").strip()
+    if len(stripped) <= limit:
+        return stripped
+    return stripped[-limit:]
+
+
+# ---------------------------------------------------------------------------
+# Test protection (manifest of test file hashes)
+
+
+def snapshot_tests(tests_dir: str | Path) -> dict[str, str]:
+    """Hash every non-cache file under the tests directory (posix rel paths)."""
+    root = Path(tests_dir)
+    hashes: dict[str, str] = {}
+    if not root.is_dir():
+        return hashes
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root)
+        if any(part == "__pycache__" or part.startswith(".") for part in rel.parts):
+            continue
+        if path.suffix == ".pyc":
+            continue
+        hashes[rel.as_posix()] = sha256_file(path)
+    return hashes
+
+
+def write_test_manifest(
+    tests_dir: str | Path, out: str | Path | None = None
+) -> dict[str, Any]:
+    """Record the current test file hashes; optionally write them to `out`."""
+    root = Path(tests_dir)
+    if not root.is_dir():
+        raise ValueError(f"tests directory not found: {root}")
+    manifest: dict[str, Any] = {
+        "schema": TEST_MANIFEST_SCHEMA,
+        "files": snapshot_tests(root),
+    }
+    if out is not None:
+        dest = Path(out)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    return manifest
+
+
+def _coerce_manifest(manifest: Mapping[str, Any]) -> dict[str, str]:
+    if not isinstance(manifest, Mapping):
+        raise ValueError("invalid test manifest: expected an object")
+    if "schema" in manifest:
+        if manifest.get("schema") != TEST_MANIFEST_SCHEMA:
+            raise ValueError(
+                f"invalid test manifest schema: {manifest.get('schema')!r}"
+            )
+        files = manifest.get("files")
+    else:
+        files = manifest
+    if not isinstance(files, Mapping):
+        raise ValueError("invalid test manifest: missing `files` mapping")
+    result: dict[str, str] = {}
+    for path, digest in files.items():
+        if (
+            not isinstance(path, str)
+            or not path
+            or not isinstance(digest, str)
+            or not digest.startswith("sha256:")
+        ):
+            raise ValueError("invalid test manifest entry")
+        result[path] = digest
+    return result
+
+
+def load_test_manifest(path: str | Path) -> dict[str, str]:
+    """Load and validate a test manifest file, returning its files mapping."""
+    source = Path(path)
+    try:
+        raw = source.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"cannot read test manifest {source}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid test manifest JSON: {exc}") from exc
+    if not isinstance(data, Mapping) or data.get("schema") != TEST_MANIFEST_SCHEMA:
+        raise ValueError(
+            f"invalid test manifest schema in {source}: {data.get('schema') if isinstance(data, Mapping) else type(data).__name__!r}"
+        )
+    return _coerce_manifest(data)
+
+
+def check_protection(
+    tests_dir: str | Path, baseline: Mapping[str, str]
+) -> dict[str, Any]:
+    """Compare current test files against the baseline manifest."""
+    files = _coerce_manifest(dict(baseline))
+    current = snapshot_tests(tests_dir)
+    modified = sorted(
+        path
+        for path, digest in files.items()
+        if path in current and current[path] != digest
+    )
+    missing = sorted(path for path in files if path not in current)
+    added = sorted(path for path in current if path not in files)
+    return {
+        "checked": True,
+        "protected": not modified and not missing,
+        "modified": modified,
+        "missing": missing,
+        "added": added,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Existing test suite discovery and sandboxed execution
+
+
+def discover_test_files(tests_dir: str | Path) -> list[Path]:
+    root = Path(tests_dir)
+    if not root.is_dir():
+        return []
+    found: list[Path] = []
+    for path in sorted(root.rglob("*.py")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root)
+        if any(part == "__pycache__" or part.startswith(".") for part in rel.parts):
+            continue
+        name = path.name
+        if name.startswith("test") or name.endswith("_test.py"):
+            found.append(path)
+    return found
+
+
+def pytest_available() -> bool:
+    return importlib.util.find_spec("pytest") is not None
+
+
+def wants_pytest(project_dir: str | Path, tests_dir: str | Path) -> bool:
+    project = Path(project_dir)
+    tests = Path(tests_dir)
+    for directory in (project, tests):
+        if directory.is_dir() and (
+            (directory / "conftest.py").is_file()
+            or (directory / "pytest.ini").is_file()
+        ):
+            return True
+    pyproject = project / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            if "[tool.pytest" in pyproject.read_text(encoding="utf-8"):
+                return True
+        except OSError:
+            pass
+    for name in ("setup.cfg", "tox.ini"):
+        config = project / name
+        if config.is_file():
+            try:
+                text = config.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if "[tool:pytest]" in text or (name == "tox.ini" and "[pytest]" in text):
+                return True
+    return False
+
+
+def choose_runner(project_dir: str | Path, tests_dir: str | Path) -> str:
+    if wants_pytest(project_dir, tests_dir) and pytest_available():
+        return "pytest"
+    return "unittest"
+
+
+def parse_unittest_output(text: str, returncode: int | None) -> dict[str, Any]:
+    combined = text or ""
+    ran = re.search(r"Ran (\d+) tests? in", combined)
+    total = int(ran.group(1)) if ran else 0
+
+    def metric(pattern: str, scope: str) -> int:
+        match = re.search(pattern, scope or "")
+        return int(match.group(1)) if match else 0
+
+    ok_match = re.search(r"(?m)^OK(?: \((.*)\))?\s*$", combined)
+    failed_match = re.search(r"(?m)^FAILED \(([^)]*)\)\s*$", combined)
+    metrics = " ".join(
+        part
+        for part in (
+            failed_match.group(1) if failed_match else "",
+            ok_match.group(1) if ok_match and ok_match.group(1) else "",
+        )
+        if part
+    )
+    failed = metric(r"failures=(\d+)", metrics)
+    errors = metric(r"errors=(\d+)", metrics)
+    skipped = metric(r"skipped=(\d+)", metrics)
+    expected_failures = metric(r"expected failures=(\d+)", metrics)
+    unexpected_successes = metric(r"unexpected successes=(\d+)", metrics)
+    passed = max(0, total - failed - errors - skipped - expected_failures)
+
+    if total == 0:
+        status = "no_tests" if returncode == 0 else "error"
+    elif returncode != 0 or failed or errors or unexpected_successes:
+        status = "fail" if (failed or errors or unexpected_successes or ran) else "error"
+    elif ran and ok_match:
+        status = "pass"
+    else:
+        status = "error"
+    return {
+        "status": status,
+        "total": total,
+        "passed": passed,
+        "failed": failed,
+        "errors": errors,
+        "skipped": skipped,
+    }
+
+
+def parse_pytest_output(text: str, returncode: int | None) -> dict[str, Any]:
+    combined = text or ""
+
+    def count(label: str) -> int:
+        match = re.search(rf"(\d+) {label}\b", combined)
+        return int(match.group(1)) if match else 0
+
+    passed = count("passed")
+    failed = count("failed")
+    errors = count(r"errors?")
+    skipped = count("skipped")
+    xfailed = count("xfailed")
+    xpassed = count("xpassed")
+    total = passed + failed + errors + skipped + xfailed + xpassed
+    if total == 0:
+        status = "no_tests" if returncode == 0 else "error"
+    elif returncode != 0 or failed or errors or xpassed:
+        status = "fail"
+    else:
+        status = "pass"
+    return {
+        "status": status,
+        "total": total,
+        "passed": passed,
+        "failed": failed,
+        "errors": errors,
+        "skipped": skipped + xfailed,
+    }
+
+
+def _run_sandboxed(
+    command: list[str],
+    *,
+    cwd: Path,
+    timeout: float,
+    env_extra: Mapping[str, str] | None = None,
+    use_sandbox: bool = True,
+) -> dict[str, Any]:
+    work = Path(tempfile.mkdtemp(prefix="keel-evidence-")).resolve()
+    try:
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["TMPDIR"] = str(work)
+        env["TEMP"] = str(work)
+        env["TMP"] = str(work)
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = str(cwd) + ((os.pathsep + existing) if existing else "")
+        if env_extra:
+            env.update(env_extra)
+        if use_sandbox:
+            from .sandbox import build_sandbox
+
+            plan = build_sandbox(command, workspace=cwd, writable_dir=work)
+            argv = list(plan.argv)
+            strength = plan.strength
+        else:
+            argv = list(command)
+            strength = "none"
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return {
+                "returncode": None,
+                "stdout": "",
+                "stderr": "",
+                "timed_out": False,
+                "sandbox_strength": strength,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        timed_out = False
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except Exception:
+                stdout, stderr = "", ""
+        return {
+            "returncode": proc.returncode,
+            "stdout": stdout or "",
+            "stderr": stderr or "",
+            "timed_out": timed_out,
+            "sandbox_strength": strength,
+        }
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_test_suite(
+    project_dir: str | Path,
+    tests_dir: str | Path,
+    *,
+    manifest: Mapping[str, Any] | None = None,
+    timeout: float = 120.0,
+    use_sandbox: bool = True,
+) -> dict[str, Any]:
+    """Discover and run existing tests in a sandbox; return structured counts.
+
+    Test protection: when a manifest is supplied, any modified or missing
+    protected test file rejects the run (`status: rejected`, protected false)
+    before tests are counted as evidence. New test files are supplementary and
+    reported in `added_tests`.
+    """
+    project = Path(project_dir).resolve()
+    tests = Path(tests_dir)
+    if manifest is not None:
+        try:
+            baseline = _coerce_manifest(manifest)
+        except ValueError as exc:
+            return _tests_base(
+                "rejected",
+                detail=f"test protection error: {exc}",
+                protected=False,
+            )
+        protection = check_protection(tests, baseline)
+    else:
+        protection = {
+            "checked": False,
+            "protected": None,
+            "modified": [],
+            "missing": [],
+            "added": [],
+        }
+    runner = choose_runner(project, tests)
+    base = _tests_base(
+        "no_tests",
+        runner=runner,
+        protected=protection["protected"],
+        modified=protection["modified"],
+        missing=protection["missing"],
+        added=protection["added"],
+    )
+    if protection["checked"] and not protection["protected"]:
+        parts = []
+        if protection["modified"]:
+            parts.append("modified: " + ", ".join(protection["modified"]))
+        if protection["missing"]:
+            parts.append("missing: " + ", ".join(protection["missing"]))
+        base["status"] = "rejected"
+        base["detail"] = "test protection rejected protected test files (" + "; ".join(parts) + ")"
+        return base
+    if not tests.is_dir():
+        base["detail"] = f"tests directory not found: {tests}"
+        return base
+    if not discover_test_files(tests):
+        base["detail"] = f"no test files found in {tests}"
+        return base
+    if runner == "pytest":
+        command = [sys.executable, "-B", "-m", "pytest", "-q", str(tests)]
+    else:
+        command = [sys.executable, "-B", "-m", "unittest", "discover", "-s", str(tests)]
+
+    completed = _run_sandboxed(
+        command,
+        cwd=project,
+        timeout=timeout,
+        use_sandbox=use_sandbox,
+    )
+    base["sandbox_strength"] = completed.get("sandbox_strength")
+    if completed.get("error"):
+        base["status"] = "error"
+        base["detail"] = f"test runner could not start: {completed['error']}"
+        return base
+    if completed.get("timed_out"):
+        base["status"] = "error"
+        base["detail"] = f"test suite timed out after {timeout}s"
+        return base
+    combined = (completed.get("stdout") or "") + "\n" + (completed.get("stderr") or "")
+    parser = parse_pytest_output if runner == "pytest" else parse_unittest_output
+    parsed = parser(combined, completed.get("returncode"))
+    base.update(
+        {
+            "status": parsed["status"],
+            "total": parsed["total"],
+            "passed": parsed["passed"],
+            "failed": parsed["failed"],
+            "errors": parsed["errors"],
+            "skipped": parsed["skipped"],
+            "detail": _tail(combined),
+        }
+    )
+    return base
+
+
+def _tests_base(
+    status: str,
+    *,
+    runner: str = "unittest",
+    detail: str = "",
+    protected: bool | None = None,
+    modified: list[str] | None = None,
+    missing: list[str] | None = None,
+    added: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "runner": runner,
+        "source": "existing",
+        "status": status,
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "protected": protected,
+        "modified_tests": list(modified or []),
+        "missing_tests": list(missing or []),
+        "added_tests": list(added or []),
+        "detail": detail,
+        "sandbox_strength": None,
+    }
 
 
 def compute_verdict(checks: Mapping[str, Any], candidate_kind: str = "kernel") -> tuple[str, list[str]]:

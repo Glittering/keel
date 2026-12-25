@@ -116,3 +116,12 @@
 - 实现 `python/src/keel/evidence.py` 核心：`make_bundle`、`compute_verdict`（硬失败→fail；缺失/错误→insufficient_evidence；全部通过→pass）、`render_markdown`（schema/verdict/candidate/baseline + Tests/Differential/Fuzz/Benchmark/Fallback/Reasons）。
 - 结果：6/6 通过。
 - 下一步：S2 测试发现/执行与测试保护（哈希清单、pytest/unittest 解析）。
+
+### S2 测试发现/执行与测试保护（完成）
+
+- 测试先行提交 `296f9d6`：`tests/test_evidence_tests.py`（8 条：测试清单往返与修改/缺失/新增检测、非法清单拒绝、unittest 沙箱发现全部通过、失败用例统计、修改测试被保护拒绝、删除测试被保护拒绝、空测试集 `no_tests`、pytest 输出解析/运行器选择）；红测缺 API。
+- 实现 `evidence.py`：
+  - 测试保护：`snapshot_tests`（递归哈希测试目录下所有非缓存文件）、`write_test_manifest`/`load_test_manifest`/`check_protection`（modified/missing/added；修改或缺失即 `protected=false`）。
+  - 发现/执行：`discover_test_files`、`wants_pytest`/`pytest_available`/`choose_runner`（有 pytest 标记且已安装则用 pytest，否则 unittest）；`parse_unittest_output`、`parse_pytest_output`（计数与状态）；`run_test_suite` 在沙箱子进程（临时可写目录、禁 pyc）中运行；清单被篡改时直接 `rejected` 不运行；新增测试记入 `added_tests`（补充证据）。
+- 结果：8/8 通过（约 0.09s）。
+- 下一步：S3 差分/fuzz/内核基准子进程与手动基准误差验证。
