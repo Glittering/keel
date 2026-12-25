@@ -116,7 +116,7 @@ class StartupCalibrationTests(unittest.TestCase):
 class CiWorkflowDoctorTests(unittest.TestCase):
     def test_ci_workflow_runs_doctor_json_smoke(self):
         text = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("Doctor smoke", text)
+        self.assertIn("\n      - name: Doctor smoke", text)
         self.assertIn("doctor", text)
         self.assertIn('"ok"', text)
 
