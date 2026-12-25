@@ -300,22 +300,6 @@ def _benchmark(
     fn(*arrays)
     kernel(arrays)
 
-    base_times: list[float] = []
-    cand_times: list[float] = []
-    for rep in range(reps):
-        if rep % 2 == 0:
-            base_times.append(_timed_ms(baseline_call, 1))
-            cand_times.append(_timed_ms(kernel_call, 4))
-        else:
-            cand_times.append(_timed_ms(kernel_call, 4))
-            base_times.append(_timed_ms(baseline_call, 1))
-    baseline_median = statistics.median(base_times)
-    candidate_median = statistics.median(cand_times)
-    speedup = (
-        baseline_median / candidate_median if candidate_median > 0 else 0.0
-    )
-    accepted = bool(speedup >= threshold)
-
     # Independent manual cross-check: fresh input arrays and separate reps/order.
     manual_rng = np.random.default_rng(seed + 500)
     manual_arrays = [
@@ -334,15 +318,54 @@ def _benchmark(
 
     fn(*manual_arrays)
     kernel(manual_arrays)
+
+    base_times: list[float] = []
+    cand_times: list[float] = []
     manual_base_times: list[float] = []
     manual_cand_times: list[float] = []
-    for rep in range(manual_reps):
+
+    def measure_main(rep: int) -> None:
+        if rep % 2 == 0:
+            base_times.append(_timed_ms(baseline_call, 1))
+            cand_times.append(_timed_ms(kernel_call, 4))
+        else:
+            cand_times.append(_timed_ms(kernel_call, 4))
+            base_times.append(_timed_ms(baseline_call, 1))
+
+    def measure_manual(rep: int) -> None:
         if rep % 2 == 0:
             manual_base_times.append(_timed_ms(manual_baseline, 1))
             manual_cand_times.append(_timed_ms(manual_kernel, 8))
         else:
             manual_cand_times.append(_timed_ms(manual_kernel, 8))
             manual_base_times.append(_timed_ms(manual_baseline, 1))
+
+    # F015/D021: interleave both channels round by round (and alternate which
+    # channel goes first) so ambient load drift affects both speedup estimates
+    # similarly. Two separate phases could drift >15% apart on a busy shared
+    # machine and falsely fail a valid kernel; both channels keep independent
+    # arrays, batch sizes and sample counts.
+    for rep in range(max(reps, manual_reps)):
+        main_due = rep < reps
+        manual_due = rep < manual_reps
+        if rep % 2 == 0:
+            if main_due:
+                measure_main(rep)
+            if manual_due:
+                measure_manual(rep)
+        else:
+            if manual_due:
+                measure_manual(rep)
+            if main_due:
+                measure_main(rep)
+
+    baseline_median = statistics.median(base_times)
+    candidate_median = statistics.median(cand_times)
+    speedup = (
+        baseline_median / candidate_median if candidate_median > 0 else 0.0
+    )
+    accepted = bool(speedup >= threshold)
+
     manual_base_median = statistics.median(manual_base_times)
     manual_cand_median = statistics.median(manual_cand_times)
     manual_speedup = (
