@@ -495,3 +495,13 @@
 - **门禁复跑**（`/tmp/keel_m8_s4_check.log`）：退出 0、`门禁：通过`；7/8 编译、覆盖率 87.5%、回退率 0%、缓存 7/7/0；热几何 2.18x、内核 34.34x。
 - **回归**：全量 `tests` 344 tests in 209.957s，OK（skipped=2）。
 - **结论**：S4 验收全满足；S5 下一步处理 io_batch 批量 I/O/解析与过滤聚合特化。
+
+
+## F043：M8-S5 批量文本行解析切片实测（io_batch）
+
+- **实现前红测**：`tests/test_m8_pipeline.py::IoBatchPipelineTests::test_io_batch_compiles_and_matches_python_on_edges` 失败，原因为既有 `loop body must update accumulators with += ...`；随后逐项补齐批处理形状、`list[str]` 规格和 C 内核后转绿。
+- **语义/守卫**：`clean_parse_sum` 编译成功（prepared；warm run applied，`kernel_calls=62/67`，`bypass_calls=5` 小输入旁路，`fallback_calls=0`，`guard_failed=0`）；边界输出与纯 Python 逐行一致：空列表/空白行/NaN/±Inf/-0.0/1e400/下划线字面量/长小数（>15 位）/Unicode 全角空白（触发非 ASCII 回退）/非法行 ValueError/元组输入/非 str 项 AttributeError/列表清空改值扩容 mutation。验证器 5 个差分 case 全通过（`cases=5, verified`），benchmark 内核加速 6.34–6.45x。
+- **真实负载**：`keel bench --workloads --only io_batch`：python 600.45ms / hot 194.34ms / e2e 3.0896x / kernel 5.1852x / cold 2594.9ms（cold 0.23x 为编译冷启动开销）/ hotspot share 65.32% / kernel_calls=250 / guard_failed=0 / fallback_calls=0 / verification_equal=true。
+- **全量 8 负载基线**（`/tmp/keel_m8_s5_full1.json`）：8/8 编译（覆盖率 100%，回退率 0%，缓存写入/命中/失效 8/8/0），热几何 2.90x、冷 0.27x、内核 25.31x；numeric_stats 2.99x、etl_rows 3.59x、text_clean 2.26x、nested_matrix 2.62x、mixed_io 1.76x（≥1.5x）、call_chain 2.30x、group_filter 6.71x、io_batch 2.87x。基线刷新为 `kind=baseline` 后 `--check`（`/tmp/keel_m8_s5_check.log`）退出 0：8/8 编译、热几何 2.91x、内核 27.91x、`门禁：通过`。
+- **回归**：首次全量 346 条中 2 条失败均为刷新的 baseline 缺少 `kind=baseline`（测试元数据要求）；补回 `kind`/沿用 gate 后 `test_m8_workloads` + `test_m7_e2e` 相关 11 条通过；最终全量复跑 `/tmp/keel_m8_s5_tests2.log`：346 tests in 219.408s，OK（skipped=2）。
+- **结论**：S5 批量文本行解析切片完成；S5 剩余分组聚合与 zip/tuple 条件过滤显式覆盖，随后进入 S6。

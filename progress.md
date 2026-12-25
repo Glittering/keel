@@ -265,3 +265,14 @@
 ## M8-S4 完成（2026-12-25）
 - 红测 `tests/test_m8_callchain.py` 12 条先提交（`15fb2a0`）；实现 `4652d16`：纯叶子 helper 内联 + `inlined_helpers` 指纹、深度 3/helper 64 指令/总 512 预算、递归检测、中英双语 NotCompilable；build/cache/runtime guard/advice/report 全面接入；`call_chain.py CALLS=170`。
 - 验证：`tests.test_m8_callchain` 12/12；全量 `tests` 344 OK (2 skip)；8 负载基线刷新 7/8 编译（覆盖率 87.5%，call_chain 2.31x e2e / 51.63x 内核，io_batch 仍 expected_uncompiled）；`keel bench --workloads --check bench/workloads/baseline.json` 退出 0 `门禁：通过`（`/tmp/keel_m8_s4_check.log`）。证据 D050/F042。**进入 S5。**
+
+
+## 2026-12-26
+
+### M8-S5（进行中：io_batch 批量文本行解析切片）
+
+- 测试先行：新增 `tests/test_m8_pipeline.py`（2 条），首跑红（`clean_parse_sum` 报旧累加器形状不支持）。
+- 实现：`bytecode_ir.build_pipeline_ir` 精确识别 `strip()+if text:+float()+sum` 批处理形状并输出 `special=line_parse_sum` IR；`bytecode_passes` 透传 special；`bytecode_opt` 接入并扩展 `list[str]` 参数规格；`cache`/`_bc_verify`/`_evidence_child` 全链路支持 `list[str]`；`bytecode_codegen` 生成受控 C 内核（ASCII strip + Clinger 精确快路 + PyOS 回退 + 逐项守卫回退 Python）。
+- 实测：`io_batch` 编译 2.87–3.05x e2e / 内核 4.89–5.19x；8/8 负载编译（100%），热几何 2.90x，mixed_io 1.75–1.76x，group_filter 6.71–7.01x；baseline 真实刷新并 `--check` 通过（退出 0）。
+- 全量回归：346 tests（首次 2 条 baseline 元数据失败已修，最终结果见 `/tmp/keel_m8_s5_tests2.log`）。
+- 文档：PLAN_M8 S5 标记进行中与已完成切片；D051/F043；下一步补 S5 剩余（分组聚合、zip/tuple 条件过滤显式测试）后进入 S6。

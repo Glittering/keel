@@ -94,6 +94,7 @@ M7（v0.15.0）已经完成字节码 JIT 引擎、端到端度量、字符串/�
 - **验收标准**：`tests/test_m8_callchain.py` 全绿；`call_chain` e2e ≥2.0x 且所有差分/守卫测试通过；既有 5 负载与全部 M6/M7 测试不回归；`bench/workloads/baseline.json` 用真实报告刷新；不放松任何安全/验证门槛。
 
 ### S5 过滤聚合/自动列式与批量 I/O（`bytecode_ir.py`/`bytecode_passes.py`/`bytecode_codegen.py`/`bytecode_opt.py`/`runner.py`/`advice.py`；`tests/test_m8_pipeline.py`）
+**状态：进行中（2026-12-26，批量文本行解析切片完成）** —— 先写 `tests/test_m8_pipeline.py`（2 条：语义/编译/守卫 + perf gate）；实现 `line_parse_sum` 受控批处理形状识别（AST 精确匹配 `strip()` + `if text:` + `float(text)` + `+=`）、`list[str]` 参数规格全链路支持（`describe_args`/cache/`_bc_verify`/`_evidence_child`）、C 内核 ASCII 快速十进制解析（Clinger 精确快路 + `PyOS_string_to_double` 回退）与逐项守卫（非 ASCII/非法行/非 str 立即回退 Python）；`io_batch` 编译且端到端 2.87–3.05x、内核 4.89–5.19x，8/8 负载编译（覆盖率 100%），基线刷新并 `--check` 通过。尚未完成：分组聚合（`dict[key] +=` / max）编译与专门中文建议、`list[tuple]`/zip 条件过滤显式差分用例（部分既有 M7 覆盖）。证据：D051、F043。
 
 - **先写测试**：
   1. `group_filter` 语义差分：`list[dict]` 条件过滤 + 多字段投影聚合（`if row["qty"] >= k: total += row["price"] * row["qty"]`，支持 int/float 混合、NaN、±0、大整数溢出回退、缺字段/非 dict 回退）；`list[tuple]`/`zip` 条件过滤聚合；字段/行/列表被 mutation（清空、改值、改长度、重排、替换整行）后立即调用必须正确；`if` 条件为假/真/NaN 的舍入与比较语义与 Python 一致；条件分支不支持时给出原因并回退。

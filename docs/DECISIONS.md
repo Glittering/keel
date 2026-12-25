@@ -458,3 +458,15 @@
   5. `call_chain.py` `CALLS` 120→170：120 时 e2e 1.86x/cold 4.65s，170 时 e2e 2.29–2.31x/cold 6.29s CPU（10s 配额余量约 3.7s）；全量基线与 `--check` 通过。
 - **验证**：`tests.test_m8_callchain` 12 条全绿；全量 `tests` 344 OK (skipped=2)；8 负载基线 7/8 编译（覆盖率 87.5%，call_chain e2e 2.31x / 内核 51.63x）；`keel bench --workloads --check` 退出 0 `门禁：通过`（`/tmp/keel_m8_s4_check.log`，复跑热几何 2.18x）。
 - **代价/边界**：只内联入口脚本顶级纯直线数值 helper；属性访问/任意调用/分支循环保持不编译并给中文建议；运行时每次调用做 helper globals 指纹校验（有缓存）；call_chain 冷 build 约 6.3s CPU 高于其他负载。
+
+
+## D051：M8-S5（切片）—— 批量文本行解析受控形状、list[str] 规格与精确快路径
+
+- **背景/证据**：S4 基线 `io_batch` 仍未编译（`line.strip()`/`float(text)`/`str` 局部变量不在字节码 IR 白名单，trace 仅 `LOAD_ATTR` 即失败）；S5 允许“对 `float(line)`/文本行解析批量 I/O 形状增加受控快速路径（或模块级/批处理函数识别）”，并要求逐位差分/守卫、保持语义一致，不能用不精确浮点近似。
+- **决定**：
+  1. `bytecode_ir.build_pipeline_ir` 对精确 AST 形状做批处理识别：单参数、`total=0`、`for line in lines`、`text=line.strip()`、`if text:`、`total += float(text)`、`return total`；输出带 `special="line_parse_sum"`/`pipeline` 元数据的 IR，`bytecode_passes.optimize_ir` 对 special IR 透传，`_ir_signature` 纳入 `special`/`pipeline`，缓存签名可区分。
+  2. `bytecode_opt` 在普通 `build_ir` 前尝试批处理识别；`describe_args`/`_arg_spec_issue`/`cache._valid_arg_spec`/`_bc_verify`/`_evidence_child` 支持 `list[str]`（trace 的 `container_elem_types` 已记录 `str`；验证器/证据子进程为 `str` 元素生成数值文本行）。
+  3. `bytecode_codegen` 新增受控 C 内核：仅接受 exact list/tuple，逐项校验 exact `str` 且 ASCII，否则返回非零触发 Python fallback（保证非 ASCII 空白/非法行/非 str 输入与异常语义完全走原 Python）；ASCII `str.strip()` 按 Python ASCII 空白集合裁剪；数值解析使用 Clinger 精确快路（有效数字≤15 且十进制指数在 [-22,22] 内，尾数精确可表示，单次乘/除 10^k 正确舍入；保留 -0.0/NaN/Inf 语义），其余回退 `PyOS_string_to_double`（`ERANGE`/未完全消费/异常则整体回退 Python）；累加为顺序 IEEE double 加法，与 Python 逐位一致。
+  4. 守卫不缓存输入列表内容：每次调用直接读取当前 list/tuple 元素，天然满足清空/改值/改长度/替换整行后的立即正确性。
+- **验证**：`tests.test_m8_pipeline` 2 条全绿（构建 prepared/applied + 无 fallback/guard_failed；warm 输出与纯 Python 在空/空白/NaN/Inf/-0/工程记数/下划线/长小数/Unicode 空白/非法行/元组/非 str/列表 mutation 上逐行一致；perf gate；`io_batch` 2.87–3.05x e2e、内核 4.89–5.19x）。8 负载全量基线 8/8 编译（100%，回退率 0%，热几何 2.90–2.91x，mixed_io 1.75–1.76x，group_filter 6.71–7.01x）；`--check` 退出 0 `门禁：通过`。
+- **代价/边界**：批处理快路只覆盖精确 `strip()+if text:+float()+sum` 形状，不覆盖 `float(line)` 直读/自定义分隔/其他文本处理；未实现分组聚合（`dict[key] +=`/max）编译和专门中文建议，S5 仍标记进行中；非 ASCII 行整体回退 Python（安全优先）。不改动任何差分/验证/安全阈值。
