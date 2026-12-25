@@ -168,6 +168,13 @@ class DotKernelVectorTests(unittest.TestCase):
 
         _kernel, source = _make_kernel(self, dot_values, [1.0, 2.0], [3.0, 4.0])
         shard = source.split("static void keel_fast_1_shard", 1)[1]
-        self.assertIn(
-            "#if defined(_OPENMP)\n#pragma omp simd\n#endif", shard, shard[:4000]
-        )
+        lines = [line.strip() for line in shard.splitlines()]
+        for start in range(len(lines) - 2):
+            if lines[start : start + 3] == [
+                "#if defined(_OPENMP)",
+                "#pragma omp simd",
+                "#endif",
+            ]:
+                break
+        else:
+            self.fail("chunked shard is missing guarded omp simd")
