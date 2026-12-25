@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from keel import codegen
-from tests.helpers import EXAMPLES, read_records, run_keel
+from tests.helpers import EXAMPLES, perf_gate, read_records, run_keel
 
 PASSING_TESTS = """import unittest
 
@@ -357,6 +357,7 @@ class EvidenceFlowTests(unittest.TestCase):
         self.assertGreaterEqual(bundle["checks"]["differential"]["mismatches"], 1)
         self.assertIn("differential", " ".join(bundle["reasons"]).lower())
 
+    @perf_gate
     def test_cli_insufficient_evidence_when_no_tests(self):
         self._prepare_cache()
         empty = self.tmp / "empty-tests"

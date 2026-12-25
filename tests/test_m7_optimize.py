@@ -309,6 +309,7 @@ class OptimizeClosedLoopTests(unittest.TestCase):
         self.assertEqual(self.repo.ai_entries(), [])
         self.assertEqual(self.repo.status(), "")
 
+    @perf_gate
     def test_json_flag_emits_machine_readable_summary(self):
         template = self.repo.write_template(_bundle([_ir_candidate("ir-fast")]), "tpl-json.json")
         completed, report, _markdown, _out = self.repo.optimize(

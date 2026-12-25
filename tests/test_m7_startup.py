@@ -15,7 +15,7 @@ import time
 import unittest
 from pathlib import Path
 
-from tests.helpers import hot_startup_target_ms, run_keel
+from tests.helpers import hot_startup_target_ms, perf_gate, run_keel
 from tests.test_m6_ai import BytecodeRepo
 
 REQUIRED_PHASES = (
@@ -205,6 +205,7 @@ class AotCacheTests(unittest.TestCase):
         self.assertTrue(env_rec["aot"]["hit"], env_rec.get("aot"))
         self.assertEqual(env_rec["optimization"]["status"], "applied")
 
+    @perf_gate
     def test_tampered_or_missing_aot_is_rejected_and_script_falls_back_safely(self):
         built = self.repo.build_aot(self.aot_dir)
         self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
