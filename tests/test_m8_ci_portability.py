@@ -178,3 +178,58 @@ class DotKernelVectorTests(unittest.TestCase):
                 break
         else:
             self.fail("chunked shard is missing guarded omp simd")
+
+
+class TraceSelectionFallbackTests(unittest.TestCase):
+    def test_truncated_trace_is_reported_when_profile_top_misses_user_code(self):
+        """Shared-runner wall-clock noise can push the only user function out of
+        cProfile top-N; the bounded bytecode trace still knows it was truncated
+        and must not be masked as `no_hotspot`."""
+        import tempfile
+
+        from keel import bytecode_opt
+
+        tmp = Path(tempfile.mkdtemp(prefix="keel-m8-trace-fallback-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        ws = tmp / "ws"
+        ws.mkdir()
+        entry = ws / "app.py"
+        entry.write_text("def straight(x):\n    return x + 1.0\n", encoding="utf-8")
+        job = {
+            "function": "straight",
+            "line": 1,
+            "trace": {
+                "file": str(entry),
+                "firstlineno": 1,
+                "truncated": True,
+                "loop": None,
+            },
+        }
+        record = {
+            "workspace": str(ws),
+            "entry": str(entry),
+            "profile": {
+                "available": True,
+                "top": [
+                    {
+                        "func": "disable",
+                        "file": "<frozen importlib._bootstrap>",
+                        "line": 1,
+                        "self_ms": 50.0,
+                    }
+                ],
+            },
+        }
+        result = bytecode_opt.cold_optimization(
+            record,
+            [job],
+            tmp / "cache",
+            "test:machine",
+            {"system": "test", "machine": "arm64"},
+            entry,
+        )
+        self.assertTrue(result.get("attempted"), result)
+        opt = result["optimization"]
+        self.assertEqual(opt["status"], "not_supported", opt)
+        self.assertIn("truncated", opt["reason"])
+        self.assertEqual(opt["function"], "straight")
