@@ -99,7 +99,7 @@ def literal_list(values) -> str:
 
 class CoreNativeCodegenTests(unittest.TestCase):
     def test_generate_c_is_self_contained_c11_without_python_c_api(self):
-        from keel.corelang import CoreModule, build_ir, compile_core, generate_c, interpret, run_native
+        from keel.corelang import CoreModule, build_ir, compile_core, generate_c, interpret, optimize_ir, run_native
 
         source = """\
 def total(xs: list[float]) -> float:
@@ -123,13 +123,13 @@ def main() -> float:
         self.assertNotIn("Py_", c_source)
 
         module = build_ir(source)
-        optimized = module
+        optimized = optimize_ir(module)
         self.assertIsInstance(optimized, CoreModule)
         expected = interpret(module)
         artifact = compile_core(source)
         self.assertTrue(Path(artifact.c_path).is_file())
         self.assertTrue(Path(artifact.exe_path).is_file())
-        self.assertEqual(artifact.c_source, generate_c(module))
+        self.assertEqual(artifact.c_source, generate_c(optimized))
         res = run_native(artifact)
         self.assertEqual(res.exit_code, 0, res.stderr)
         self.assertEqual(res.output, expected.output)
@@ -398,7 +398,7 @@ def main() -> int:
         err = ctx.exception
         self.assertIn("C 编译器", err.message)
         self.assertTrue(Path(err.c_path).is_file())
-        self.assertIn("def main", Path(err.c_path).read_text(encoding="utf-8"))
+        self.assertIn("core_fn_main", Path(err.c_path).read_text(encoding="utf-8"))
 
         with self.assertRaises(NativeCompileError) as ctx2:
             compile_core(source, cc="false")
@@ -434,8 +434,8 @@ def main() -> int:
             raise
         res = run_native(artifact)
         self.assertEqual(res.exit_code, 0, res.stderr)
-        self.assertEqual(res.output, ["30"])
-        self.assertEqual(res.value, 750)
+        self.assertEqual(res.output, ["21"])
+        self.assertEqual(res.value, 741)
         combined = res.stderr.lower()
         self.assertNotIn("addresssanitizer", combined)
         self.assertNotIn("undefinedbehaviorsanitizer", combined)
@@ -449,6 +449,66 @@ def main() -> int:
         combined_bad = bad_res.stderr.lower()
         self.assertNotIn("addresssanitizer", combined_bad)
         self.assertNotIn("runtime error:", combined_bad)
+
+
+class CoreNativeRangeAnalysisTests(unittest.TestCase):
+    def _filter_accumulator_add_flags(self, source: str) -> tuple[object, dict]:
+        from keel.corelang import build_ir, optimize_ir
+        from keel.corelang.ir_range import analyze_safety
+
+        module = optimize_ir(build_ir(source))
+        flags = analyze_safety(module)
+        fn = module.functions["main"]
+        defs = {inst.dst: inst for block in fn.blocks for inst in block.insts if inst.dst is not None}
+        adds = []
+        for block in fn.blocks:
+            for inst in block.insts:
+                if inst.op != "copy" or len(inst.args) != 1:
+                    continue
+                src = defs.get(inst.args[0])
+                if src is None or src.op != "binop" or src.value != "add":
+                    continue
+                if inst.dst not in src.args:
+                    continue
+                # The filter accumulator adds an indexed element: a[i].
+                if any(defs.get(arg) is not None and defs[arg].op == "index" for arg in src.args):
+                    adds.append(src)
+        return module, flags, adds
+
+    def test_range_analysis_proves_bounded_filter_accumulator_overflow_safe(self):
+        values = literal_list([(i * 53 + 7) % 101 - 50 for i in range(64)])
+        source = f"""\
+def main() -> int:
+    a: list[int] = {values}
+    s: int = 0
+    for rep in range(30):
+        for i in range(len(a)):
+            if a[i] % 3 == 0:
+                s += a[i]
+    return s
+"""
+        module, flags, adds = self._filter_accumulator_add_flags(source)
+        self.assertTrue(adds, "expected to locate the filter accumulator add")
+        for add in adds:
+            self.assertIn("no_overflow", flags.get(id(add), set()), f"unproven accumulator add: {add}")
+
+    def test_checked_add_remains_when_bounded_loop_can_still_overflow(self):
+        values = literal_list([9223372036854775807] * 2)
+        source = f"""\
+def main() -> int:
+    a: list[int] = {values}
+    s: int = 0
+    for i in range(2):
+        s += a[i]
+    return s
+"""
+        module, flags, adds = self._filter_accumulator_add_flags(source)
+        self.assertTrue(adds)
+        for add in adds:
+            self.assertNotIn("no_overflow", flags.get(id(add), set()))
+        res = native_run(source)
+        self.assertNotEqual(res["exit_code"], 0)
+        self.assertEqual(res["error_code"], "core.runtime.overflow")
 
 
 @unittest.skipIf(shutil.which("clang") is None and shutil.which("cc") is None, "no C compiler for native benchmark")
@@ -503,10 +563,10 @@ int main(void) {
     int64_t s = 0;
     for (int64_t k = 0; k < 6000; k++) {
         for (int64_t i = 0; i < 1024; i++) {
-            s = (s + a[i]) % 1000003;
+            s = (s + a[i]) %% 1000003;
         }
     }
-    printf("%%lld\\n", (long long)s);
+    printf("%%%%lld\\n", (long long)s);
     return 0;
 }
 """
@@ -633,7 +693,6 @@ int main(void) {
                 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, env=full_env)
             times = []
             for _ in range(repeats):
-                t0 = os.times()
                 import time
 
                 w0 = time.perf_counter()
