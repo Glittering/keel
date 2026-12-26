@@ -567,5 +567,5 @@
   6. 控制流：确定赋值（分支交集/循环后保守清除循环变量，未初始化报 `core.type.unbound_var`）；确定返回（每条可达路径 return，报 `core.type.missing_return`）；return/break/continue 之后不可达报 `core.type.unreachable`；`if/while` 条件必须 bool。
   7. 诊断码采用 `core.type.*` / `core.alias.*` / `core.effect.*` 共 36 个，`SEMANTIC_RULE_CODES` 单一来源且测试强制全部出现在 `docs/CORE1_SPEC.md`。
   8. 调整既有 S1 测试 `test_valid_script_is_never_executed`：因 S2 现在合法地拒绝未声明函数调用，改用“合法 `main` 中 `print(424242)` 静态检查通过且 stdout 不出现 424242”证明不执行用户代码（原测试意图不变）。
-- **验证**：红测 `cc9ebef` 在 S1 基线 `2244147` 临时树复现红（43 failures/1 error，`/tmp/keel_m9_s2_red.log`）；实现后 `tests.test_m9_core_types` 5/5（9 个 S2 合法语料 + S1 10 合法语料全通过；43 个非法语料逐条中文诊断）与 `tests.test_m9_core_spec` 6/6 通过；全量回归见 `/tmp/keel_m9_s2_full.log`。
+- **验证**：红测 `cc9ebef` 在 S1 基线 `2244147` 临时树复现红（43 failures/1 error，`/tmp/keel_m9_s2_red.log`）；实现后 `tests.test_m9_core_types` 5/5（9 个 S2 合法语料 + S1 10 合法语料全通过；43 个非法语料逐条中文诊断）与 `tests.test_m9_core_spec` 6/6 通过；全量 `/tmp/keel_m9_s2_full.log` 383 tests OK (skipped=2)；CI run `51900842597` attempt 1 六矩阵 success。
 - **代价/边界**：v0 不隐式转换、空列表需非空初始化、不支持嵌套数组/dict/str、函数数组返回必须新建（不做跨函数别名共享）；这些是刻意收窄，M10 数据扩展再补；S3/S4 必须遵守同一语义（int64 溢出/除零/越界在运行时确定错误）。
