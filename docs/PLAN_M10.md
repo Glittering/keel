@@ -1,6 +1,6 @@
 # Keel M10 计划：普通 Python 项目可用性与真实开源项目验证
 
-> 状态：**S1 已验收（本地全量 + CI run `51991154871` attempt 3 六矩阵 success）；S2 基准脚本与实测已完成，本地全量 463 tests OK (skipped=2)，待提交推送与 CI 六矩阵验收后关闭 M10**。
+> 状态：**M10 完成并验收**：S1 已验收（本地全量 + CI run `51991154871` attempt 3 六矩阵 success）；S2 基准脚本与实测已完成，本地全量 463 tests OK (skipped=2)，提交 `d2b5ff8`/`3499f16` 推送后 CI run `51996443062` 六矩阵全部 success。
 > 目标：解决 v0.19.0 “只能做离线纯计算，爬虫/Web 服务等真实 Python 项目跑不起来”的直接缺口；保持默认安全策略不变，任何权限提升必须显式开启并记录在报告/记录中。
 
 ## 背景
@@ -74,7 +74,7 @@ v0.19.0 的普通 Python 路径已经支持 import 与第三方库，但 `keel r
 - 实现：新增 `bench/oss_m10/run_oss_benchmark.py`（schema `keel.m10.ossbench.v1`；校验 pinned commit、AST 不变、采样/中位/CPU/墙钟/输出一致性、隔离缓存；支持离线 `--upstream-dir` 与自动浅克隆）与 `docs/OSS_BENCHMARK_M10.md`。
 - 实测（macOS arm64 / Python 3.13.15 / 1 预热 + 5 次中位）：原版脚本内计时 1.258002 s vs Keel 热运行 0.025928 s（**48.52x**）；整进程墙钟 1.340879 s vs 0.127935 s（**10.48x**）；整进程 CPU 1.333702 s vs 0.133400 s（**10.00x**）；`keel build` 微基准 12.1455 ms → 0.268292 ms/次（**45.27x**，accepted）；输出 `RESULT 100 EXPECTED 100` 一致，`calls=kernel_calls=105`、`fallback_calls=0`、`kernel_errors=0`、`cache_hit=true`。
 - 边界：当前自动观测只覆盖入口脚本顶层函数，字节码 IR 不覆盖列表写入/通用方法调用等；pylev `wfi_levenshtein` 的 trace 报 unsupported ops，trailing_zeroes 微基准 0.283x 被丢弃且报告丢失真实原因；详见 `docs/OSS_BENCHMARK_M10.md` 第 5 节、D067/F057。
-- 测试：`tests.test_m10_oss_benchmark` 4/4；全量回归 463 tests OK (skipped=2，377.902s)；CI 结果见 `progress.md`。
+- 测试：`tests.test_m10_oss_benchmark` 4/4；全量回归 463 tests OK (skipped=2，377.902s)；提交 `d2b5ff8`（红测）与 `3499f16`（脚本/报告/文档）推送后 CI run `51996443062` 六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success。
 
 ## 偏离规则
 

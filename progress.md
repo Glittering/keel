@@ -406,11 +406,11 @@
 - CI 验收：run `51991154871`（head `13b0e3e`）经 `gh run rerun --failed` 补跑排队超时的 macOS 3.13（attempt 3，未改测试/阈值），六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 **success**。
 
 
-### M10-S2 真实开源项目优化实测（TheAlgorithms/Python）（完成，待 S1 CI 六矩阵收尾合入）
+### M10-S2 真实开源项目优化实测（TheAlgorithms/Python）（完成，CI 六矩阵 success）
 
 - 选型：`TheAlgorithms/Python` commit `9059f70e80e3be3c987b9e7c20d63f5053b0d440`（MIT，227,020 stars / 51,406 forks），目标 `maths/next_prime_number.py::is_prime`；harness 只移除上游交互式 `__main__` 块并追加计时 driver，函数 AST SHA-256 前后一致。
 - 红测：`tests/test_m10_oss_benchmark.py` 4 tests 先失败（脚本不存在）后实现。
 - 实现：`bench/oss_m10/run_oss_benchmark.py`（`keel.m10.ossbench.v1`，校验 pinned commit / AST / 输出一致性，隔离缓存，采样 JSON）、`docs/OSS_BENCHMARK_M10.md`、D067、F057。
 - 实测（macOS arm64 / Python 3.13.15 / 1 预热 + 5 次中位）：脚本内计时 1.258002 s → 0.025928 s（**48.52x**）；整进程墙钟 1.340879 s → 0.127935 s（**10.48x**）；整进程 CPU 1.333702 s → 0.133400 s（**10.00x**）；`keel build` 微基准 12.1455 ms → 0.268292 ms/次（**45.27x**，accepted）；`RESULT 100 EXPECTED 100` 一致，`calls=kernel_calls=105`、`fallback_calls=0`、`kernel_errors=0`、`cache_hit=true`。
 - 边界：当前自动路径只观测入口脚本顶层函数且 IR 不覆盖列表写入/通用方法调用等；pylev wfi unsupported ops、trailing_zeroes 0.283x 被丢弃且报告丢原因；主流库自动命中仍待 M11+ 扩展。
-- 测试：`tests.test_m10_oss_benchmark` 4/4；全量回归 463 tests OK (skipped=2，377.902s，日志 `/tmp/keel_m10_s2_full.log`)；待提交推送并验证 CI 六矩阵后关闭 M10。
+- 测试：`tests.test_m10_oss_benchmark` 4/4；全量回归 463 tests OK (skipped=2，377.902s，日志 `/tmp/keel_m10_s2_full.log`)；提交 `d2b5ff8`（红测）与 `3499f16`（实现/报告/文档）推送后 CI run `51996443062` 六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success。
