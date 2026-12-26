@@ -455,3 +455,10 @@
 - 真实基准（1 预热 + 1 次重复，JSON `/tmp/keel_m11_s3b_result.json`）：textdistance 原版 0.283996 s、build 1.492125 s、热 `keel run` 0.012478 s（**22.76x**，输出一致；build 摘要 `_cycled` 24.2x，1.994 ms→0.087 ms/次）；jieba 原版 0.192976 s、热 `keel run` 0.516765 s（0.373x，输出一致，仍 0 加速，归 S4）。
 - 全量回归：首轮 481 tests 中 3 项失败：2 项入口 `LOAD_GLOBAL` 诊断回退（`test_m6_controlflow`/`test_m7_coverage` 期望 `CALL`，因库路径的全局拒绝误作用到入口函数），修复为仅库方法启用 `NoneType` 全局折叠/拒绝后相关 33/33 通过；1 项既有高负载计时敏感 `test_m7_strings.text_clean`（1.82x/1.90x，同机 HEAD 工作树也仅 1.37x），未改阈值或用例。次轮全量 **481 tests OK (skipped=2)**，310.808s，日志 `/tmp/keel_m11_s3b_full2.log`。
 - 文档：PLAN_M11（S3b 完成）、OSS_BENCHMARK_M11 第 8 节、D071、F061、progress、task_plan、README、skills/keel/SKILL.md。
+
+
+### M11-S3b 兼容修正：Python 3.12（本地复现并修复，3.12/3.13/3.14 定向 9/9）
+
+- 背景：CI S3a（`ab701ff`）Linux Python 3.12 的 `test_m11_ir_list_ops` 失败（1 != 3），本地 uv Python 3.12.13 复现；同时发现 S3b 库方法 IR 在 3.12 因 `if numpy:` 无 `TO_BOOL` 而报 `non-numeric branch condition ... none`。
+- 修复：`bytecode_ir.py` `STORE_FAST` 对仍被栈引用的旧 `intvec` 先快照到临时变量再覆盖；分支处理先折叠 `None` 等常量条件再校验非常量条件类型。
+- 验证：Python 3.12.13、3.13.15、3.14.7 下 `tests.test_m11_lib_method_compile` + `tests.test_m11_ir_list_ops` 各 9/9；全量回归 481 tests 仅既有高负载计时敏感 `test_m7_strings.text_clean` 失败（1.85x；冷却 20s 后定向复跑 OK），未改阈值/用例，日志 `/tmp/keel_m11_s3b_full3.log`。文档：D072、F062。

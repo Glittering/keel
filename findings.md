@@ -696,3 +696,11 @@
 - **实测（macOS arm64 / Python 3.13.15，隔离 `/tmp/keel_real_venv`，1 预热 + 1 次重复）**：textdistance 原版 0.283996 s、`keel build` 1.492125 s、热 `keel run` 0.012478 s（**22.76x**），输出 3600 一致；build 摘要 `_cycled` 24.2x（1.994 ms→0.087 ms/次），`_ident` 仍因异常/切片 ops 未加速。jieba 原版 0.192976 s、热 `keel run` 0.516765 s（0.373x），输出 115954 一致，`gen_pfdict/get_DAG/viterbi` 仍缺 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE/LOAD_DEREF/MAKE_FUNCTION` 等。
 - **合成端到端**：`fakelib.Worker._cycled` `keel build` 22.9x（1.994 ms→0.087 ms/次），warm `keel run` 50/50 次命中内核（fallback=0、guard_failed=0、kernel_errors=0），库文件 SHA256 不变，warm 自动派生 `library_observation.targets=[.../fakelib/__init__.py]`。
 - **测试与过程**：`tests/test_m11_lib_method_compile.py` 3 tests（先由实现与合成探针推进，验收前补齐回归，非严格先红后绿，偏离记 D071）；相关回归 85/85；全量 **481 tests OK (skipped=2)**。全量首轮暴露一处回归：IR 对非白名单 `LOAD_GLOBAL` 的拒绝误作用到入口函数，使 `test_m6_controlflow`/`test_m7_coverage` 的 `CALL` 诊断断言失败；已改为入口路径保持原 builtin 占位、仅库方法启用 `NoneType` 全局折叠与 `global_guards` 拒绝。未改任何阈值或用例。
+
+
+## F062：Python 3.12 兼容（分离 STORE_FAST 的 intvec 快照与 None 常量分支）
+
+- **现象**：CI Ubuntu Python 3.12 的 `test_m11_ir_list_ops.test_levenshtein_dp_kernel_matches_python_and_deopts_bad_args` 报 `AssertionError: 1 != 3 : ('kitten', 'sitting')`；本地用 uv 的 Python 3.12.13 完整复现。
+- **根因 1**：3.12 无 `STORE_FAST_STORE_FAST`，对 `prev, cur = cur, [r] + ...` 发 `STORE_FAST cur` 再 `STORE_FAST prev`；栈上保留的旧 `cur` 是变量名引用，首个 store 已把 C 变量 `cur` 覆盖为新值，随后 `move prev <- cur` 错误复制新值。修复：`STORE_FAST` 前若目标 `intvec` 旧值仍待用于栈上，先 `move tmp <- dst` 快照并替换栈引用。
+- **根因 2**：3.12 的 `if numpy:` 直接 `LOAD_GLOBAL numpy; POP_JUMP_IF_FALSE`（无 `TO_BOOL`），旧分支检查在常量折叠前拒绝 `type=none` 的 `None` 条件，使 S3b 库方法 IR 在 3.12 报 `bytecode not compilable: non-numeric branch condition ... none`。修复：先对 `const` 且无 `name` 的 `none/bool/int/float` 条件做静态分支折叠，再校验非常量条件类型。
+- **验证**：Python 3.12.13 / 3.13.15 / 3.14.7 下 `tests.test_m11_lib_method_compile` + `tests.test_m11_ir_list_ops` 均 9/9；3.12 修复前 2 项失败、修复后全绿。另记录此前 CI S3a 的失败原因即根因 1，与 S3b 新代码无关但一并在本提交修复。

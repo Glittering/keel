@@ -117,6 +117,8 @@
 - 合成端到端：`keel build` `_cycled` 22.9x（1.994 ms → 0.087 ms/次），warm `keel run` 50 次全部命中内核（fallback 0），库文件不变。
 - 新回归 `tests/test_m11_lib_method_compile.py` 3/3；相关回归 85/85。
 
+**跨版本兼容修正（D072/F062）**：CI 暴露 Python 3.12 差异——分离 `STORE_FAST` 导致 `prev, cur = cur, new` 旧值被覆盖、`if numpy:` 的 `None` 常量分支在 `TO_BOOL` 缺失时被提前拒绝；已在 `bytecode_ir.py` 增加 intvec 旧值快照与常量条件先折叠，Python 3.12.13/3.13.15/3.14.7 下 S3a/S3b 定向 9/9。
+
 **验证补充（全量回归）**：全量 `481 tests OK (skipped=2)`（315s 首轮发现入口 `LOAD_GLOBAL` 诊断回退后修复，次轮 310.8s 全绿，日志 `/tmp/keel_m11_s3b_full2.log`）。首轮 3 项失败：2 项为入口路径对非白名单全局过早报 `unsupported global` 导致 `test_m6_controlflow`/`test_m7_coverage` 期望 `CALL` 诊断失败——已恢复入口路径沿用 builtin 占位，仅库方法启用 `NoneType` 全局折叠与 `global_guards` 拒绝；1 项为既有计时敏感用例 `test_m7_strings.text_clean`（1.82x/1.90x；同机 HEAD 工作树复跑也仅 1.37x，受高负载影响），次轮全量通过，未改阈值或用例。
 
 ### M11-S4 jieba 热路径补齐与真实库综合验收（待实施）

@@ -724,3 +724,13 @@
 - **实测结果**：真实 `textdistance` 脚本内 0.283996 s → 热 `keel run` 0.012478 s（**22.76x**，输出一致，`accel=1 not_accel=0`；build 微基准 24.2x，1.994 ms→0.087 ms/次）；`jieba` 0.192976 s → 0.516765 s（0.373x，输出一致，仍 0 加速，归 S4）；合成端到端 build 22.9x、warm 50/50 命中内核、库文件 SHA256 不变。
 - **验证**：`tests.test_m11_lib_method_compile` 3/3；相关回归（M11/M6/M5_build 等）85/85；全量 **481 tests OK (skipped=2)**（首轮发现入口路径全局拒绝过强导致 2 项既有诊断断言失败，已收窄为仅库方法启用 `NoneType` 全局折叠/拒绝；另 1 项既有高负载计时敏感 `text_clean` 次轮通过；未改阈值/用例）。
 - **边界**：当前只对经 `--observe-lib` 观测到的、包含 `self.test_func` 两字符谓词的库类方法（Levenshtein 型 DP）编译；`_ident` 异常/切片、`self_spec` 仅建模 `test_func`、库全局仅支持验证为 `None` 的读取；`jieba` 热路径、任意类方法/通用属性仍未覆盖，M11-S4 继续。
+
+
+## D072：M11-S3b 兼容修正 —— Python 3.12 的分离 `STORE_FAST` 与 None 常量分支
+
+- **背景/证据**：本地 macOS 3.13 全量回归 481 tests OK 后，CI S3a（`ab701ff`）在 Linux/Ubuntu Python 3.12 的既有 `test_m11_ir_list_ops.test_levenshtein_dp_kernel_matches_python_and_deopts_bad_args` 失败（返回 1 而非 3）。使用 uv 自带 Python 3.12.13 本地复现并定位到两处 3.12 字节码差异：① 3.12 对 `prev, cur = cur, new_list` 发 `LOAD_FAST cur; ...; STORE_FAST cur; STORE_FAST prev`（3.13+ 为 `STORE_FAST_STORE_FAST`），旧 IR 在首个 `STORE_FAST cur` 覆盖后再 `move prev <- cur`，把新值复制给了 `prev`；② 3.12 的 `if numpy:` 是 `LOAD_GLOBAL numpy; POP_JUMP_IF_FALSE`（无 3.13 的 `TO_BOOL`），`NoneType` 常量条件被旧的“仅 bool/int/float 分支条件”检查提前拒绝，导致库方法 IR 构建在 3.12 返回 `not_supported: non-numeric branch condition ... none`。
+- **决定**：
+  1. `bytecode_ir.py` 的 `STORE_FAST` 在目标为 `intvec` 且旧值仍以 `{"name": dst, "type": "intvec"}` 形式留在待处理栈上时，先在覆盖前发射 `move tmp <- dst` 快照并回填栈引用；保证分离 `STORE_FAST` 顺序下 `prev` 得到旧 `cur`，与 3.13 `STORE_FAST_STORE_FAST` 语义一致。
+  2. 分支处理先识别 `const` 且 `name` 不存在的 `none/bool/int/float` 常量条件并做静态分支折叠，再对非常量条件执行 `bool/int/float` 类型校验；这样 3.12 的 `if numpy:（numpy is None）` 能裁剪到实际执行分支并保留 `global_guards`。
+- **验证**：Python 3.12.13 下 `tests.test_m11_lib_method_compile` + `tests.test_m11_ir_list_ops` 9/9（修复前 S3b 1 项失败、S3a 1 项失败）；Python 3.13.15 与 Python 3.14.7 下同一 9 tests 也全部通过；未降低阈值/用例。全量回归 481 tests 仅既有高负载计时敏感 `test_m7_strings.text_clean` 失败（1.85x；冷却后定向复跑通过），日志 `/tmp/keel_m11_s3b_full3.log`。
+- **边界**：这是版本兼容修复，不扩大 IR 能力；3.12 下库方法编译路径仍只支持已验证的 Levenshtein 型 `self.test_func` 特化与 `NoneType` 全局分支。

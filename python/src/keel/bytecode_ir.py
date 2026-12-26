@@ -1549,7 +1549,35 @@ def build_ir(
                         stack.append({"name": dst, "type": f"enum<{elem}>"})
             elif op == "STORE_FAST":
                 value = pop(offset)
-                store_local(ins.argval, value, offset)
+                dst_name = ins.argval
+                # Python 3.12 emits separate STORE_FAST instructions for
+                # `prev, cur = cur, new` (3.13+ uses STORE_FAST_STORE_FAST).
+                # If the old intvec value is still pending on the stack, snapshot
+                # it before overwriting the destination so later stores (e.g.
+                # `prev = old_cur`) copy the old value, not the new one.
+                if var_types.get(dst_name) == "intvec" and any(
+                    isinstance(item, Mapping)
+                    and item.get("name") == dst_name
+                    and item.get("type") == "intvec"
+                    for item in stack
+                ):
+                    tmp = new_temp("t", "intvec")
+                    instrs_out.append(
+                        {
+                            "op": "move",
+                            "dst": tmp,
+                            "src": dst_name,
+                            "type": "intvec",
+                        }
+                    )
+                    for stack_index, item in enumerate(stack):
+                        if (
+                            isinstance(item, Mapping)
+                            and item.get("name") == dst_name
+                            and item.get("type") == "intvec"
+                        ):
+                            stack[stack_index] = {"name": tmp, "type": "intvec"}
+                store_local(dst_name, value, offset)
             elif op == "STORE_FAST_STORE_FAST":
                 names = ins.argval
                 if not isinstance(names, tuple) or len(names) != 2:
@@ -2049,7 +2077,12 @@ def build_ir(
                             stack.append({"name": value, "type": vtype})
             elif op in BRANCHES:
                 cond = pop(offset)
-                if cond.get("type") not in ("bool", "int", "float"):
+                const_cond = (
+                    "const" in cond
+                    and "name" not in cond
+                    and cond.get("type") in ("none", "bool", "int", "float")
+                )
+                if not const_cond and cond.get("type") not in ("bool", "int", "float"):
                     raise NotCompilable(
                         f"non-numeric branch condition at offset {offset}: {cond.get('type')}"
                     )
@@ -2060,11 +2093,7 @@ def build_ir(
                     if_true, if_false = target, next_offset
                 else:
                     if_true, if_false = next_offset, target
-                if (
-                    "const" in cond
-                    and "name" not in cond
-                    and cond.get("type") in ("none", "bool", "int", "float")
-                ):
+                if const_cond:
                     chosen = if_true if bool(cond["const"]) else if_false
                     finish_jump(chosen)
                     break
