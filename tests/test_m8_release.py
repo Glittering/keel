@@ -25,7 +25,7 @@ from pathlib import Path
 
 from tests.helpers import REPO, PYTHON_SRC, run_keel
 
-VERSION = "0.18.0"
+VERSION = "0.19.0"
 
 
 class VersionAndDocsTests(unittest.TestCase):

@@ -1,6 +1,6 @@
 # Keel M9 S6–S8 执行计划（Core-1 v0 收尾）
 
-> 状态：**执行中（S6、S7 已完成，下一步 S8）**。纪律：每个子步先写/提交红测 → 确认失败 → 实现 → 定向测试 → 全量回归 → 更新 `CORE1_SPEC.md` / `DECISIONS.md` / `findings.md` / `PLAN_M9.md` → 提交推送 → CI 六矩阵成功 → 验收后再进下一步。不得跳步，不得放宽安全/差分/性能阈值。
+> 状态：**全部完成（S6、S7、S8 已完成，v0.19.0）**。纪律：每个子步先写/提交红测 → 确认失败 → 实现 → 定向测试 → 全量回归 → 更新 `CORE1_SPEC.md` / `DECISIONS.md` / `findings.md` / `PLAN_M9.md` → 提交推送 → CI 六矩阵成功 → 验收后再进下一步。不得跳步，不得放宽安全/差分/性能阈值。
 >
 > 基线：`main` = `27d1938`，v0.18.0，S1–S5 已完成。S6–S8 完成后统一升 `0.19.0`。
 
@@ -100,3 +100,11 @@
 
 - 2026-12-26：**S7 完成**。红测 `7e8e3fd`；Agent 门禁（`agent_gate.py`）、迁移原型（`migrate.py` + `keel core migrate` 默认/json/--out/--apply）、optimize/skill 引导完成；`tests.test_m9_core_agent` 9/9、定向 89/89、全量 438 tests OK skipped=2；实测 `sum_linear(50000000)` 迁移后 48.8x（0.8209s → 0.0168s，输出一致）；记录 D064/F054。下一步：提交推送验证 CI 六矩阵，然后进入 S8。
 - 2026-12-26：**S7 CI 实机**：`e8f213a` + `b512b44` 推送 `main`，run `51969085805` 六矩阵全部 success（一次全绿）。S7 验收通过，下一步 S8。
+
+
+## S8 执行记录（完成）
+
+- 红测：`tests/test_m9_release.py` 先提交 `46818f4` 并确认失败。
+- 实现：语料 `bench/core/corpus`（26 legal + 47 invalid）、基准 `bench/core/{bench_manifest.json,baseline.json,cases,c_ref,py_ref,run_core_bench.py,ci_core1.py}`；版本 `0.19.0` 三处统一；CI 新增 Core-1 语料/原生冒烟/基准门禁；文档与发布记录 `docs/RELEASE_v0.19.0.md`。
+- 夹具修正：`structured_enum_shapes.c` 输出 `%.1f` 对齐 Core-1/Python `6375000.0`（不改 expected/阈值/计算）。
+- 验收：本地全量测试、wheel/sdist `twine check`、全新 venv 冒烟、提交推送、CI 六矩阵 success、发布记录回填真实证据后完成。

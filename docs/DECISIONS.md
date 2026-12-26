@@ -636,3 +636,16 @@
   6. **实测基准（本机 M4）**：`sum_linear(50000000)` 原 Python 0.8209s vs 迁移后 Core-1 原生 0.0168s（48.8x，输出均为 1249999975000000）；S7 测试夹具修正：git 仓库目录改用唯一临时目录避免同用例二次创建冲突（不降低断言）。
 - **验证**：`tests.test_m9_core_agent` 9/9；M7/M8/M9 定向 89/89；全量日志 `/tmp/keel_m9_s7_full.log`（见 progress 记录）；版本保持 0.18.0（S8 升 0.19.0）。
 - **边界**：迁移是确定性 AST 原型，不是任意 Python 通用翻译器；仅标量返回函数可自动生成 main；`--apply` 全文件替换需 git 保护，后续扩展放到 M10+。
+
+
+## D065：M9-S8 —— Core-1 语料/基准门禁、CI 集成与 v0.19.0 发布收尾
+
+- **背景/证据**：S1–S7 已完成 Core-1 语言/IR/C 后端/原生自动分发/Agent 门禁/迁移原型，但缺少正式合法/非法语料、可重复的 Core-1 性能与输出门禁、CI 六矩阵验证和版本发布记录。S8 红测 `tests/test_m9_release.py` 先提交（`46818f4`）并确认失败；随后补齐 `bench/core/corpus`（26 合法 + 47 非法，manifest `keel.m9.corecorpus.v1`）、`bench/core/bench_manifest.json`（7 用例：5 项 S4 + record/enum 结构化）、`baseline.json`（`geomean_vs_c_min=0.85`、`geomean_vs_python_min=1.0`、`regression_tolerance=0.25`）、`bench/core/run_core_bench.py`（`keel.m9.corebench.v1`，含缓存冷/热、编译耗时、热启动、输出一致性、阈值与回退门禁）与 `bench/core/ci_core1.py`（语料一致性 + 真实 C 编译冒烟）。
+- **决定**：
+  1. **夹具格式对齐**：`structured_enum_shapes` C 参考用 `printf("%.1f\n", total)`，与 Core-1 `core_format_double`/Python `str(float)` 的 `6375000.0` 输出语义对齐；属于比较基准呈现对齐，不修改 expected、不放宽门禁、不改任何原生/参考计算逻辑。
+  2. **基准门禁**：输出不一致（expected/native/python/C）、几何低于基线阈值、相对 `--previous` 回退超容差均非 0 退出并给中文原因；JSON 字段排序确定性；缓存命中且无编译器可运行由语料/bench 测试覆盖。
+  3. **CI 六矩阵**：保留 macOS/Ubuntu × 3.12/3.13/3.14、Unit tests、`bench/run_ci.sh`、Doctor smoke；新增「Core-1 corpus + native smoke (core1-native)」与「Core-1 benchmark gate」步骤，直接跑 `bench/core/ci_core1.py` 与 `bench/core/run_core_bench.py`。
+  4. **版本收尾**：三处统一升 `0.19.0`；旧版本断言测试（`test_m7_platform`/`test_m8_release`）同步改为 `0.19.0`，README 保留 `0.18.0` 历史与既有特性关键字不删减；README/ARCHITECTURE/CORE1_SPEC/DECISIONS/findings/progress/task_plan/PLAN_M9/PLAN_M9_S6_S8 同步，新建 `docs/RELEASE_v0.19.0.md` 并按真实执行结果记录发布产物/校验/上传状态，不伪造凭证或成功。
+  5. **基准计时口径修正（不降低阈值）**：首轮全量回归在机器高负载下 `run_core_bench.py` 用墙钟减启动墙钟算比值，调度延迟把 native 与 Python 同时抬高约 0.3s 导致 `geomean_vs_python=0.998 < 1.0` 假失败。改为 `_time_cmd_detail` 用 `resource.getrusage(RUSAGE_CHILDREN)` 的 user+sys CPU 时间算加速比（墙钟仍照实写 `*_wall_s`，并新增 `*_cpu_s` 与 CPU 启动字段），冷/热缓存与输出校验不变；复测 CPU 口径 geomean_vs_c≈1.14、geomean_vs_python≈21.4，阈值仍为 0.85x/1.0x/25%。
+- **验证**：见 `docs/RELEASE_v0.19.0.md`、progress 与 CI 记录（以真实测试/构建/CI 结果为准）。
+- **边界**：Core-1 仍是有限核心 v0，不覆盖任意 Python 包；迁移仍为确定性原型；发布凭证缺失项如实记为未执行。

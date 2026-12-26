@@ -1,6 +1,6 @@
 # Keel M9 计划：Core-1 有限核心语言与原生编译纵向
 
-> 状态：**进行中（M9-S1、S2、S3、S4、S5、S6、S7 已完成，下一步 S8）**。执行纪律：**每步测试先行 → 确认红测 → 实现 → 全量回归 → 更新记录与真实基线/文档 → 本地提交**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步、不通过放宽阈值掩盖失败。
+> 状态：**M9 全部完成（S1–S8，v0.19.0）**。执行纪律：**每步测试先行 → 确认红测 → 实现 → 全量回归 → 更新记录与真实基线/文档 → 本地提交**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步、不通过放宽阈值掩盖失败。
 >
 > 目标不是重写 Python，而是把 keel 从“继续猜哪些 Python 写法能编”切换到“**明确的小核心语言 + 通用编译器 + 边界运行时 + 机器门禁**”。
 
@@ -217,3 +217,8 @@ v0.18.0 已完成字节码热点特化、控制流/容器/字符串/批量 I/O�
 - 2026-12-26：**S6 CI 实机**：实现提交 `f1279e8` + 文档提交 `9439d44` 推送 `main`；run `51959778015` 六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success（macOS 多次排队超时，按既有流程 `gh run rerun --failed` 补跑直至全绿，未改任何测试或阈值）。下一步：S7 Agent Core-1 工作流与旧 Python 热函数迁移原型（先写 `tests/test_m9_core_agent.py` 红测）。
 - 2026-12-26：**S7 完成**。红测 `7e8e3fd`（`tests/test_m9_core_agent.py` 9 tests）。新增 `corelang/agent_gate.py`（只输出 Core-1 提示词、`validate_agent_output` 纯函数门禁=check_source+build_ir、中文诊断、PROMPT_SUMMARY/optimize_guidance）；新增 `corelang/migrate.py` 与 `keel core migrate FILE --function NAME [--json] [--out DIR] [--apply]`：支持 5 类纯计算函数（标量循环、数组循环、条件聚合、纯递归、record 构造/字段聚合）三方对照，其余写法逐条中文原因且 candidate=None/不改源文件；`--apply` 要求 git 仓库+HEAD+已跟踪干净+`agent.validate_proposal`，写 backup/diff 并原子替换；optimize 提示词/报告/optimize.md 加入 Core-1 引导；SKILL.md 记录门禁与迁移。测试夹具修正 git 临时目录唯一化（不放宽断言）。验证：`tests.test_m9_core_agent` 9/9；M7/M8/M9 定向 89/89；全量 `/tmp/keel_m9_s7_full.log` 438 tests OK（skipped=2，312.763s）；实测 `sum_linear(50000000)` Python 0.8209s vs Core-1 原生 0.0168s（48.8x）。记录 D064/F054。下一步：提交推送并验证 CI 六矩阵，随后 M9-S8 语料/基准/CI 六矩阵/v0.19.0 发布收尾。
 - 2026-12-26：**S7 CI 实机**：`e8f213a` + `b512b44` 推送 `main`，run `51969085805` 六矩阵全部 success。S7 验收通过，下一步 S8。
+
+
+## 执行记录：S8（完成）
+
+- 红测 `tests/test_m9_release.py`（commit `46818f4`）先提交并确认失败；实现语料 26 合法/47 非法 + `bench/core` 7 项基准（5 项 S4 + record/enum 结构化）+ runner/gate + `ci_core1.py`；CI 六矩阵新增 Core-1 语料、真实 C 编译冒烟与基准门禁；版本统一 `0.19.0`；README/ARCHITECTURE/CORE1_SPEC/DECISIONS D065/findings F055/progress/task_plan/RELEASE_v0.19.0 同步。夹具对齐：enum C 参考 `%.1f` 输出对齐 `6375000.0`，未改 expected/门槛。发布实测与 CI 结果见 `docs/RELEASE_v0.19.0.md`。

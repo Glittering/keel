@@ -439,3 +439,15 @@ keel/
 - M5-P1 加速层：`optimizer.py` 的 pattern v2（`accumulators`/`returns`/`loop_kind=index`，兼容旧字段）；`codegen.py` 自描述 v2 ABI（导出 `keel_abi()`，`void keel_kernel(const T* a..., T* out..., int64_t* status, int64_t n)`，T=double/int64，`status!=0` 表示 int64 溢出回退）与旧单 float ABI 并存；`runtime_opt.py` 按 pattern 选 float64/int64 守卫；`_verify.py` 按 pattern 生成用例并比较整数/元组；命中缓存计划时 `keel run` 设 `KEEL_PROFILE_SKIP=1` 跳过 cProfile（`keel build` 仍 profile）；记录 `hotspot_source`。
 - M5-P0 体验层：用户主命令为 `keel run`（4 行摘要，`--verbose` 看细节）、`keel build`（基线运行 + 优化 + 报告）与 `keel optimize`（多轮 AI 闭环）；`advice.py` 从 profile 过滤 `<module>`/内置/框架帧后选真实 `def` 热点，输出 `keel.m5.advice.v1`（`accelerated` / `not_accelerated`：中文原因 + 改前/改后代码 + 预计收益），`report.py` 置顶渲染「已加速 / 没加速」；`manifest/evidence/agent` 收进 `keel internal`（顶层旧名保留为隐藏兼容别名）。
 - 网络与安装：PyPI 发行名 `keel-rt`（`keel`/`keel-runtime`/`keelpy`/`keelrun` 已被占用，D022/D023；0.4.0 及以前为 `keel-runtime-py`），导入包与 CLI 仍为 `keel`；仓库 `https://github.com/Glittering/keel`；许可证 MIT；本地开发 `pip install -e python`。
+
+
+## Core-1 有限核心语言与原生后端（M9，v0.19.0）
+
+Core-1 是普通 Python 之外的第二条确定性加速路径：源码仍是 Python 语法子集，但要求显式类型与受限结构，经四道门禁后直接产出本机机器码：
+
+1. **语法门禁**（`corelang/syntax.py`）：只允许顶层函数、固定字段 record 与标签联合 enum；拒绝 import/动态容器/字符串/闭包/异常/生成器/任意属性调用；`match` 仅用于 enum/Result/Option 位置模式。
+2. **类型/别名/效应门禁**（`corelang/typecheck.py`）：强制标量/数组/record/enum/`Result[T, E]`/`Option[T]` 标注、静态穷尽 match、只读数组参数、纯函数禁止 I/O、`main` 边界 extern（`print_int/input_int` 等）。
+3. **IR 与解释器**（`corelang/ir_build.py`、`interp.py`）：typed CFG IR `keel.m9.coreir.v1`（record/enum 声明、值语义 copy、variant tag/get、extern/fail 终止符）；参考解释器与原生执行三方对照。
+4. **C 后端与缓存**（`corelang/codegen_c.py`、`native.py`、`native_cache.py`）：`core1-native` 后端生成固定字段 struct、`int32_t tag` + payload union、Result/Option 专用 typedef，零 Python.h/零堆分配；`keel build/run` 命中内容寻址缓存跳过 Python 热点追踪。
+
+Agent 工作流通过 `keel.corelang.agent_gate`：提示词只要求输出 Core-1，`validate_agent_output` 纯函数执行 `keel core check` + IR 构建并返回中文诊断；任何候选不得绕过 `keel core check`。旧 Python 热函数可由 `keel core migrate --function ...` 生成候选（默认不改源文件，`--apply` 走 git 干净 + 提案校验 + 备份/diff + 原子写回）。语料与基准分别在 `bench/core/corpus` 与 `bench/core/run_core_bench.py`。

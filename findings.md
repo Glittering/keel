@@ -630,3 +630,13 @@
 - **迁移样例策略**：标量参数 int=5、float=2.5、bool=True；`list[int]=[1,2,3,4]`；record 字段 int=2,3（按字段序号）、float=1.5,2.5；因此 `sum_squares(5)=30`、`fib(5)=5`、`Box(2,3)+extra5=11`、`manhattan(5,5)=25`。
 - **迁移实现坑**：record `@dataclass` 仅允许 `dataclass`/`dataclasses.dataclass` 装饰器；`ast.unparse` 前剥离装饰器与 docstring；`visit_Attribute` 的 Call 根（`xs.append`）必须先报 method_call 不能误当 record 字段；pre-scan 未知函数调用与最终 check_source 双重兜底，任何失败 candidate=None。
 - **--apply**：`git status --porcelain --untracked-files=no` 必须为空、HEAD 存在、目标在工作区内；`agent.validate_proposal` 复用 keel.m6.ai.v1 提案校验；备份 `<stem>.core1-backup.py` 与 diff `<stem>.core1.diff` 写到 out 或源目录；写回用同目录 mkstemp + os.replace 原子替换。
+
+
+## F055：M9-S8 语料/基准/发布实现要点
+
+- **语料 manifest**：每项含 `id/file/origin/category/expect/expected_codes`，合法 26 条覆盖 syntax/type/alias/effect/data/match/boundary；非法 47 条每类至少 1 条；`ci_core1.py --corpus-only` 对合法项执行 `check_source`+`build_ir`，非法项校验诊断码与期望交集，全部一致后打印 `core corpus ok`。
+- **基准夹具**：`structured_enum_shapes` 总和为整数但类型是 float，Core-1/Python 打印 `6375000.0`，C `%.17g` 打印 `6375000`；将 C 参考输出改为 `%.1f` 对齐显示（不改 expected/阈值/计算），首次门禁即通过。
+- **run_core_bench**：使用 `compile_native_cached` 冷+热两次记录缓存命中与编译时间；每个 case 分别测 native/C/Python 并校验输出；支持 `--only`、`--repeats`、`--warmup`、`--previous`、`--out`、`--baseline`；输出按 key 排序的确定性 JSON（`keel.m9.corebench.v1`）。
+- **CI 冒烟**：`ci_core1.py --smoke-only` 用 record 构造/字段读取/print_int 的真实 Core-1 程序经 `compile_core`+`run_native` 输出 42，并与参考解释器输出一致，且生成 C 不含 `Python.h`；真正验证 `core1-native` 不依赖 Python 运行时。
+- **计时口径坑**：墙钟包含进程调度等待，高负载下 startup 减法会把 native/Python 同时放大约 0.3s；改用子进程 CPU 时间（`RUSAGE_CHILDREN` user+sys）算比值后稳定为 vs C≈1.0–1.3x、vs Python≈8–111x（几何 21.4x），且不修改任何阈值。
+- **版本/旧测试**：升级 0.19.0 后只改版本常量断言，不删除 README 历史述求与特性关键字；`RELEASE_v0.19.0.md` 在发布执行完成后回填真实 tag/run/PyPI 状态。

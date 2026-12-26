@@ -292,11 +292,11 @@ class ReleaseDocsTests(unittest.TestCase):
         from keel import __version__
 
         pyproject = tomllib.loads((REPO / "python" / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(pyproject["project"]["version"], "0.18.0")
-        self.assertEqual(__version__, "0.18.0")
+        self.assertEqual(pyproject["project"]["version"], "0.19.0")
+        self.assertEqual(__version__, "0.19.0")
         from keel import cli
 
-        self.assertIn("0.18.0", cli.STAGE)
+        self.assertIn("0.19.0", cli.STAGE)
         readme = (REPO / "README.md").read_text(encoding="utf-8")
         for needle in (
             "0.18.0",

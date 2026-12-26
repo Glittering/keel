@@ -1,0 +1,17 @@
+{
+  "schema": "keel.m9.corebench.baseline.v1",
+  "thresholds": {
+    "geomean_vs_c_min": 0.85,
+    "geomean_vs_python_min": 1.0,
+    "regression_tolerance": 0.25
+  },
+  "expected_outputs": {
+    "s4_arithmetic_loop": "1998",
+    "s4_array_reduction": "110230",
+    "s4_matrix_2d": "455270",
+    "s4_filter_aggregate": "54000",
+    "s4_recursive_function": "334927925",
+    "structured_record_rows": "999901",
+    "structured_enum_shapes": "6375000.0"
+  }
+}

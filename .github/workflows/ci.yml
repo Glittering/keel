@@ -35,6 +35,15 @@ jobs:
       - name: Benchmark gate
         run: |
           bash bench/run_ci.sh
+      - name: Core-1 corpus + native smoke (core1-native)
+        run: |
+          export PYTHONPATH="$PWD/python/src${PYTHONPATH:+:$PYTHONPATH}"
+          python bench/core/ci_core1.py --corpus-only
+          python bench/core/ci_core1.py --smoke-only
+      - name: Core-1 benchmark gate
+        run: |
+          export PYTHONPATH="$PWD/python/src${PYTHONPATH:+:$PYTHONPATH}"
+          python bench/core/run_core_bench.py --out /tmp/keel-core-bench.json --baseline bench/core/baseline.json --repeats 3 --warmup 1
       - name: Doctor smoke
         run: |
           export PYTHONPATH="$PWD/python/src${PYTHONPATH:+:$PYTHONPATH}"

@@ -277,3 +277,11 @@ keel core check FILE [--json]
 - 参考解释器在 `interpret(module, stdin_text="")` 注入 stdin 文本；原生运行 `run_native(artifact, input_text=None)` 透传 stdin；两者与手写 Python 参照在 record/enum/Result/Option 输出、返回值和输入错误上保持一致。
 - `print_int/print_float/print_bool` 是 stdout extern，`input_int/input_float` 是 stdin extern，均只允许在 `main` 中调用；IR `extern` 指令对优化器是不透明副作用，常量折叠/DCE/LICM 不得删除、移动、内联或重排。
 - 数据扩展基准（结构化 record/enum 行过滤聚合）相对同算法单线程 `clang -O3` C 参考几何 ≥0.85x；S4 标量/数组基准门槛不回归。
+
+
+### 8. 工具链与版本（v0.19.0）
+
+- `keel core check <file> [--json]`：静态语法+语义+IR 检查（`keel.m9.corecheck.v1`），失败退出 1。
+- `keel core migrate <file> --function <name> [--json] [--out DIR] [--apply]`：旧 Python 纯函数 -> Core-1 候选（`keel.m9.coremigrate.v1`），默认只读；`--apply` 需要 git 干净/HEAD/提案校验并保留 backup/diff。
+- Agent 门禁：`keel.corelang.agent_gate.validate_agent_output(source)`（`keel.m9.agent_gate.v1`，不写工作区）；候选必须通过 `keel core check` 才可进入编译/合并。
+- 语料与基准：`bench/core/corpus/manifest.json`（`keel.m9.corecorpus.v1`）、`bench/core/run_core_bench.py`（`keel.m9.corebench.v1` + baseline 门禁）、`bench/core/ci_core1.py`（CI 语料+原生冒烟）。

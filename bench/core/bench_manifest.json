@@ -1,0 +1,61 @@
+{
+  "schema": "keel.m9.corebench.cases.v1",
+  "cases": [
+    {
+      "name": "s4_arithmetic_loop",
+      "origin": "s4",
+      "script": "cases/s4_arithmetic_loop.py",
+      "c_ref": "c_ref/s4_arithmetic_loop.c",
+      "py_ref": "py_ref/s4_arithmetic_loop.py",
+      "expected_output": "1998"
+    },
+    {
+      "name": "s4_array_reduction",
+      "origin": "s4",
+      "script": "cases/s4_array_reduction.py",
+      "c_ref": "c_ref/s4_array_reduction.c",
+      "py_ref": "py_ref/s4_array_reduction.py",
+      "expected_output": "110230"
+    },
+    {
+      "name": "s4_matrix_2d",
+      "origin": "s4",
+      "script": "cases/s4_matrix_2d.py",
+      "c_ref": "c_ref/s4_matrix_2d.c",
+      "py_ref": "py_ref/s4_matrix_2d.py",
+      "expected_output": "455270"
+    },
+    {
+      "name": "s4_filter_aggregate",
+      "origin": "s4",
+      "script": "cases/s4_filter_aggregate.py",
+      "c_ref": "c_ref/s4_filter_aggregate.c",
+      "py_ref": "py_ref/s4_filter_aggregate.py",
+      "expected_output": "54000"
+    },
+    {
+      "name": "s4_recursive_function",
+      "origin": "s4",
+      "script": "cases/s4_recursive_function.py",
+      "c_ref": "c_ref/s4_recursive_function.c",
+      "py_ref": "py_ref/s4_recursive_function.py",
+      "expected_output": "334927925"
+    },
+    {
+      "name": "structured_record_rows",
+      "origin": "structured",
+      "script": "cases/structured_record_rows.py",
+      "c_ref": "c_ref/structured_record_rows.c",
+      "py_ref": "py_ref/structured_record_rows.py",
+      "expected_output": "999901"
+    },
+    {
+      "name": "structured_enum_shapes",
+      "origin": "structured",
+      "script": "cases/structured_enum_shapes.py",
+      "c_ref": "c_ref/structured_enum_shapes.c",
+      "py_ref": "py_ref/structured_enum_shapes.py",
+      "expected_output": "6375000.0"
+    }
+  ]
+}

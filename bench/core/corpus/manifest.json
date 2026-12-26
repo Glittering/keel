@@ -1,0 +1,610 @@
+{
+  "schema": "keel.m9.corecorpus.v1",
+  "entries": [
+    {
+      "id": "legal_scalar_arith",
+      "category": "syntax",
+      "expect": "ok",
+      "file": "legal/scalar_arith.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_scalar_float",
+      "category": "syntax",
+      "expect": "ok",
+      "file": "legal/scalar_float.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_bool_ops",
+      "category": "syntax",
+      "expect": "ok",
+      "file": "legal/bool_ops.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_if_elif_else",
+      "category": "syntax",
+      "expect": "ok",
+      "file": "legal/if_elif_else.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_while_loop",
+      "category": "syntax",
+      "expect": "ok",
+      "file": "legal/while_loop.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_for_range",
+      "category": "syntax",
+      "expect": "ok",
+      "file": "legal/for_range.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_break_continue",
+      "category": "syntax",
+      "expect": "ok",
+      "file": "legal/break_continue.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_list_literal_index_set",
+      "category": "syntax",
+      "expect": "ok",
+      "file": "legal/list_literal_index_set.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_list_len_loop_sum",
+      "category": "type",
+      "expect": "ok",
+      "file": "legal/list_len_loop_sum.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_list_neg_index",
+      "category": "type",
+      "expect": "ok",
+      "file": "legal/list_neg_index.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_list_float_bool",
+      "category": "type",
+      "expect": "ok",
+      "file": "legal/list_float_bool.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_recursion_fact",
+      "category": "syntax",
+      "expect": "ok",
+      "file": "legal/recursion_fact.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_helper_chain",
+      "category": "syntax",
+      "expect": "ok",
+      "file": "legal/helper_chain.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_record_construct_fields",
+      "category": "data",
+      "expect": "ok",
+      "file": "legal/record_construct_fields.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_record_nested_inner",
+      "category": "data",
+      "expect": "ok",
+      "file": "legal/record_nested_inner.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_record_field_write_aug",
+      "category": "data",
+      "expect": "ok",
+      "file": "legal/record_field_write_aug.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_record_value_copy",
+      "category": "data",
+      "expect": "ok",
+      "file": "legal/record_value_copy.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_enum_shape_match",
+      "category": "match",
+      "expect": "ok",
+      "file": "legal/enum_shape_match.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_enum_unit_match",
+      "category": "match",
+      "expect": "ok",
+      "file": "legal/enum_unit_match.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_result_match",
+      "category": "match",
+      "expect": "ok",
+      "file": "legal/result_match.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_option_match",
+      "category": "match",
+      "expect": "ok",
+      "file": "legal/option_match.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_match_returning_after",
+      "category": "match",
+      "expect": "ok",
+      "file": "legal/match_returning_after.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_print_int_bool_main",
+      "category": "boundary",
+      "expect": "ok",
+      "file": "legal/print_int_bool_main.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_print_float_main",
+      "category": "boundary",
+      "expect": "ok",
+      "file": "legal/print_float_main.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_input_int_main",
+      "category": "boundary",
+      "expect": "ok",
+      "file": "legal/input_int_main.py",
+      "expected_codes": []
+    },
+    {
+      "id": "legal_input_float_main",
+      "category": "boundary",
+      "expect": "ok",
+      "file": "legal/input_float_main.py",
+      "expected_codes": []
+    },
+    {
+      "id": "invalid_import_stmt",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/import_stmt.py",
+      "expected_codes": [
+        "core.syntax.import"
+      ]
+    },
+    {
+      "id": "invalid_dict_literal",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/dict_literal.py",
+      "expected_codes": [
+        "core.syntax.dict_set"
+      ]
+    },
+    {
+      "id": "invalid_set_literal",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/set_literal.py",
+      "expected_codes": [
+        "core.syntax.dict_set"
+      ]
+    },
+    {
+      "id": "invalid_string_literal",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/string_literal.py",
+      "expected_codes": [
+        "core.syntax.literal"
+      ]
+    },
+    {
+      "id": "invalid_lambda_expr",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/lambda_expr.py",
+      "expected_codes": [
+        "core.syntax.lambda"
+      ]
+    },
+    {
+      "id": "invalid_list_comprehension",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/list_comprehension.py",
+      "expected_codes": [
+        "core.syntax.comprehension"
+      ]
+    },
+    {
+      "id": "invalid_try_except",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/try_except.py",
+      "expected_codes": [
+        "core.syntax.try"
+      ]
+    },
+    {
+      "id": "invalid_with_stmt",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/with_stmt.py",
+      "expected_codes": [
+        "core.syntax.with"
+      ]
+    },
+    {
+      "id": "invalid_raise_stmt",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/raise_stmt.py",
+      "expected_codes": [
+        "core.syntax.raise"
+      ]
+    },
+    {
+      "id": "invalid_assert_stmt",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/assert_stmt.py",
+      "expected_codes": [
+        "core.syntax.assert"
+      ]
+    },
+    {
+      "id": "invalid_while_else",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/while_else.py",
+      "expected_codes": [
+        "core.syntax.else_clause"
+      ]
+    },
+    {
+      "id": "invalid_slice_expr",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/slice_expr.py",
+      "expected_codes": [
+        "core.syntax.slice"
+      ]
+    },
+    {
+      "id": "invalid_tuple_assign",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/tuple_assign.py",
+      "expected_codes": [
+        "core.syntax.tuple"
+      ]
+    },
+    {
+      "id": "invalid_nested_func",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/nested_func.py",
+      "expected_codes": [
+        "core.syntax.function_nested"
+      ]
+    },
+    {
+      "id": "invalid_decorated_func",
+      "category": "syntax",
+      "expect": "error",
+      "file": "invalid/decorated_func.py",
+      "expected_codes": [
+        "core.syntax.decorator"
+      ]
+    },
+    {
+      "id": "invalid_missing_annotation",
+      "category": "type",
+      "expect": "error",
+      "file": "invalid/missing_annotation.py",
+      "expected_codes": [
+        "core.type.missing_annotation"
+      ]
+    },
+    {
+      "id": "invalid_unknown_type",
+      "category": "type",
+      "expect": "error",
+      "file": "invalid/unknown_type.py",
+      "expected_codes": [
+        "core.syntax.type_annotation"
+      ]
+    },
+    {
+      "id": "invalid_return_type_mismatch",
+      "category": "type",
+      "expect": "error",
+      "file": "invalid/return_type_mismatch.py",
+      "expected_codes": [
+        "core.type.return_type"
+      ]
+    },
+    {
+      "id": "invalid_assign_type_mismatch",
+      "category": "type",
+      "expect": "error",
+      "file": "invalid/assign_type_mismatch.py",
+      "expected_codes": [
+        "core.type.retype"
+      ]
+    },
+    {
+      "id": "invalid_bool_arith",
+      "category": "type",
+      "expect": "error",
+      "file": "invalid/bool_arith.py",
+      "expected_codes": [
+        "core.type.arith_types"
+      ]
+    },
+    {
+      "id": "invalid_mixed_list",
+      "category": "type",
+      "expect": "error",
+      "file": "invalid/mixed_list.py",
+      "expected_codes": [
+        "core.type.mixed_list"
+      ]
+    },
+    {
+      "id": "invalid_unbound_var",
+      "category": "type",
+      "expect": "error",
+      "file": "invalid/unbound_var.py",
+      "expected_codes": [
+        "core.type.unbound_var"
+      ]
+    },
+    {
+      "id": "invalid_missing_main",
+      "category": "type",
+      "expect": "error",
+      "file": "invalid/missing_main.py",
+      "expected_codes": [
+        "core.type.missing_main"
+      ]
+    },
+    {
+      "id": "invalid_param_array_write",
+      "category": "alias",
+      "expect": "error",
+      "file": "invalid/param_array_write.py",
+      "expected_codes": [
+        "core.alias.param_write"
+      ]
+    },
+    {
+      "id": "invalid_alias_readonly_write",
+      "category": "alias",
+      "expect": "error",
+      "file": "invalid/alias_readonly_write.py",
+      "expected_codes": [
+        "core.alias.readonly_write"
+      ]
+    },
+    {
+      "id": "invalid_return_param_array",
+      "category": "alias",
+      "expect": "error",
+      "file": "invalid/return_param_array.py",
+      "expected_codes": [
+        "core.alias.escape_return"
+      ]
+    },
+    {
+      "id": "invalid_print_in_pure_helper",
+      "category": "effect",
+      "expect": "error",
+      "file": "invalid/print_in_pure_helper.py",
+      "expected_codes": [
+        "core.effect.pure_function"
+      ]
+    },
+    {
+      "id": "invalid_print_int_in_pure_helper",
+      "category": "effect",
+      "expect": "error",
+      "file": "invalid/print_int_in_pure_helper.py",
+      "expected_codes": [
+        "core.effect.pure_function"
+      ]
+    },
+    {
+      "id": "invalid_input_in_pure_helper",
+      "category": "effect",
+      "expect": "error",
+      "file": "invalid/input_in_pure_helper.py",
+      "expected_codes": [
+        "core.effect.pure_function"
+      ]
+    },
+    {
+      "id": "invalid_unknown_call",
+      "category": "effect",
+      "expect": "error",
+      "file": "invalid/unknown_call.py",
+      "expected_codes": [
+        "core.effect.unknown_call"
+      ]
+    },
+    {
+      "id": "invalid_record_cycle",
+      "category": "data",
+      "expect": "error",
+      "file": "invalid/record_cycle.py",
+      "expected_codes": [
+        "core.type.record_cycle"
+      ]
+    },
+    {
+      "id": "invalid_record_list_field",
+      "category": "data",
+      "expect": "error",
+      "file": "invalid/record_list_field.py",
+      "expected_codes": [
+        "core.type.record_field_type"
+      ]
+    },
+    {
+      "id": "invalid_record_arity",
+      "category": "data",
+      "expect": "error",
+      "file": "invalid/record_arity.py",
+      "expected_codes": [
+        "core.type.record_arity"
+      ]
+    },
+    {
+      "id": "invalid_record_unknown_field",
+      "category": "data",
+      "expect": "error",
+      "file": "invalid/record_unknown_field.py",
+      "expected_codes": [
+        "core.type.record_field"
+      ]
+    },
+    {
+      "id": "invalid_enum_duplicate_variant",
+      "category": "data",
+      "expect": "error",
+      "file": "invalid/enum_duplicate_variant.py",
+      "expected_codes": [
+        "core.type.enum_duplicate"
+      ]
+    },
+    {
+      "id": "invalid_enum_arity",
+      "category": "data",
+      "expect": "error",
+      "file": "invalid/enum_arity.py",
+      "expected_codes": [
+        "core.type.enum_arity"
+      ]
+    },
+    {
+      "id": "invalid_match_not_exhaustive",
+      "category": "match",
+      "expect": "error",
+      "file": "invalid/match_not_exhaustive.py",
+      "expected_codes": [
+        "core.type.match_exhaustive"
+      ]
+    },
+    {
+      "id": "invalid_match_duplicate_branch",
+      "category": "match",
+      "expect": "error",
+      "file": "invalid/match_duplicate_branch.py",
+      "expected_codes": [
+        "core.type.match_duplicate"
+      ]
+    },
+    {
+      "id": "invalid_match_subject_literal",
+      "category": "match",
+      "expect": "error",
+      "file": "invalid/match_subject_literal.py",
+      "expected_codes": [
+        "core.syntax.match"
+      ]
+    },
+    {
+      "id": "invalid_match_unknown_variant",
+      "category": "match",
+      "expect": "error",
+      "file": "invalid/match_unknown_variant.py",
+      "expected_codes": [
+        "core.type.enum_variant"
+      ]
+    },
+    {
+      "id": "invalid_match_binding_arity",
+      "category": "match",
+      "expect": "error",
+      "file": "invalid/match_binding_arity.py",
+      "expected_codes": [
+        "core.type.match_pattern"
+      ]
+    },
+    {
+      "id": "invalid_untyped_result",
+      "category": "boundary",
+      "expect": "error",
+      "file": "invalid/untyped_result.py",
+      "expected_codes": [
+        "core.type.untyped_result"
+      ]
+    },
+    {
+      "id": "invalid_untyped_option",
+      "category": "boundary",
+      "expect": "error",
+      "file": "invalid/untyped_option.py",
+      "expected_codes": [
+        "core.type.untyped_option"
+      ]
+    },
+    {
+      "id": "invalid_main_with_params",
+      "category": "boundary",
+      "expect": "error",
+      "file": "invalid/main_with_params.py",
+      "expected_codes": [
+        "core.type.main_signature"
+      ]
+    },
+    {
+      "id": "invalid_main_wrong_return",
+      "category": "boundary",
+      "expect": "error",
+      "file": "invalid/main_wrong_return.py",
+      "expected_codes": [
+        "core.type.main_signature"
+      ]
+    },
+    {
+      "id": "invalid_input_int_with_arg",
+      "category": "boundary",
+      "expect": "error",
+      "file": "invalid/input_int_with_arg.py",
+      "expected_codes": [
+        "core.type.arity"
+      ]
+    },
+    {
+      "id": "invalid_print_int_wrong_arg",
+      "category": "boundary",
+      "expect": "error",
+      "file": "invalid/print_int_wrong_arg.py",
+      "expected_codes": [
+        "core.type.builtin_arg"
+      ]
+    }
+  ]
+}
