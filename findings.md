@@ -649,3 +649,5 @@
 - macOS SBPL 要求只保留一条 `(allow file-write*)`；workspace 通过 `extra_writable` 合并到该条规则并用 `_sbpl_quote` 转义。Linux bwrap 的 `--bind workspace workspace` 仅在 `workspace != writable_dir` 时添加。
 - 长驻模式没有墙钟/CPU 限制，但仍有内存配额（默认 512MB）与外部启动/停止控制；服务脚本需自行处理信号/端口退出。E2E Web 测试用 stdlib `http.server` + 明确 `handle_request()` 一次请求后退出，避免测试挂死。
 - 本地 HTTP E2E 在 macOS 默认 `sandbox-exec` 下验证：默认档访问本地端口被拒且不写文件；显式 `--network allow --workspace rw` 成功写出并回显权限；`keel build` 同参数成功。
+
+- CI macOS 3.12 首轮在整轮高负载（426s）下 15s 等待窗口不足导致 Web E2E `server did not become ready`；放宽测试等待窗口到 60s 并加 finally 杀孤儿进程，不放宽任何行为断言/阈值。本地重复运行验证稳定。

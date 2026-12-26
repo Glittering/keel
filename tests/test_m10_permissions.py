@@ -346,19 +346,24 @@ raise SystemExit(main())
             text=True,
         )
         ready = self.workspace / "ready.txt"
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            if ready.exists():
-                break
-            if proc.poll() is not None:
-                out, err = proc.communicate()
-                self.fail(f"server exited early rc={proc.returncode}\n{out}\n{err}")
-            time.sleep(0.05)
-        self.assertTrue(ready.exists(), "server did not become ready")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-            self.assertEqual(resp.read(), b"pong")
-        out, err = proc.communicate(timeout=15)
+        try:
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                if ready.exists():
+                    break
+                if proc.poll() is not None:
+                    out, err = proc.communicate()
+                    self.fail(f"server exited early rc={proc.returncode}\n{out}\n{err}")
+                time.sleep(0.05)
+            self.assertTrue(ready.exists(), "server did not become ready")
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                self.assertEqual(resp.read(), b"pong")
+            out, err = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
         self.assertEqual(proc.returncode, 0, out + err)
         self.assertIn("SERVER_DONE", out)
         rec = read_records(self.out)[-1]

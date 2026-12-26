@@ -662,3 +662,4 @@
   5. 更新 `test_policy_sandbox.py` 旧 `Policy(network="allow")/workspace="rw"` 拒绝断言为非法值 `maybe/rx`，不放宽默认隔离断言（`test_isolation.py` 保持原样通过）。
 - **验证**：`tests.test_m10_permissions + tests.test_policy_sandbox` 24/24；相关回归 40 tests OK skipped=1；全量 459 tests 仅既有高负载计时用例 `test_m8_startup_aot` 启动中位数受整轮高负载影响失败，冷却定向复跑通过（skipped=2，未改阈值用例）。
 - **边界**：权限是显式放宽，不是沙箱取消；允许网络/写工作区时记录审计可见，但未新增细粒度域名/路径白名单；Core-1 仍是离线纯计算路径。
+- **CI 补充（测试稳健性，不改行为/阈值）**：首轮 CI `51989136589` macOS 3.12 的 `test_long_running_web_server_can_bind_serve_and_stop` 在整轮 426s 高负载下 15s 内 `ready.txt` 未出现（进程未提前退出），判定为测试等待窗口过短并留下潜在孤儿进程。将 ready 等待放宽到 60s、communicate 到 30s，并加 `finally` 清理未退出子进程；被测权限/长驻语义与断言不放宽。
