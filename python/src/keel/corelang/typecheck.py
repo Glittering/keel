@@ -11,6 +11,20 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .syntax import Diagnostic
+from .typerep import (
+    BOOL,
+    CoreType,
+    ENUM,
+    ERROR,
+    FLOAT,
+    INT,
+    LIST,
+    LIST_ANY,
+    OPTION,
+    RECORD,
+    RESULT,
+    VOID,
+)
 
 SEMANTIC_RULE_CODES: tuple[str, ...] = (
     "core.type.missing_annotation",
@@ -50,35 +64,27 @@ SEMANTIC_RULE_CODES: tuple[str, ...] = (
     "core.alias.escape_return",
     "core.effect.pure_function",
     "core.effect.unknown_call",
+    "core.type.record_field_type",
+    "core.type.record_cycle",
+    "core.type.record_arity",
+    "core.type.record_field",
+    "core.type.enum_variant",
+    "core.type.enum_arity",
+    "core.type.enum_duplicate",
+    "core.type.match_subject",
+    "core.type.match_pattern",
+    "core.type.match_exhaustive",
+    "core.type.match_duplicate",
+    "core.type.untyped_result",
+    "core.type.untyped_option",
 )
 
 SCALAR_TYPES = ("int", "float", "bool")
-BUILTIN_NAMES = frozenset({"range", "len", "print", "int", "float", "bool", "abs"})
+BUILTIN_NAMES = frozenset({"range", "len", "print", "print_int", "print_float", "print_bool", "input_int", "input_float", "int", "float", "bool", "abs", "Ok", "Err", "Some", "Nothing"})
 
 
-@dataclass(frozen=True)
-class CoreType:
-    kind: str  # int | float | bool | list | void | error
-    elem: Optional[str] = None
-
-    def display(self) -> str:
-        if self.kind == "list":
-            return f"list[{self.elem}]"
-        return self.kind
-
-
-INT = CoreType("int")
-FLOAT = CoreType("float")
-BOOL = CoreType("bool")
-VOID = CoreType("void")
-ERROR = CoreType("error")
-LIST_ANY = CoreType("list_any")
 INT64_MIN = -(1 << 63)
 INT64_MAX = (1 << 63) - 1
-
-
-def LIST(elem: str) -> CoreType:
-    return CoreType("list", elem)
 
 
 @dataclass(frozen=True)
@@ -107,30 +113,60 @@ def _loc(node: ast.AST) -> tuple[int, int]:
     return int(getattr(node, "lineno", 1) or 1), int(getattr(node, "col_offset", 0) or 0) + 1
 
 
-def _parse_annotation(annotation: Optional[ast.AST]) -> Optional[CoreType]:
+def _parse_annotation(
+    annotation: Optional[ast.AST],
+    record_names: Optional[set[str]] = None,
+    enum_names: Optional[set[str]] = None,
+) -> Optional[CoreType]:
+    records = record_names or set()
+    enums = enum_names or set()
     if annotation is None:
         return None
     if isinstance(annotation, ast.Name):
         if annotation.id in SCALAR_TYPES:
             return CoreType(annotation.id)
+        if annotation.id in records:
+            return RECORD(annotation.id)
+        if annotation.id in enums:
+            return ENUM(annotation.id)
         return None
-    if isinstance(annotation, ast.Subscript):
-        if (
-            isinstance(annotation.value, ast.Name)
-            and annotation.value.id == "list"
-            and isinstance(annotation.slice, ast.Name)
-            and annotation.slice.id in SCALAR_TYPES
-        ):
-            return LIST(annotation.slice.id)
-        return None
+    if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name):
+        head = annotation.value.id
+        if head == "list":
+            sl = annotation.slice
+            if isinstance(sl, ast.Name):
+                if sl.id in SCALAR_TYPES:
+                    return LIST(sl.id)
+                if sl.id in records or sl.id in enums:
+                    return CoreType("list", elem=sl.id)
+            return None
+        if head == "Option":
+            inner = _parse_annotation(annotation.slice, records, enums)
+            if inner is None or inner.kind not in ("int", "float", "bool", "record"):
+                return None
+            return OPTION(inner)
+        if head == "Result":
+            sl = annotation.slice
+            if isinstance(sl, ast.Tuple) and len(sl.elts) == 2:
+                ok = _parse_annotation(sl.elts[0], records, enums)
+                err = _parse_annotation(sl.elts[1], records, enums)
+                if ok is None or err is None:
+                    return None
+                if ok.kind not in ("int", "float", "bool", "record") or err.kind not in ("int", "float", "bool", "record"):
+                    return None
+                return RESULT(ok, err)
+            return None
     return None
-
 
 class _TypeChecker:
     def __init__(self) -> None:
         self.diagnostics: list[Diagnostic] = []
         self.functions: dict[str, FunctionSig] = {}
         self.current_func: Optional[FunctionSig] = None
+        self.records: dict[str, list[tuple[str, CoreType]]] = {}
+        self.enums: dict[str, list[tuple[str, list[tuple[str, CoreType]], ast.AST]]] = {}
+        self.record_names: set[str] = set()
+        self.enum_names: set[str] = set()
 
     def _add(self, node: ast.AST, code: str, reason: str, hint: str) -> None:
         line, col = _loc(node)
@@ -144,8 +180,125 @@ class _TypeChecker:
             "写成 xs: list[int] = []、返回 list[T] 或传给 list[T] 形参；裸赋值 x = [] 不合法",
         )
 
+    def _parse_type_node(self, node: ast.AST, *, field_context: bool = False) -> CoreType:
+        parsed = _parse_annotation(node, self.record_names, self.enum_names)
+        if parsed is None:
+            if field_context:
+                self._add(
+                    node,
+                    "core.type.record_field_type",
+                    "record/enum 字段类型只允许 int/float/bool 或已声明 record",
+                    "把列表/Result/Option/动态类型放到函数参数或返回值，不要放进固定布局字段",
+                )
+                return ERROR
+            self._add(
+                node,
+                "core.type.unknown_type",
+                "不支持的 Core-1 类型标注",
+                "只使用 int/float/bool、已声明 record/enum、list[标量]、Result[T, E] 或 Option[T]",
+            )
+            return ERROR
+        if parsed.kind == "list" and parsed.elem not in SCALAR_TYPES:
+            self._add(
+                node,
+                "core.type.list_element",
+                f"Core-1 list 只允许 int/float/bool 标量元素，不能是 {parsed.elem}",
+                "使用一维标量数组；record/enum 请按值传递或作为函数参数",
+            )
+            return ERROR
+        if field_context and parsed.kind not in ("int", "float", "bool", "record"):
+            self._add(
+                node,
+                "core.type.record_field_type",
+                f"record/enum 字段类型只允许 int/float/bool 或 record，实际为 {parsed.display()}",
+                "固定布局字段只保存标量或嵌套 record；其余类型作为函数参数/返回值",
+            )
+            return ERROR
+        return parsed
+
     # ------------------------------------------------------------------ module
     def check_module(self, module: ast.Module) -> None:
+        class_nodes: dict[str, ast.ClassDef] = {}
+        for stmt in module.body:
+            if not isinstance(stmt, ast.ClassDef):
+                continue
+            if stmt.name in BUILTIN_NAMES:
+                self._add(stmt, "core.type.builtin_redefined", f"类型名不能使用内置名 {stmt.name!r}", "重命名类型")
+                continue
+            if stmt.name in class_nodes:
+                self._add(stmt, "core.type.duplicate_def", f"类型 {stmt.name!r} 重复定义", "合并或重命名重复类型")
+                continue
+            class_nodes[stmt.name] = stmt
+            if any(isinstance(body_stmt, ast.ClassDef) for body_stmt in stmt.body):
+                self.enum_names.add(stmt.name)
+            else:
+                self.record_names.add(stmt.name)
+
+        # Parse record declarations (fields may refer to other records/enums
+        # declared later; cycles are checked below).
+        for name, node in class_nodes.items():
+            if name in self.record_names:
+                fields: list[tuple[str, CoreType]] = []
+                seen: set[str] = set()
+                for body_stmt in node.body:
+                    if not isinstance(body_stmt, ast.AnnAssign):
+                        continue
+                    assert isinstance(body_stmt.target, ast.Name)
+                    fname = body_stmt.target.id
+                    if fname in seen:
+                        self._add(body_stmt, "core.type.duplicate_def", f"record {name} 字段 {fname!r} 重复定义", "重命名重复字段")
+                        continue
+                    seen.add(fname)
+                    ftype = self._parse_type_node(body_stmt.annotation, field_context=True)
+                    fields.append((fname, ftype))
+                self.records[name] = fields
+
+        # Parse enum declarations.
+        for name, node in class_nodes.items():
+            if name not in self.enum_names:
+                continue
+            variants: list[tuple[str, list[tuple[str, CoreType]], ast.AST]] = []
+            seen_variants: set[str] = set()
+            for variant_node in node.body:
+                if not isinstance(variant_node, ast.ClassDef):
+                    continue
+                vname = variant_node.name
+                if vname in seen_variants:
+                    self._add(variant_node, "core.type.enum_duplicate", f"enum {name} 变体 {vname!r} 重复定义", "每个 variant 只能声明一次")
+                    continue
+                seen_variants.add(vname)
+                fields: list[tuple[str, CoreType]] = []
+                seen_fields: set[str] = set()
+                for body_stmt in variant_node.body:
+                    if isinstance(body_stmt, ast.Pass):
+                        continue
+                    if not isinstance(body_stmt, ast.AnnAssign):
+                        continue
+                    assert isinstance(body_stmt.target, ast.Name)
+                    fname = body_stmt.target.id
+                    if fname in seen_fields:
+                        self._add(body_stmt, "core.type.duplicate_def", f"enum {name}.{vname} 字段 {fname!r} 重复定义", "重命名重复字段")
+                        continue
+                    seen_fields.add(fname)
+                    ftype = self._parse_type_node(body_stmt.annotation, field_context=True)
+                    fields.append((fname, ftype))
+                variants.append((vname, fields, variant_node))
+            self.enums[name] = variants
+
+        # Reject record cycles (value layout cannot be recursive).
+        def visit_record(rname: str, stack: list[str]) -> None:
+            for _fname, ftype in self.records.get(rname, []):
+                if ftype.kind != "record" or not ftype.name:
+                    continue
+                if ftype.name in stack:
+                    cycle = " -> ".join([*stack, ftype.name])
+                    self._add(class_nodes[rname], "core.type.record_cycle", f"record 存在递归/循环嵌套：{cycle}", "record 字段不能包含自身或相互引用；改成显式输入/输出或标量参数")
+                    break
+                visit_record(ftype.name, [*stack, ftype.name])
+
+        for rname in sorted(self.records):
+            visit_record(rname, [rname])
+
         for stmt in module.body:
             if isinstance(stmt, ast.FunctionDef):
                 self._collect_function(stmt)
@@ -180,6 +333,9 @@ class _TypeChecker:
     def _collect_function(self, node: ast.FunctionDef) -> None:
         if node.name in BUILTIN_NAMES:
             self._add(node, "core.type.builtin_redefined", f"不能重新定义内置名 {node.name!r}", "改用其他函数名")
+        if node.name in self.record_names or node.name in self.enum_names:
+            self._add(node, "core.type.duplicate_def", f"函数 {node.name!r} 与类型同名", "重命名函数或类型")
+            return
         if node.name in self.functions:
             self._add(node, "core.type.duplicate_def", f"函数 {node.name!r} 重复定义", "合并或重命名重复函数")
             return
@@ -196,23 +352,16 @@ class _TypeChecker:
                 self._add(arg, "core.type.missing_annotation", f"参数 {arg.arg!r} 缺少类型标注", "给参数标注 int/float/bool/list[T]")
                 params.append(ERROR)
             else:
-                parsed = _parse_annotation(arg.annotation)
-                if parsed is None:
-                    self._add(arg.annotation, "core.type.unknown_type", "不支持的 Core-1 参数类型", "只使用 int/float/bool/list[int|float|bool]")
-                    params.append(ERROR)
-                else:
-                    params.append(parsed)
+                params.append(self._parse_type_node(arg.annotation))
 
         if node.returns is None:
             self._add(node, "core.type.missing_annotation", f"函数 {node.name!r} 缺少返回类型标注", "在 -> 后标注 int/float/bool/list[T]")
             ret = ERROR
         else:
-            parsed = _parse_annotation(node.returns)
-            if parsed is None:
-                self._add(node.returns, "core.type.unknown_type", "不支持的 Core-1 返回类型", "只使用 int/float/bool/list[int|float|bool]")
+            ret = self._parse_type_node(node.returns)
+            if ret.kind == "void":
+                self._add(node.returns, "core.type.unknown_type", "void 不能作为函数返回类型", "改用标量/list/record/enum/Result/Option")
                 ret = ERROR
-            else:
-                ret = parsed
         self.functions[node.name] = FunctionSig(node.name, tuple(params), ret, node)
 
     def _check_function(self, node: ast.FunctionDef) -> None:
@@ -269,6 +418,8 @@ class _TypeChecker:
             return self._check_while(node, env)
         if isinstance(node, ast.For):
             return self._check_for(node, env)
+        if isinstance(node, ast.Match):
+            return self._check_match(node, env)
         if isinstance(node, ast.Expr):
             self._expr(node.value, env)
             return Flow(env, True, False)
@@ -283,7 +434,7 @@ class _TypeChecker:
             if sig.ret.kind != "error":
                 self._add(node, "core.type.return_type", "return 缺少返回值但函数声明了返回类型", "返回声明类型的值")
             return
-        val = self._expr(node.value, env)
+        val = self._expr(node.value, env, expected=sig.ret)
         if val is LIST_ANY:
             if sig.ret.kind == "list":
                 val = sig.ret
@@ -311,10 +462,53 @@ class _TypeChecker:
                 "返回新分配的局部数组，或改为返回标量结果",
             )
 
+    def _write_attribute(self, target: ast.Attribute, value_type: CoreType, env: dict[str, VarInfo]) -> None:
+        attrs: list[str] = []
+        cur: ast.AST = target
+        while isinstance(cur, ast.Attribute):
+            attrs.append(cur.attr)
+            cur = cur.value
+        attrs.reverse()
+        if not isinstance(cur, ast.Name):
+            self._add(target, "core.type.record_field", "record 字段赋值目标必须从局部变量开始", "先把值赋给局部变量，再写 p.x 或 p.inner.x")
+            return
+        info = env.get(cur.id)
+        if info is None:
+            self._add(cur, "core.type.unbound_var", f"变量 {cur.id!r} 在使用前未初始化", "先赋值再访问字段")
+            return
+        cur_type = info.vtype
+        if cur_type is ERROR:
+            return
+        for idx, attr in enumerate(attrs):
+            if cur_type.kind != "record":
+                self._add(target, "core.type.record_field", f"只有 record 支持字段访问/写入，实际类型为 {cur_type.display()}", "枚举请用 match 分支解构；record 字段使用固定字段名")
+                return
+            fields = dict(self.records.get(cur_type.name or "", []))
+            if attr not in fields:
+                self._add(target, "core.type.record_field", f"record {cur_type.name} 没有字段 {attr!r}", "改用已声明的固定字段名")
+                return
+            next_type = fields[attr]
+            cur_type = next_type
+        if value_type is ERROR or cur_type is ERROR:
+            return
+        if value_type is LIST_ANY:
+            self._flag_untyped_list(target)
+            return
+        if value_type != cur_type:
+            self._add(
+                target,
+                "core.type.assign_type",
+                f"record 字段赋值类型不匹配：{cur.id}.{'.'.join(attrs)} 声明为 {cur_type.display()}，实际为 {value_type.display()}",
+                "写入与字段声明类型一致的值",
+            )
+
     def _check_assign(self, node: ast.Assign, env: dict[str, VarInfo]) -> None:
-        value_type = self._expr(node.value, env)
-        writable = self._expr_writable(node.value, env)
         target = node.targets[0]
+        expected: Optional[CoreType] = None
+        if isinstance(target, ast.Name) and target.id in env:
+            expected = env[target.id].vtype
+        value_type = self._expr(node.value, env, expected=expected)
+        writable = self._expr_writable(node.value, env)
         if value_type is LIST_ANY:
             if isinstance(target, ast.Name) and target.id in env and env[target.id].vtype.kind == "list":
                 value_type = env[target.id].vtype
@@ -326,18 +520,16 @@ class _TypeChecker:
             self._bind_name(target, value_type, writable, env, annotated=False)
         elif isinstance(target, ast.Subscript):
             self._write_subscript(target, value_type, env)
-        # Other targets are rejected by syntax.
+        elif isinstance(target, ast.Attribute):
+            self._write_attribute(target, value_type, env)
 
     def _check_annassign(self, node: ast.AnnAssign, env: dict[str, VarInfo]) -> None:
-        declared = _parse_annotation(node.annotation)
-        if declared is None:
-            self._add(node.annotation, "core.type.unknown_type", "不支持的 Core-1 变量类型标注", "使用 int/float/bool/list[int|float|bool]")
-            declared = ERROR
+        declared = self._parse_type_node(node.annotation)
         value_type = ERROR
         if node.value is None:
             self._add(node, "core.type.missing_initializer", "Core-1 局部变量标注必须同时初始化", "写成 x: T = 初值 或改在赋值处推断")
         else:
-            value_type = self._expr(node.value, env)
+            value_type = self._expr(node.value, env, expected=declared if declared is not ERROR else None)
             if value_type is LIST_ANY:
                 if declared.kind == "list":
                     value_type = declared
@@ -360,7 +552,7 @@ class _TypeChecker:
                     "改为声明类型对应的值，或显式转换（如 float(x)）",
                 )
             if declared.kind == "void":
-                self._add(node.annotation, "core.type.unknown_type", "void 不能作为变量类型", "改用标量或 list[T]")
+                self._add(node.annotation, "core.type.unknown_type", "void 不能作为变量类型", "改用标量、list、record/enum、Result/Option")
                 declared = ERROR
             writable = True
             reason: Optional[str] = None
@@ -452,11 +644,22 @@ class _TypeChecker:
         return False
 
     def _check_augassign(self, node: ast.AugAssign, env: dict[str, VarInfo]) -> None:
+        target = node.target
+        if isinstance(target, ast.Attribute):
+            old_type = self._expr(target, env)
+            rhs = self._expr(node.value, env)
+            if old_type is ERROR or rhs is ERROR:
+                return
+            result = self._binop_result(node.op, old_type, rhs, node)
+            if result is not ERROR and result != old_type:
+                self._add(node, "core.type.assign_type", f"record 字段复合赋值结果类型不匹配：字段为 {old_type.display()}，结果变为 {result.display()}", "保持字段与运算结果类型一致")
+                return
+            self._write_attribute(target, result, env)
+            return
         rhs = self._expr(node.value, env)
         if rhs is LIST_ANY:
             self._flag_untyped_list(node.value)
             rhs = ERROR
-        target = node.target
         if isinstance(target, ast.Name):
             if target.id in BUILTIN_NAMES:
                 self._add(target, "core.type.builtin_redefined", f"不能修改内置名 {target.id!r}", "改用其他变量名")
@@ -494,6 +697,102 @@ class _TypeChecker:
                     f"数组元素复合赋值结果类型不匹配：期望 {elem_type.display()}，结果变为 {result.display()}",
                     "保持元素与运算结果类型一致",
                 )
+
+    def _check_match(self, node: ast.Match, env: dict[str, VarInfo]) -> Flow:
+        subject = node.subject
+        if not isinstance(subject, ast.Name):
+            self._add(node, "core.type.match_subject", "match 分支对象必须是局部变量", "先把值赋给局部变量再 match")
+            for case in node.cases:
+                self._block(case.body, dict(env))
+            return Flow(env, True, False)
+        info = env.get(subject.id)
+        if info is None:
+            self._add(subject, "core.type.unbound_var", f"变量 {subject.id!r} 在使用前未初始化", "先赋值再 match")
+            for case in node.cases:
+                self._block(case.body, dict(env))
+            return Flow(env, True, False)
+        stype = info.vtype
+        if stype is ERROR:
+            for case in node.cases:
+                self._block(case.body, dict(env))
+            return Flow(env, True, False)
+        if stype.kind not in ("enum", "result", "option"):
+            self._add(node, "core.type.match_subject", f"match 只支持 enum/Result/Option 值，实际为 {stype.display()}", "标量用 if/elif；record 用字段访问；enum/Result/Option 用 match 穷尽分支")
+            for case in node.cases:
+                self._block(case.body, dict(env))
+            return Flow(env, True, False)
+
+        variants: list[tuple[str, list[CoreType]]] = []
+        if stype.kind == "enum":
+            for vname, fields, _vnode in self.enums.get(stype.name or "", []):
+                variants.append((vname, [ft for _fn, ft in fields]))
+        elif stype.kind == "result":
+            variants = [("Ok", [stype.args[0]]), ("Err", [stype.args[1]])]
+        else:
+            variants = [("Some", [stype.args[0]]), ("Nothing", [])]
+        vmap = {name: types for name, types in variants}
+        seen: set[str] = set()
+        falling_envs: list[dict[str, VarInfo]] = []
+        returns_all = True
+        for case in node.cases:
+            pat = case.pattern
+            vname: Optional[str] = None
+            pat_fields: list[CoreType] = []
+            if isinstance(pat, ast.MatchClass):
+                cls = pat.cls
+                if isinstance(cls, ast.Attribute) and isinstance(cls.value, ast.Name):
+                    if stype.kind != "enum" or cls.value.id != stype.name:
+                        self._add(pat, "core.type.match_pattern", f"match 分支类型不匹配：当前对象为 {stype.display()}，模式却是 {cls.value.id}.{cls.attr}", "按 match 对象的 enum 类型写变体模式")
+                    elif cls.attr not in vmap:
+                        self._add(pat, "core.type.enum_variant", f"enum {stype.name} 没有变体 {cls.attr!r}", "只使用已声明的 enum 变体")
+                    else:
+                        vname = cls.attr
+                elif isinstance(cls, ast.Name):
+                    expected_kind = "result" if cls.id in ("Ok", "Err") else "option" if cls.id in ("Some", "Nothing") else None
+                    if expected_kind != stype.kind or cls.id not in vmap:
+                        self._add(pat, "core.type.match_pattern", f"match 模式 {cls.id} 与对象类型 {stype.display()} 不匹配", "Result 用 Ok/Err，Option 用 Some/Nothing，enum 用 Enum.Variant")
+                    else:
+                        vname = cls.id
+                else:
+                    self._add(pat, "core.type.match_pattern", "不支持的 match 模式", "使用 Enum.Variant(...)/Ok(...)/Nothing() 位置模式")
+            else:
+                self._add(pat, "core.type.match_pattern", "Core-1 match 只支持类型变体位置模式", "改用 Enum.Variant(x)/Ok(v)/Nothing() 模式")
+
+            if vname is not None:
+                if vname in seen:
+                    self._add(pat, "core.type.match_duplicate", f"match 分支变体 {vname!r} 重复", "每个变体只匹配一次")
+                seen.add(vname)
+                pat_fields = vmap[vname]
+                if len(pat.patterns) != len(pat_fields):
+                    self._add(pat, "core.type.match_pattern", f"match 变体 {vname} 需要 {len(pat_fields)} 个绑定，实际 {len(pat.patterns)} 个", "按变体字段数量绑定局部变量")
+                if pat.kwd_attrs or pat.kwd_patterns:
+                    self._add(pat, "core.type.match_pattern", "Core-1 match 不支持关键字字段模式", "改用位置模式 Variant(a, b)")
+            case_env = dict(env)
+            for idx, sub in enumerate(pat.patterns):
+                if isinstance(sub, ast.MatchAs) and sub.pattern is None:
+                    if sub.name is None:
+                        continue
+                    if sub.name in BUILTIN_NAMES:
+                        self._add(sub, "core.type.builtin_redefined", f"match 绑定不能使用内置名 {sub.name!r}", "重命名绑定变量")
+                    bind_type = pat_fields[idx] if idx < len(pat_fields) else ERROR
+                    # Case-local binding shadows outer variables by value copy.
+                    case_env[sub.name] = VarInfo(bind_type, writable=True, readonly_reason=None)
+                else:
+                    self._add(sub, "core.type.match_pattern", "Core-1 match 绑定只允许位置变量名（或 _ 忽略）", "写成 case Variant(x): / case Variant(_):")
+            flow = self._block(case.body, case_env)
+            if flow.fallthrough:
+                falling_envs.append(flow.env)
+            else:
+                returns_all = returns_all and flow.returns
+        missing = [name for name in vmap if name not in seen]
+        if missing:
+            self._add(node, "core.type.match_exhaustive", f"match 未覆盖全部变体，缺少：{', '.join(missing)}", "为每个 enum/Result/Option 变体写一个 case")
+        if not falling_envs:
+            return Flow(dict(env), False, returns_all)
+        merged = falling_envs[0]
+        for env_i in falling_envs[1:]:
+            merged = self._merge_envs(merged, env_i)
+        return Flow(merged, True, False)
 
     def _check_if(self, node: ast.If, env: dict[str, VarInfo]) -> Flow:
         test = self._expr(node.test, env)
@@ -560,7 +859,10 @@ class _TypeChecker:
         return out
 
     # ------------------------------------------------------------- expressions
-    def _expr(self, node: ast.AST, env: dict[str, VarInfo]) -> CoreType:
+    def _record_fields(self, name: str) -> dict[str, CoreType]:
+        return dict(self.records.get(name, []))
+
+    def _expr(self, node: ast.AST, env: dict[str, VarInfo], expected: Optional[CoreType] = None) -> CoreType:
         if isinstance(node, ast.Constant):
             v = node.value
             if isinstance(v, bool):
@@ -582,6 +884,9 @@ class _TypeChecker:
             info = env.get(node.id)
             if info is not None:
                 return info.vtype
+            if node.id in self.records or node.id in self.enums:
+                self._add(node, "core.type.builtin_arg", f"类型名 {node.id!r} 不能直接当作值使用", "构造 record 用 Point(...)，枚举用 Shape.Variant(...)")
+                return ERROR
             if node.id in BUILTIN_NAMES:
                 self._add(node, "core.type.builtin_arg", f"内置函数名 {node.id!r} 不能当作值使用", "直接调用该内置函数")
                 return ERROR
@@ -630,8 +935,12 @@ class _TypeChecker:
             test = self._expr(node.test, env)
             if test is not ERROR and test != BOOL:
                 self._add(node.test, "core.type.condition_type", f"条件表达式条件必须是 bool，实际为 {test.display()}", "改写为布尔条件")
-            body = self._expr(node.body, env)
-            other = self._expr(node.orelse, env)
+            body = self._expr(node.body, env, expected=expected)
+            other = self._expr(node.orelse, env, expected=expected)
+            if body is LIST_ANY and expected is not None and expected.kind == "list":
+                body = expected
+            if other is LIST_ANY and expected is not None and expected.kind == "list":
+                other = expected
             if body is ERROR or other is ERROR:
                 return ERROR
             if body != other:
@@ -639,7 +948,7 @@ class _TypeChecker:
                 return ERROR
             return body
         if isinstance(node, ast.Call):
-            return self._check_call(node, env)
+            return self._check_call(node, env, expected=expected)
         if isinstance(node, ast.Subscript):
             base = self._expr(node.value, env)
             idx = self._expr(node.slice, env)
@@ -651,6 +960,24 @@ class _TypeChecker:
                 self._add(node, "core.type.not_indexable", f"只有 list 支持下标，实际为 {base.display()}", "使用 list[int/float/bool]")
                 return ERROR
             return CoreType(base.elem or "")
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id in self.enums:
+                self._add(node, "core.type.enum_variant", "enum 变体只能用于构造调用，不能直接作为值", "写成 Shape.Circle(...) 构造，分支用 match")
+                return ERROR
+            base = self._expr(node.value, env)
+            if base is ERROR:
+                return ERROR
+            if base.kind == "record":
+                fields = self._record_fields(base.name or "")
+                if node.attr not in fields:
+                    self._add(node, "core.type.record_field", f"record {base.name} 没有字段 {node.attr!r}", "改用已声明的固定字段名")
+                    return ERROR
+                return fields[node.attr]
+            if base.kind == "enum":
+                self._add(node, "core.type.record_field", f"enum 类型 {base.display()} 不支持直接字段访问，字段只能通过 match 解构", "用 match 分支绑定变体字段")
+                return ERROR
+            self._add(node, "core.type.record_field", f"只有 record 支持字段访问，实际类型为 {base.display()}", "标量/数组直接用变量和下标；record 字段用 p.x")
+            return ERROR
         if isinstance(node, ast.List):
             if not node.elts:
                 return LIST_ANY
@@ -665,6 +992,9 @@ class _TypeChecker:
                 if t.kind == "list":
                     self._add(elt, "core.type.list_element", "Core-1 v0 不支持嵌套 list 元素", "使用一维标量数组")
                     continue
+                if t.kind not in SCALAR_TYPES:
+                    self._add(elt, "core.type.list_element", f"list 元素只允许 int/float/bool 标量，实际为 {t.display()}", "record/enum 按值传递，不要放入数组")
+                    continue
                 if t is VOID:
                     self._add(elt, "core.type.void_value", "无返回值表达式不能放入列表", "使用标量表达式")
                     continue
@@ -677,68 +1007,167 @@ class _TypeChecker:
             return LIST(elem.kind)
         return ERROR
 
-    def _check_call(self, node: ast.Call, env: dict[str, VarInfo]) -> CoreType:
-        assert isinstance(node.func, ast.Name)
-        name = node.func.id
-        args = [self._expr(arg, env) for arg in node.args]
-        if name in BUILTIN_NAMES:
-            for idx, arg_type in enumerate(args):
-                if arg_type is LIST_ANY:
-                    self._flag_untyped_list(node.args[idx])
-                    args[idx] = ERROR
-
-        def arity(n: int) -> bool:
-            if len(args) != n:
-                self._add(node, "core.type.arity", f"{name} 需要 {n} 个参数，实际 {len(args)} 个", f"按 {name} 的签名传 {n} 个参数")
-                return False
-            return True
-
-        if name == "range":
-            self._add(node, "core.type.builtin_call", "range 只能直接用于 for i in range(...)，不能作为普通表达式值", "把 range 写进 for 循环头")
+    def _check_call(self, node: ast.Call, env: dict[str, VarInfo], expected: Optional[CoreType] = None) -> CoreType:
+        func = node.func
+        # Enum variant constructor: Shape.Circle(args)
+        if isinstance(func, ast.Attribute):
+            if isinstance(func.value, ast.Name) and func.value.id in self.enums:
+                ename = func.value.id
+                variant = None
+                for vname, fields, _vnode in self.enums.get(ename, []):
+                    if vname == func.attr:
+                        variant = fields
+                        break
+                if variant is None:
+                    self._add(func, "core.type.enum_variant", f"enum {ename} 没有变体 {func.attr!r}", "只构造已声明的 enum 变体")
+                    for arg in node.args:
+                        self._expr(arg, env)
+                    return ERROR
+                if len(node.args) != len(variant):
+                    self._add(node, "core.type.enum_arity", f"enum 变体 {ename}.{func.attr} 需要 {len(variant)} 个参数，实际 {len(node.args)} 个", "按变体字段数量传参")
+                for arg, (fname, ftype) in zip(node.args, variant):
+                    at = self._expr(arg, env, expected=ftype)
+                    if at is not ERROR and ftype is not ERROR and at != ftype:
+                        self._add(arg, "core.type.arg_type", f"enum 变体 {ename}.{func.attr} 字段 {fname!r} 类型不匹配：期望 {ftype.display()}，实际 {at.display()}", "传入与变体字段声明一致的类型")
+                for arg in node.args[len(variant):]:
+                    self._expr(arg, env)
+                return ENUM(ename)
+            if isinstance(func.value, ast.Name):
+                base = env.get(func.value.id)
+                if base is None:
+                    self._add(func, "core.effect.unknown_call", f"调用了未声明的类型/函数 {func.value.id!r}", "只允许调用 enum 变体构造器、record 构造器或顶层函数")
+                else:
+                    self._add(func, "core.effect.unknown_call", f"Core-1 不支持属性方法调用 {func.value.id}.{func.attr}", "改为顶层纯函数 + 显式参数")
+            else:
+                self._add(func, "core.effect.unknown_call", "Core-1 不支持动态属性调用", "只调用顶层函数、record/enum 构造器或白名单内置函数")
+            for arg in node.args:
+                self._expr(arg, env)
             return ERROR
-        if name == "len":
-            if not arity(1):
+        if not isinstance(func, ast.Name):
+            self._add(node, "core.effect.unknown_call", "Core-1 只允许调用函数名或受支持构造器", "改为顶层函数/内置函数调用")
+            for arg in node.args:
+                self._expr(arg, env)
+            return ERROR
+        name = func.id
+
+        # Result / Option constructors with contextual expected type.
+        if name in ("Ok", "Err", "Some", "Nothing"):
+            needed_kind = "result" if name in ("Ok", "Err") else "option"
+            expected_ok = expected is not None and expected.kind == needed_kind
+            arg_types = [self._expr(arg, env) for arg in node.args]
+            if not expected_ok:
+                code = "core.type.untyped_result" if needed_kind == "result" else "core.type.untyped_option"
+                self._add(node, code, f"{name}() 缺少明确的 {'Result[T, E]' if needed_kind == 'result' else 'Option[T]'} 类型上下文", "在变量标注、函数返回值或参数位置写明 Result[...] / Option[...] 类型")
                 return ERROR
-            if args[0] is ERROR:
+            assert expected is not None
+            arity_needed = 0 if name == "Nothing" else 1
+            if len(node.args) != arity_needed:
+                self._add(node, "core.type.arity", f"{name} 需要 {arity_needed} 个参数，实际 {len(node.args)} 个", f"按 {name} 构造签名传参")
+                return expected
+            if name == "Nothing":
+                return expected
+            if name in ("Ok", "Err"):
+                payload_expected = expected.args[0] if name == "Ok" else expected.args[1]
+            else:
+                payload_expected = expected.args[0]
+            # Re-check argument with expected payload for nested constructors.
+            at = self._expr(node.args[0], env, expected=payload_expected)
+            if at is LIST_ANY:
+                self._flag_untyped_list(node.args[0])
+                return expected
+            if at is not ERROR and payload_expected is not ERROR and at != payload_expected:
+                self._add(node.args[0], "core.type.arg_type", f"{name} 载荷类型不匹配：期望 {payload_expected.display()}，实际 {at.display()}", "传入与 Result/Option 类型参数一致的值")
+            return expected
+
+        # Record constructor: Point(...)
+        if name in self.records:
+            fields = self.records[name]
+            if len(node.args) != len(fields):
+                self._add(node, "core.type.record_arity", f"record {name} 需要 {len(fields)} 个字段参数，实际 {len(node.args)} 个", "按 record 字段顺序传参")
+            for arg, (fname, ftype) in zip(node.args, fields):
+                at = self._expr(arg, env, expected=ftype)
+                if at is ERROR or ftype is ERROR:
+                    continue
+                if at is LIST_ANY:
+                    self._flag_untyped_list(arg)
+                    continue
+                if at != ftype:
+                    self._add(arg, "core.type.arg_type", f"record {name} 字段 {fname!r} 类型不匹配：期望 {ftype.display()}，实际 {at.display()}", "传入与字段声明一致的类型")
+            for arg in node.args[len(fields):]:
+                self._expr(arg, env)
+            return RECORD(name)
+
+        if name in ("range", "len", "print", "print_int", "print_float", "print_bool", "input_int", "input_float", "int", "float", "bool", "abs"):
+            args = [self._expr(arg, env) for arg in node.args]
+            if name in BUILTIN_NAMES:
+                for idx, arg_type in enumerate(args):
+                    if arg_type is LIST_ANY:
+                        self._flag_untyped_list(node.args[idx])
+                        args[idx] = ERROR
+
+            def arity(n: int) -> bool:
+                if len(args) != n:
+                    self._add(node, "core.type.arity", f"{name} 需要 {n} 个参数，实际 {len(args)} 个", f"按 {name} 的签名传 {n} 个参数")
+                    return False
+                return True
+
+            if name == "range":
+                self._add(node, "core.type.builtin_call", "range 只能直接用于 for i in range(...)，不能作为普通表达式值", "把 range 写进 for 循环头")
+                return ERROR
+            if name == "len":
+                if not arity(1):
+                    return ERROR
+                if args[0] is ERROR:
+                    return INT
+                if args[0].kind != "list":
+                    self._add(node, "core.type.builtin_arg", f"len 只接受 list，实际为 {args[0].display()}", "只对 list[int/float/bool] 调用 len")
+                    return ERROR
                 return INT
-            if args[0].kind != "list":
-                self._add(node, "core.type.builtin_arg", f"len 只接受 list，实际为 {args[0].display()}", "只对 list[int/float/bool] 调用 len")
-                return ERROR
-            return INT
-        if name == "print":
-            if self.current_func is None or self.current_func.name != "main":
-                self._add(node, "core.effect.pure_function", "纯函数内禁止调用 print（外部效应只允许出现在 main 入口）", "把 print 移到 main，纯函数只返回计算结果")
-            if not arity(1):
+            if name in ("print_int", "print_float", "print_bool", "print"):
+                if self.current_func is None or self.current_func.name != "main":
+                    self._add(node, "core.effect.pure_function", f"纯函数内禁止调用 {name}（外部效应只允许出现在 main 入口）", f"把 {name} 移到 main，纯函数只返回计算结果")
+                if not arity(1):
+                    return VOID
+                if args[0] is ERROR:
+                    return VOID
+                expected_scalar = {"print_int": "int", "print_float": "float", "print_bool": "bool"}.get(name)
+                if expected_scalar is not None:
+                    if args[0].kind != expected_scalar:
+                        self._add(node, "core.type.builtin_arg", f"{name} 需要 {expected_scalar} 参数，实际为 {args[0].display()}", f"传入 {expected_scalar} 值")
+                elif args[0].kind not in SCALAR_TYPES:
+                    self._add(node, "core.type.builtin_arg", f"print 只接受 int/float/bool 标量，实际为 {args[0].display()}", "在边界层格式化字符串/容器")
                 return VOID
-            if args[0] is ERROR:
-                return VOID
-            if args[0].kind not in SCALAR_TYPES:
-                self._add(node, "core.type.builtin_arg", f"print 只接受 int/float/bool 标量，实际为 {args[0].display()}", "在边界层格式化字符串/容器")
-            return VOID
-        if name in ("int", "float", "bool"):
-            if not arity(1):
-                return ERROR
-            target = CoreType(name)
-            if args[0] is ERROR:
+            if name in ("input_int", "input_float"):
+                if self.current_func is None or self.current_func.name != "main":
+                    self._add(node, "core.effect.pure_function", f"纯函数内禁止调用 {name}（输入边界只允许出现在 main 入口）", f"把 {name} 移到 main，再通过参数传给纯函数")
+                if not arity(0):
+                    return INT if name == "input_int" else FLOAT
+                return INT if name == "input_int" else FLOAT
+            if name in ("int", "float", "bool"):
+                if not arity(1):
+                    return ERROR
+                target = CoreType(name)
+                if args[0] is ERROR:
+                    return target
+                if args[0].kind not in SCALAR_TYPES:
+                    self._add(node, "core.type.builtin_arg", f"{name}() 只接受 int/float/bool，实际为 {args[0].display()}", "只做标量显式转换")
+                    return ERROR
                 return target
-            if args[0].kind not in SCALAR_TYPES:
-                self._add(node, "core.type.builtin_arg", f"{name}() 只接受 int/float/bool，实际为 {args[0].display()}", "只做标量显式转换")
+            if name == "abs":
+                if not arity(1):
+                    return ERROR
+                if args[0] is ERROR:
+                    return ERROR
+                if args[0].kind == "int":
+                    return INT
+                if args[0].kind == "float":
+                    return FLOAT
+                self._add(node, "core.type.builtin_arg", f"abs 只接受 int/float，实际为 {args[0].display()}", "对数值调用 abs")
                 return ERROR
-            return target
-        if name == "abs":
-            if not arity(1):
-                return ERROR
-            if args[0] is ERROR:
-                return ERROR
-            if args[0].kind == "int":
-                return INT
-            if args[0].kind == "float":
-                return FLOAT
-            self._add(node, "core.type.builtin_arg", f"abs 只接受 int/float，实际为 {args[0].display()}", "对数值调用 abs")
-            return ERROR
 
         sig = self.functions.get(name)
         if sig is None:
+            args = [self._expr(arg, env) for arg in node.args]
             for idx, arg_type in enumerate(args):
                 if arg_type is LIST_ANY:
                     self._flag_untyped_list(node.args[idx])
@@ -747,10 +1176,13 @@ class _TypeChecker:
             else:
                 self._add(node, "core.effect.unknown_call", f"调用了未声明的函数 {name!r}", "先定义顶层函数，或只使用白名单内置函数")
             return ERROR
-        if len(args) != len(sig.params):
-            self._add(node, "core.type.arity", f"函数 {name!r} 需要 {len(sig.params)} 个参数，实际 {len(args)} 个", "按函数定义传参")
+        if len(node.args) != len(sig.params):
+            for arg in node.args:
+                self._expr(arg, env)
+            self._add(node, "core.type.arity", f"函数 {name!r} 需要 {len(sig.params)} 个参数，实际 {len(node.args)} 个", "按函数定义传参")
             return sig.ret
-        for arg_node, arg_type, param_type in zip(node.args, args, sig.params):
+        for arg_node, param_type in zip(node.args, sig.params):
+            arg_type = self._expr(arg_node, env, expected=param_type)
             if arg_type is LIST_ANY:
                 if param_type.kind == "list":
                     continue

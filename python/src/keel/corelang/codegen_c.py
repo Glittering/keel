@@ -7,6 +7,7 @@ from typing import Optional
 
 from .ir import BasicBlock, CoreFunction, CoreModule, Inst, Term
 from .ir_range import analyze_safety
+from .typerep import CoreType, parse_ir_type
 
 _C_TYPE = {
     "int": "int64_t",
@@ -71,7 +72,10 @@ def _float_literal(value: float) -> str:
 
 
 _RUNTIME_PRELUDE = r'''
+#include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -456,6 +460,58 @@ static void core_print_f(double v) {
     printf("%s\n", buf);
 }
 
+static void core_input_line(char *buf, size_t cap) {
+    if (fgets(buf, (int)cap, stdin) == NULL) {
+        core_fail("core.runtime.input_error", "读取输入失败：EOF");
+    }
+    size_t n = strlen(buf);
+    if (n > 0 && buf[n - 1] == '\n') {
+        buf[n - 1] = '\0';
+    }
+}
+
+static int64_t core_input_i(void) {
+    char buf[256];
+    core_input_line(buf, sizeof(buf));
+    char *p = buf;
+    while (*p != '\0' && isspace((unsigned char)*p)) p++;
+    if (*p == '\0') {
+        core_fail("core.runtime.input_error", "读取整数失败：空输入");
+    }
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(p, &end, 10);
+    if (end == p || errno == ERANGE) {
+        core_fail("core.runtime.input_error", "读取整数失败或超出 int64 范围");
+    }
+    while (*end != '\0' && isspace((unsigned char)*end)) end++;
+    if (*end != '\0') {
+        core_fail("core.runtime.input_error", "读取整数失败：存在多余字符");
+    }
+    return (int64_t)v;
+}
+
+static double core_input_f(void) {
+    char buf[256];
+    core_input_line(buf, sizeof(buf));
+    char *p = buf;
+    while (*p != '\0' && isspace((unsigned char)*p)) p++;
+    if (*p == '\0') {
+        core_fail("core.runtime.input_error", "读取浮点数失败：空输入");
+    }
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p || errno == ERANGE) {
+        core_fail("core.runtime.input_error", "读取浮点数失败或超出范围");
+    }
+    while (*end != '\0' && isspace((unsigned char)*end)) end++;
+    if (*end != '\0') {
+        core_fail("core.runtime.input_error", "读取浮点数失败：存在多余字符");
+    }
+    return v;
+}
+
 static void core_write_result_int(int64_t v) {
     const char *path = getenv("KEEL_CORE1_RESULT_FILE");
     if (path == NULL) {
@@ -499,33 +555,191 @@ static void core_write_result_float(double v) {
 '''
 
 
-def _function_signature(fn: CoreFunction) -> str:
+class _TypeEnv:
+    """Maps Core-1 IR type strings to deterministic fixed-layout C typedefs."""
+
+    def __init__(self, module: CoreModule):
+        self.module = module
+        self.typedefs: list[str] = []
+        self._emitted: set[str] = set()
+        self._record_order: list[str] = []
+        visiting: list[str] = []
+        def visit_record(name: str) -> None:
+            if name in self._record_order:
+                return
+            if name in visiting:
+                raise ValueError(f"recursive record layout: {name}")
+            visiting.append(name)
+            for field in module.records[name].fields:
+                ft = parse_ir_type(field.type)
+                if ft.kind == "record" and ft.name:
+                    visit_record(ft.name)
+            visiting.pop()
+            self._record_order.append(name)
+        for name in module.records:
+            visit_record(name)
+        for name in self._record_order:
+            self._emit_record(module.records[name])
+        for name in sorted(module.enums):
+            self._emit_enum(module.enums[name])
+        # Collect all concrete Result/Option type strings from function regs,
+        # params and return types (records/enums payload types are already
+        # scalar/record, so no deeper generic recursion is needed).
+        for fn in module.functions.values():
+            for t in [*fn.reg_types, fn.ret_type]:
+                self._ensure_generic(parse_ir_type(t))
+        for rec in module.records.values():
+            for field in rec.fields:
+                self._ensure_generic(parse_ir_type(field.type))
+        for en in module.enums.values():
+            for v in en.variants:
+                for field in v.fields:
+                    self._ensure_generic(parse_ir_type(field.type))
+
+    def _mangle(self, t: CoreType) -> str:
+        if t.kind in ("int", "float", "bool"):
+            return {"int": "i", "float": "f", "bool": "b"}[t.kind]
+        if t.kind == "record":
+            return "r_" + (t.name or "x")
+        if t.kind == "enum":
+            return "e_" + (t.name or "x")
+        if t.kind == "result":
+            return "res_" + self._mangle(t.args[0]) + "_" + self._mangle(t.args[1])
+        if t.kind == "option":
+            return "opt_" + self._mangle(t.args[0])
+        raise ValueError(f"unsupported composite C type: {t.display()}")
+
+    def name(self, type_str: str) -> str:
+        return "CoreT_" + self._mangle(parse_ir_type(type_str))
+
+    def c_type(self, type_str: str) -> str:
+        if type_str in _C_TYPE:
+            return _C_TYPE[type_str]
+        t = parse_ir_type(type_str)
+        if t.kind in ("record", "enum", "result", "option"):
+            return self.name(type_str)
+        raise ValueError(f"unsupported Core-1 C type: {type_str}")
+
+    def init(self, type_str: str) -> str:
+        if type_str in _C_INIT:
+            return _C_INIT[type_str]
+        return "{0}"
+
+    def _emit_record(self, decl) -> None:
+        cname = self.name(f"record:{decl.name}")
+        if cname in self._emitted:
+            return
+        self._emitted.add(cname)
+        lines = [f"typedef struct {cname} {{"]
+        if decl.fields:
+            for field in decl.fields:
+                lines.append(f"    {self.c_type(field.type)} {field.name};")
+        else:
+            lines.append("    int _dummy;")
+        lines.append(f"}} {cname};")
+        self.typedefs.append("\n".join(lines))
+
+    def _emit_enum(self, decl) -> None:
+        cname = self.name(f"enum:{decl.name}")
+        if cname in self._emitted:
+            return
+        self._emitted.add(cname)
+        payloads = [v for v in decl.variants if v.fields]
+        lines = [f"typedef struct {cname} {{", "    int32_t tag;", "    union {"]
+        if payloads:
+            for v in payloads:
+                fields = " ".join(f"{self.c_type(f.type)} {f.name};" for f in v.fields)
+                lines.append(f"        struct {{ {fields} }} {v.name};")
+        else:
+            lines.append("        char _dummy;")
+        lines.extend(["    } u;", f"}} {cname};"])
+        self.typedefs.append("\n".join(lines))
+
+    def _ensure_generic(self, t: CoreType) -> None:
+        if t.kind not in ("result", "option"):
+            return
+        type_str = t.ir_string()
+        cname = self.name(type_str)
+        if cname in self._emitted:
+            return
+        self._emitted.add(cname)
+        if t.kind == "result":
+            ok_t = self.c_type(t.args[0].ir_string())
+            err_t = self.c_type(t.args[1].ir_string())
+            self.typedefs.append(
+                f"typedef struct {cname} {{\n    int32_t tag;\n    union {{\n        {ok_t} ok;\n        {err_t} err;\n    }} u;\n}} {cname};"
+            )
+        else:
+            some_t = self.c_type(t.args[0].ir_string())
+            self.typedefs.append(
+                f"typedef struct {cname} {{\n    int32_t tag;\n    union {{\n        {some_t} some;\n    }} u;\n}} {cname};"
+            )
+
+    def variants(self, type_str: str) -> list[dict]:
+        t = parse_ir_type(type_str)
+        out: list[dict] = []
+        if t.kind == "enum" and t.name in self.module.enums:
+            for v in self.module.enums[t.name].variants:
+                field_names = [f.name for f in v.fields]
+                field_types = [f.type for f in v.fields]
+                out.append(
+                    {
+                        "name": v.name,
+                        "fields": field_types,
+                        "access": [
+                            f".u.{v.name}.{field_names[i]}" for i in range(len(field_names))
+                        ],
+                    }
+                )
+            return out
+        if t.kind == "result":
+            out.append({"name": "Ok", "fields": [t.args[0].ir_string()], "access": [".u.ok"]})
+            out.append({"name": "Err", "fields": [t.args[1].ir_string()], "access": [".u.err"]})
+            return out
+        if t.kind == "option":
+            out.append({"name": "Some", "fields": [t.args[0].ir_string()], "access": [".u.some"]})
+            out.append({"name": "Nothing", "fields": [], "access": []})
+            return out
+        raise ValueError(f"not a variant type: {type_str}")
+
+    def variant_info(self, type_str: str, variant: str) -> tuple[int, dict]:
+        for idx, info in enumerate(self.variants(type_str)):
+            if info["name"] == variant:
+                return idx, info
+        raise ValueError(f"unknown variant {variant} for {type_str}")
+
+    def access(self, type_str: str, variant: str, field_idx: int) -> str:
+        _idx, info = self.variant_info(type_str, variant)
+        return info["access"][field_idx]
+
+
+def _function_signature(fn: CoreFunction, tenv: "_TypeEnv") -> str:
     if fn.params:
-        params = ", ".join(f"{_c_type(fn.reg_types[p])} r{p}" for p in fn.params)
+        params = ", ".join(f"{tenv.c_type(fn.reg_types[p])} r{p}" for p in fn.params)
     else:
         params = "void"
-    return f"static {_c_type(fn.ret_type)} core_fn_{fn.name}({params})"
+    return f"static {tenv.c_type(fn.ret_type)} core_fn_{fn.name}({params})"
 
 
-def _gen_function(fn: CoreFunction, counter: list[int], safety: dict[int, set[str]]) -> str:
+def _gen_function(fn: CoreFunction, counter: list[int], safety: dict[int, set[str]], tenv: "_TypeEnv") -> str:
     lines: list[str] = []
-    lines.append(_function_signature(fn) + " {")
+    lines.append(_function_signature(fn, tenv) + " {")
     param_regs = set(fn.params)
     for idx, t in enumerate(fn.reg_types):
         if idx in param_regs:
             continue
-        lines.append(f"    {_c_type(t)} r{idx} = {_C_INIT[t]};")
+        lines.append(f"    {tenv.c_type(t)} r{idx} = {tenv.init(t)};")
     lines.append(f"    goto {fn.entry};")
     for block in fn.blocks:
         lines.append(f"{block.id}: ;")
         for inst in block.insts:
-            lines.extend("    " + x for x in _gen_inst(inst, fn, counter, safety))
+            lines.extend("    " + x for x in _gen_inst(inst, fn, counter, safety, tenv))
         lines.extend("    " + x for x in _gen_term(block, fn))
     lines.append("}")
     return "\n".join(lines)
 
 
-def _gen_inst(inst: Inst, fn: CoreFunction, counter: list[int], safety: dict[int, set[str]]) -> list[str]:
+def _gen_inst(inst: Inst, fn: CoreFunction, counter: list[int], safety: dict[int, set[str]], tenv: "_TypeEnv") -> list[str]:
     op = inst.op
     rt = fn.reg_types
     flags = safety.get(id(inst), set())
@@ -644,7 +858,7 @@ def _gen_inst(inst: Inst, fn: CoreFunction, counter: list[int], safety: dict[int
             return [f"r{dst} = core_new_list_{suffix}(0, NULL);"]
         counter[0] += 1
         tmp = f"_items{counter[0]}"
-        ct = _c_type(elem)
+        ct = tenv.c_type(elem)
         vals = ", ".join(f"r{a}" for a in inst.args)
         return [
             "{",
@@ -666,6 +880,53 @@ def _gen_inst(inst: Inst, fn: CoreFunction, counter: list[int], safety: dict[int
         if t == "bool":
             return [f"core_print_b(r{a});"]
         raise ValueError(f"unsupported print type {t}")
+    if op == "record_new":
+        rname = str(inst.value)
+        decl = tenv.module.records[rname]
+        rtype = inst.type or rt[inst.dst]
+        inits = ", ".join(f".{field.name} = r{arg}" for field, arg in zip(decl.fields, inst.args))
+        return [f"r{inst.dst} = ({tenv.c_type(rtype)}){{ {inits} }};"]
+    if op == "field_get":
+        return [f"r{inst.dst} = r{inst.args[0]}.{inst.value};"]
+    if op == "field_set":
+        return [f"r{inst.args[0]}.{inst.value} = r{inst.args[1]};"]
+    if op == "variant_new":
+        vname = str(inst.value)
+        vtype = inst.type or rt[inst.dst]
+        tag, info = tenv.variant_info(vtype, vname)
+        fields = info["fields"]
+        if fields:
+            t = parse_ir_type(vtype)
+            if t.kind in ("result", "option"):
+                member = info["access"][0].split(".")[2]
+                piece = f".u.{member} = r{inst.args[0]}"
+            else:
+                vdecl = next(v for v in tenv.module.enums[t.name].variants if v.name == vname)
+                parts = ", ".join(f".{f.name} = r{a}" for f, a in zip(vdecl.fields, inst.args))
+                piece = f".u.{vname} = {{ {parts} }}"
+            return [f"r{inst.dst} = ({tenv.c_type(vtype)}){{ .tag = {tag}, {piece} }};"]
+        return [f"r{inst.dst} = ({tenv.c_type(vtype)}){{ .tag = {tag} }};"]
+    if op == "variant_tag":
+        return [f"r{inst.dst} = (int64_t)r{inst.args[0]}.tag;"]
+    if op == "variant_get":
+        vname, idx_s = str(inst.value).split(":", 1)
+        idx = int(idx_s)
+        vtype = rt[inst.args[0]]
+        suffix = tenv.access(vtype, vname, idx)
+        return [f"r{inst.dst} = r{inst.args[0]}{suffix};"]
+    if op == "extern":
+        name = str(inst.value)
+        if name == "print_int":
+            return [f"core_print_i(r{inst.args[0]});"]
+        if name == "print_float":
+            return [f"core_print_f(r{inst.args[0]});"]
+        if name == "print_bool":
+            return [f"core_print_b(r{inst.args[0]});"]
+        if name == "input_int":
+            return [f"r{inst.dst} = core_input_i();"]
+        if name == "input_float":
+            return [f"r{inst.dst} = core_input_f();"]
+        raise ValueError(f"unsupported extern {name}")
     if op == "call":
         fn_name = inst.value
         args = ", ".join(f"r{a}" for a in inst.args)
@@ -683,6 +944,9 @@ def _gen_term(block: BasicBlock, fn: CoreFunction) -> list[str]:
         return [f"if (r{term.args[0]}) goto {term.targets[0]}; else goto {term.targets[1]};"]
     if term.op == "return":
         return [f"return r{term.args[0]};"]
+    if term.op == "fail":
+        code = term.target or "core.runtime.invalid_tag"
+        return [f'core_fail("{code}", "Core-1 运行时错误");']
     raise ValueError(f"unsupported terminator {term.op}")
 
 
@@ -691,16 +955,20 @@ def generate_c(module: CoreModule) -> str:
 
     if module.entry not in module.functions:
         raise ValueError(f"Core-1 entry function missing: {module.entry!r}")
+    tenv = _TypeEnv(module)
     parts: list[str] = [_RUNTIME_PRELUDE]
+    if tenv.typedefs:
+        parts.append("/* Core-1 fixed-layout data types */")
+        parts.extend(tenv.typedefs)
     parts.append("/* Core-1 lowered functions */")
     for fn in module.functions.values():
-        parts.append(_function_signature(fn) + ";")
+        parts.append(_function_signature(fn, tenv) + ";")
     counter = [0]
     safety = analyze_safety(module)
     for fn in module.functions.values():
-        parts.append(_gen_function(fn, counter, safety))
+        parts.append(_gen_function(fn, counter, safety, tenv))
     main_fn = module.functions[module.entry]
-    ret_c = _c_type(main_fn.ret_type)
+    ret_c = tenv.c_type(main_fn.ret_type)
     if main_fn.ret_type == "int":
         writer = "core_write_result_int"
     elif main_fn.ret_type == "float":

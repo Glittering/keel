@@ -61,7 +61,7 @@ class Inst:
 
 @dataclass(frozen=True)
 class Term:
-    op: str  # jump | branch | return
+    op: str  # jump | branch | return | fail
     args: tuple[int, ...] = ()
     target: Optional[str] = None
     targets: tuple[str, ...] = ()
@@ -141,18 +141,86 @@ class CoreFunction:
         )
 
 
+@dataclass(frozen=True)
+class FieldDecl:
+    name: str
+    type: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "type": self.type}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "FieldDecl":
+        return cls(name=str(data["name"]), type=str(data["type"]))
+
+
+@dataclass(frozen=True)
+class VariantDecl:
+    name: str
+    fields: tuple[FieldDecl, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "fields": [f.to_dict() for f in self.fields]}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "VariantDecl":
+        return cls(
+            name=str(data["name"]),
+            fields=tuple(FieldDecl.from_dict(f) for f in data.get("fields", [])),
+        )
+
+
+@dataclass(frozen=True)
+class RecordDecl:
+    name: str
+    fields: tuple[FieldDecl, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "fields": [f.to_dict() for f in self.fields]}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "RecordDecl":
+        return cls(
+            name=str(data["name"]),
+            fields=tuple(FieldDecl.from_dict(f) for f in data.get("fields", [])),
+        )
+
+
+@dataclass(frozen=True)
+class EnumDecl:
+    name: str
+    variants: tuple[VariantDecl, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "variants": [v.to_dict() for v in self.variants]}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "EnumDecl":
+        return cls(
+            name=str(data["name"]),
+            variants=tuple(VariantDecl.from_dict(v) for v in data.get("variants", [])),
+        )
+
+
 @dataclass
 class CoreModule:
     functions: dict[str, CoreFunction]
     entry: str = "main"
+    records: dict[str, RecordDecl] = field(default_factory=dict)
+    enums: dict[str, EnumDecl] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema": IR_SCHEMA,
             "core_version": CORE_IR_VERSION,
             "entry": self.entry,
             "functions": [self.functions[name].to_dict() for name in sorted(self.functions)],
         }
+        if self.records:
+            out["records"] = [self.records[name].to_dict() for name in sorted(self.records)]
+        if self.enums:
+            out["enums"] = [self.enums[name].to_dict() for name in sorted(self.enums)]
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "CoreModule":
@@ -162,7 +230,15 @@ class CoreModule:
         for entry in data.get("functions", []):
             fn = CoreFunction.from_dict(entry)
             functions[fn.name] = fn
-        return cls(functions=functions, entry=str(data.get("entry", "main")))
+        records = {}
+        for entry in data.get("records", []):
+            rec = RecordDecl.from_dict(entry)
+            records[rec.name] = rec
+        enums = {}
+        for entry in data.get("enums", []):
+            en = EnumDecl.from_dict(entry)
+            enums[en.name] = en
+        return cls(functions=functions, entry=str(data.get("entry", "main")), records=records, enums=enums)
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2)

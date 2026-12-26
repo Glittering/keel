@@ -107,6 +107,9 @@ def _top_for_type(t: str, reg: int, fn_name: str, param: bool = False) -> Value:
     if t in ("list[int]", "list[float]", "list[bool]"):
         list_id: Hashable = ("param", fn_name, reg) if param else ("top", reg)
         return ("list", list_id, None)
+    # Records/enums/Result/Option are opaque to numeric range analysis.
+    if t.startswith(("record:", "enum:", "Result[", "Option[")):
+        return ("other", -1)
     raise ValueError(f"unknown Core-1 type {t!r}")
 
 
@@ -459,7 +462,25 @@ def _apply_inst(
         else:
             env[dst] = _top_for_type(t, dst, fn.name)
         return
-    if op in ("print", "range_check"):
+    if op == "variant_tag":
+        dst = inst.dst
+        assert dst is not None
+        env[dst] = _int_val(*_full())
+        return
+    if op in ("record_new", "field_get", "variant_new", "variant_get", "call"):
+        dst = inst.dst
+        if dst is None:
+            return
+        env[dst] = _top_for_type(fn.reg_types[dst], dst, fn.name)
+        return
+    if op == "extern":
+        dst = inst.dst
+        if dst is None:
+            return
+        t = inst.type or fn.reg_types[dst]
+        env[dst] = _float_val() if t == "float" else _int_val(*_full())
+        return
+    if op in ("field_set", "print", "range_check"):
         return
     raise ValueError(f"range analysis does not support IR op {op!r}")
 
@@ -657,6 +678,8 @@ def _join_val(
         return _int_val(lo, hi), mem_updates
     if va[0] == "float":
         return _float_val(), mem_updates
+    if va[0] == "other":
+        return ("other", -1), mem_updates
     # list values
     ida, lena = va[1], va[2]
     idb, lenb = vb[1], vb[2]

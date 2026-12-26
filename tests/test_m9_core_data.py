@@ -500,13 +500,17 @@ def main() -> int:
     def test_unknown_enum_tag_runtime_rejected_by_interpreter(self):
         from keel.corelang import CoreRuntimeError, build_ir, interpret
 
+        from dataclasses import replace
+
         module = build_ir(ENUM_RESULT_SOURCE)
         changed = False
         for fn in module.functions.values():
             for block in fn.blocks:
-                for inst in block.insts:
+                for idx, inst in enumerate(block.insts):
                     if inst.op == "variant_new" and inst.value == "Circle":
-                        inst.value = "NoSuchVariant"
+                        # IR instructions are immutable value objects; rebuild
+                        # the corrupted instruction instead of mutating it.
+                        block.insts[idx] = replace(inst, value="NoSuchVariant")
                         changed = True
                         break
                 if changed:
@@ -647,6 +651,11 @@ def main() -> int:
 #include <stdint.h>
 #include <stdio.h>
 typedef struct {{ int64_t key; int64_t value; uint8_t active; }} Row;
+static inline int64_t floor_mod(int64_t a, int64_t b) {{
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}}
 static inline int64_t score(Row r) {{
     if (r.active) return r.key * 3 + r.value;
     return r.value - r.key;
@@ -656,9 +665,9 @@ int main(void) {{
     for (int64_t i = 0; i < {n}; i++) {{
         Row r = {{ i, (i * 7) % 13, (uint8_t)((i % 3) != 0) }};
         if (r.key % 2 == 0) {{
-            total = (total + score(r) + r.value) % 1000003;
+            total = floor_mod(total + score(r) + r.value, 1000003);
         }} else {{
-            total = (total + r.value - r.key) % 1000003;
+            total = floor_mod(total + r.value - r.key, 1000003);
         }}
     }}
     printf("%lld\\n", (long long)total);

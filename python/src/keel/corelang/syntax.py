@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 CORE_VERSION = 1
 
@@ -115,20 +115,61 @@ class _CoreSyntaxChecker(ast.NodeVisitor):
         self.diagnostics: list[Diagnostic] = []
         self.function_depth = 0
         self.loop_depth = 0
+        self.declared_types: set[str] = set()
+        self.enum_names: set[str] = set()
 
     def _add(self, node: ast.AST, code: str, reason: str, hint: str) -> None:
         line, col = _loc(node)
         self.diagnostics.append(Diagnostic(code=code, line=line, col=col, reason=reason, hint=hint))
 
+    @staticmethod
+    def _field_body_ok(body: list[ast.stmt], allow_pass: bool) -> bool:
+        if not body:
+            return False
+        if allow_pass and len(body) == 1 and isinstance(body[0], ast.Pass):
+            return True
+        for stmt in body:
+            if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is None):
+                return False
+        return True
+
+    def _classify_class(self, node: ast.ClassDef) -> Optional[str]:
+        if self.function_depth > 0:
+            return None
+        if node.decorator_list or node.bases or node.keywords:
+            return None
+        body = node.body
+        if not body:
+            return None
+        if any(isinstance(stmt, ast.ClassDef) for stmt in body):
+            if not all(isinstance(stmt, ast.ClassDef) for stmt in body):
+                return None
+            for variant in body:
+                if variant.decorator_list or variant.bases or variant.keywords:
+                    return None
+                if not self._field_body_ok(variant.body, allow_pass=True):
+                    return None
+            return "enum"
+        if self._field_body_ok(body, allow_pass=False):
+            return "record"
+        return None
+
     def check_module(self, module: ast.Module) -> None:
         for stmt in module.body:
-            if not isinstance(stmt, ast.FunctionDef):
+            if isinstance(stmt, ast.ClassDef):
+                kind = self._classify_class(stmt)
+                if kind is not None:
+                    self.declared_types.add(stmt.name)
+                    if kind == "enum":
+                        self.enum_names.add(stmt.name)
+        for stmt in module.body:
+            if not isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
                 # Still visit it so a more specific diagnostic (e.g. import) is
                 # reported alongside the top-level rule.
                 self._add(
                     stmt,
                     "core.syntax.top_level",
-                    "Core-1 顶层只允许函数定义（含 main），不允许顶层执行语句",
+                    "Core-1 顶层只允许函数定义（含 main）或 record/enum 声明，不允许顶层执行语句",
                     "把顶层逻辑移入 main() 或顶层函数定义中",
                 )
             self.visit(stmt)
@@ -140,7 +181,25 @@ class _CoreSyntaxChecker(ast.NodeVisitor):
         self._add(node, "core.syntax.import", "Core-1 不允许 from ... import 语句（M9 v0 无模块导入）", "移除 import；需要外部能力时使用规范声明的 extern 边界")
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        self._add(node, "core.syntax.class", "Core-1 v0 不支持 class 定义/元类/动态属性", "用固定字段的记录类型或普通函数表达；M9 后续只支持显式 record/enum")
+        kind = self._classify_class(node)
+        if kind is None:
+            self._add(node, "core.syntax.class", "Core-1 只支持固定字段 record 或标签联合 enum 声明，不支持普通 class/继承/装饰器", "改成 class Point: x: int / y: int 形式，或 class Shape: 内嵌变体 class")
+            return
+        if kind == "record":
+            for stmt in node.body:
+                assert isinstance(stmt, ast.AnnAssign)
+                self._check_name(stmt.target)
+                self._visit_annotation(stmt.annotation)
+            return
+        for variant in node.body:
+            assert isinstance(variant, ast.ClassDef)
+            self._check_name(ast.Name(id=variant.name, lineno=variant.lineno, col_offset=variant.col_offset, ctx=ast.Load()))
+            for stmt in variant.body:
+                if isinstance(stmt, ast.Pass):
+                    continue
+                assert isinstance(stmt, ast.AnnAssign)
+                self._check_name(stmt.target)
+                self._visit_annotation(stmt.annotation)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         self._add(node, "core.syntax.lambda", "Core-1 不支持 lambda/闭包", "改写成顶层 def 函数并显式传参")
@@ -286,7 +345,13 @@ class _CoreSyntaxChecker(ast.NodeVisitor):
         if isinstance(target, ast.Subscript):
             self.visit(target)
             return
-        self._add(target, "core.syntax.tuple", "Core-1 赋值目标只允许单个变量或数组下标", "拆成多次单变量/数组元素赋值")
+        if isinstance(target, ast.Attribute) and self._rooted_in_name(target):
+            self.visit(target)
+            return
+        if isinstance(target, ast.Attribute):
+            self.visit(target)
+            return
+        self._add(target, "core.syntax.tuple", "Core-1 赋值目标只允许单个变量、数组下标或 record 字段", "拆成多次单变量/数组元素/字段赋值")
 
     def visit_If(self, node: ast.If) -> None:
         self.visit(node.test)
@@ -343,7 +408,37 @@ class _CoreSyntaxChecker(ast.NodeVisitor):
         self._add(node, "core.syntax.statement", "Core-1 v0 不支持 pass 空语句", "用显式 no-op 表达式或删除空语句")
 
     def visit_Match(self, node: ast.Match) -> None:
-        self._add(node, "core.syntax.match", "Core-1 不支持 match/case 模式匹配", "用 if/elif/else 或记录/枚举分支表达")
+        if not isinstance(node.subject, ast.Name):
+            self._add(node, "core.syntax.match", "Core-1 match 只支持对单个变量做 enum/Result/Option 分支（subject 必须是变量名）", "先把值赋给局部变量，再写 case Shape.Circle(r): / case Ok(v): / case Nothing():")
+            self.visit(node.subject)
+        else:
+            self._check_name(node.subject)
+        if not node.cases:
+            self._add(node, "core.syntax.match", "Core-1 match 至少需要一个 case", "列出 enum/Result/Option 的全部 variant 分支")
+            return
+        for case in node.cases:
+            pat = case.pattern
+            valid = False
+            if case.guard is None and isinstance(pat, ast.MatchClass):
+                cls = pat.cls
+                if isinstance(cls, ast.Attribute) and isinstance(cls.value, ast.Name):
+                    self._check_name(cls.value)
+                    valid = self._rooted_in_name(cls)
+                elif isinstance(cls, ast.Name) and cls.id in ("Ok", "Err", "Some", "Nothing"):
+                    self._check_name(cls)
+                    valid = True
+                for sub in pat.patterns:
+                    if isinstance(sub, ast.MatchAs) and sub.pattern is None:
+                        if sub.name is not None:
+                            self._check_name(ast.Name(id=sub.name, lineno=sub.lineno, col_offset=sub.col_offset, ctx=ast.Load()))
+                    else:
+                        valid = False
+                if pat.kwd_attrs or pat.kwd_patterns:
+                    valid = False
+            if not valid:
+                self._add(case.pattern, "core.syntax.match", "Core-1 match 只允许 case Shape.Circle(r): / case Ok(v): / case Nothing(): 这类位置模式", "移除 guard、字面量、通配 _、OR 模式，改用枚举/Result/Option 变体绑定")
+            for stmt in case.body:
+                self.visit(stmt)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self._add(node, "core.syntax.named_expr", "Core-1 不支持海象运算符 :=", "先单独赋值给变量，再在条件中使用")
@@ -354,26 +449,30 @@ class _CoreSyntaxChecker(ast.NodeVisitor):
             return
         super().generic_visit(node)
 
-    def _visit_annotation(self, annotation: ast.AST) -> None:
+    def _annotation_ok(self, annotation: ast.AST) -> bool:
         if isinstance(annotation, ast.Name):
-            if annotation.id in _ALLOWED_SCALAR_TYPES:
-                return
-        elif isinstance(annotation, ast.Subscript):
-            if (
-                isinstance(annotation.value, ast.Name)
-                and annotation.value.id == "list"
-                and isinstance(annotation.slice, ast.Name)
-                and annotation.slice.id in _ALLOWED_SCALAR_TYPES
-            ):
-                return
-        elif isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
-            # Stringized annotations are not Core-1 source (no string literals).
-            annotation = annotation
+            return annotation.id in _ALLOWED_SCALAR_TYPES or annotation.id in self.declared_types
+        if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name):
+            head = annotation.value.id
+            if head == "list":
+                sl = annotation.slice
+                return isinstance(sl, ast.Name) and (sl.id in _ALLOWED_SCALAR_TYPES or sl.id in self.declared_types)
+            if head == "Option":
+                return self._annotation_ok(annotation.slice)
+            if head == "Result":
+                sl = annotation.slice
+                if isinstance(sl, ast.Tuple) and len(sl.elts) == 2:
+                    return self._annotation_ok(sl.elts[0]) and self._annotation_ok(sl.elts[1])
+        return False
+
+    def _visit_annotation(self, annotation: ast.AST) -> None:
+        if self._annotation_ok(annotation):
+            return
         self._add(
             annotation,
             "core.syntax.type_annotation",
-            "Core-1 类型标注只允许 int/float/bool 或 list[int/float/bool]",
-            "改为受支持的类型标注；M9 v0 不使用 str/dict/自定义类型注解",
+            "Core-1 类型标注只允许 int/float/bool、已声明 record/enum、list[标量] 或 Result[T, E]/Option[T]",
+            "改为受支持的类型标注；str/dict 等复杂类型留给边界层",
         )
 
     def visit_Name(self, node: ast.Name) -> None:
@@ -429,16 +528,20 @@ class _CoreSyntaxChecker(ast.NodeVisitor):
         self.visit(node.orelse)
 
     def visit_Call(self, node: ast.Call) -> None:
-        if not isinstance(node.func, ast.Name):
-            self._add(node, "core.syntax.call", "Core-1 只允许调用普通函数名或白名单内置函数", "改成顶层函数调用，避免属性/动态调用")
+        if isinstance(node.func, ast.Name):
+            self._check_name(node.func)
+        elif isinstance(node.func, ast.Attribute) and self._rooted_in_name(node.func):
+            self.visit(node.func)
+        else:
+            if isinstance(node.func, ast.Attribute):
+                self.visit(node.func)
+            self._add(node, "core.syntax.call", "Core-1 只允许调用普通函数名、record 构造器、enum 变体构造器或白名单内置函数", "改成顶层函数/record/enum 变体调用，避免其他属性动态调用")
         if node.keywords:
             self._add(node, "core.syntax.call", "Core-1 函数调用不支持关键字参数", "按位置传参")
         if any(isinstance(arg, ast.Starred) for arg in node.args):
             self._add(node, "core.syntax.call", "Core-1 函数调用不支持 *args 展开", "逐个显式传参")
-        if isinstance(node.func, ast.Name):
-            self._check_name(node.func)
-        else:
-            self.visit(node.func)
+        if isinstance(node.func, ast.Attribute) and not self._rooted_in_name(node.func):
+            pass
         for arg in node.args:
             self.visit(arg)
 
@@ -471,8 +574,23 @@ class _CoreSyntaxChecker(ast.NodeVisitor):
     def visit_FormattedValue(self, node: ast.FormattedValue) -> None:
         self._add(node, "core.syntax.literal", "Core-1 v0 不支持字符串/f-string", "移到边界层格式化输出，Core-1 内只传数值")
 
+    def _rooted_in_name(self, node: ast.AST) -> bool:
+        cur = node
+        while isinstance(cur, ast.Attribute):
+            cur = cur.value
+        return isinstance(cur, ast.Name)
+
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        self._add(node, "core.syntax.attribute", "Core-1 v0 不支持属性访问 obj.attr", "改用显式参数或数组下标；记录字段访问见后续记录类型扩展")
+        if self._rooted_in_name(node):
+            cur: ast.AST = node
+            while isinstance(cur, ast.Attribute):
+                if cur.attr.startswith("__") or cur.attr in _BANNED_NAMES:
+                    self._add(cur, "core.syntax.banned_name", f"Core-1 禁止访问动态/系统属性 {cur.attr!r}", "只访问已声明 record 的固定字段或 enum 变体名")
+                cur = cur.value
+            assert isinstance(cur, ast.Name)
+            self._check_name(cur)
+            return
+        self._add(node, "core.syntax.attribute", "Core-1 不支持对非变量表达式做属性访问 obj.attr", "先赋给局部变量；只允许 record 字段和 enum 变体访问")
 
 
 def validate_source(source: str, filename: str = "<string>") -> list[Diagnostic]:

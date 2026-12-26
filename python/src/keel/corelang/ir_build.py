@@ -6,10 +6,11 @@ import ast
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from .ir import BasicBlock, CoreFunction, CoreModule, Inst, Term
+from .ir import BasicBlock, CoreFunction, CoreModule, EnumDecl, FieldDecl, Inst, RecordDecl, Term, VariantDecl
 from .syntax import Diagnostic
 from .typecheck import INT64_MAX, INT64_MIN, _parse_annotation
 from .validate import check_source
+from .typerep import parse_ir_type, split_generic
 
 
 class CoreCompileError(Exception):
@@ -19,20 +20,11 @@ class CoreCompileError(Exception):
         super().__init__(summary or "Core-1 compile error")
 
 
-def _type_str(annotation: Optional[ast.AST]) -> str:
-    parsed = _parse_annotation(annotation)
+def _annotation_str(annotation: ast.AST, record_names: set[str], enum_names: set[str]) -> str:
+    parsed = _parse_annotation(annotation, record_names, enum_names)
     if parsed is None:
-        raise ValueError("invalid Core-1 annotation passed compile gate")
-    return parsed.display()
-
-
-def _annotation_str(annotation: ast.AST) -> str:
-    if isinstance(annotation, ast.Name):
-        return annotation.id
-    if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name) and annotation.value.id == "list":
-        assert isinstance(annotation.slice, ast.Name)
-        return f"list[{annotation.slice.id}]"
-    raise ValueError(f"invalid Core-1 annotation: {ast.dump(annotation)}")
+        raise ValueError(f"invalid Core-1 annotation passed compile gate: {ast.dump(annotation)}")
+    return parsed.ir_string()
 
 
 _BINOP_NAMES = {
@@ -70,12 +62,12 @@ class _FunctionBuilder:
         self.param_names: list[str] = []
         self.params: list[int] = []
         for arg in node.args.args:
-            ptype = _type_str(arg.annotation)
+            ptype = self.mb.type_str(arg.annotation)
             reg = self._new_reg(ptype)
             self.param_names.append(arg.arg)
             self.params.append(reg)
             self.var_regs[arg.arg] = (reg, ptype)
-        self.ret_type = _type_str(node.returns)
+        self.ret_type = self.mb.type_str(node.returns)
 
     # ---------------------------------------------------------------- regs/blocks
     def _new_reg(self, type_str: str) -> int:
@@ -180,7 +172,7 @@ class _FunctionBuilder:
             return
         if isinstance(node, ast.AnnAssign):
             assert isinstance(node.target, ast.Name) and node.value is not None
-            declared = _annotation_str(node.annotation)
+            declared = self.mb.type_str(node.annotation)
             reg, typ = self._expr(node.value, env, expected=declared)
             vreg = self._var_reg(node.target.id, declared)
             self._emit(Inst("copy", dst=vreg, args=(reg,)))
@@ -208,9 +200,25 @@ class _FunctionBuilder:
                 val_reg, _ = self._expr(node.value, env, expected=elem_type)
                 self._emit(Inst("setindex", args=(base_reg, idx_reg, val_reg), type=elem_type))
                 return
+            if isinstance(target, ast.Attribute):
+                base, attrs, base_type = self._field_target_chain(target, env)
+                field_type = self._field_chain_type(base_type, attrs)
+                val_reg, _ = self._expr(node.value, env, expected=field_type)
+                self._store_field(base, attrs, base_type, val_reg, env)
+                return
             raise RuntimeError(f"IR builder: unsupported assign target {type(target).__name__}")
         if isinstance(node, ast.AugAssign):
             target = node.target
+            if isinstance(target, ast.Attribute):
+                base, attrs, base_type = self._field_target_chain(target, env)
+                field_type = self._field_chain_type(base_type, attrs)
+                old_reg = self._field_chain_load(base, attrs, base_type, env, field_type)
+                rhs_reg, rhs_type = self._expr(node.value, env)
+                res_reg, res_type = self._emit_binop(node.op, old_reg, field_type, rhs_reg, rhs_type)
+                if res_type != field_type:
+                    raise RuntimeError("IR builder: field augmented assign type changed")
+                self._store_field(base, attrs, base_type, res_reg, env)
+                return
             if isinstance(target, ast.Name):
                 existing = env.get(target.id)
                 if existing is None:
@@ -238,6 +246,9 @@ class _FunctionBuilder:
         if isinstance(node, ast.Expr):
             self._expr(node.value, env)
             return
+        if isinstance(node, ast.Match):
+            self._lower_match(node, env)
+            return
         if isinstance(node, ast.If):
             self._lower_if(node, env)
             return
@@ -258,6 +269,207 @@ class _FunctionBuilder:
             self._jump(self.loops[-1][1])
             return
         raise RuntimeError(f"IR builder: unsupported statement {type(node).__name__}")
+
+    # ------------------------------------------------------------- field helpers
+    def _field_target_chain(
+        self, target: ast.Attribute, env: dict[str, tuple[int, str]]
+    ) -> tuple[int, list[str], str]:
+        attrs: list[str] = []
+        cur: ast.AST = target
+        while isinstance(cur, ast.Attribute):
+            attrs.append(cur.attr)
+            cur = cur.value
+        attrs.reverse()
+        if not isinstance(cur, ast.Name) or cur.id not in env:
+            raise RuntimeError("IR builder: field target root not bound")
+        base_reg, base_type = env[cur.id]
+        return base_reg, attrs, base_type
+
+    def _record_fields(self, type_str: str) -> list[FieldDecl]:
+        if not type_str.startswith("record:"):
+            raise RuntimeError(f"IR builder: field access on non-record {type_str}")
+        name = type_str[len("record:") :]
+        return list(self.mb.records[name].fields)
+
+    def _field_type(self, record_type: str, field: str) -> str:
+        for decl in self._record_fields(record_type):
+            if decl.name == field:
+                return decl.type
+        raise RuntimeError(f"IR builder: unknown field {field} on {record_type}")
+
+    def _field_chain_type(self, base_type: str, attrs: list[str]) -> str:
+        cur = base_type
+        for attr in attrs:
+            cur = self._field_type(cur, attr)
+        return cur
+
+    def _field_chain_load(
+        self,
+        base_reg: int,
+        attrs: list[str],
+        base_type: str,
+        env: dict[str, tuple[int, str]],
+        result_type: str,
+    ) -> int:
+        cur_reg = base_reg
+        cur_type = base_type
+        for attr in attrs:
+            ftype = self._field_type(cur_type, attr)
+            dst = self._new_reg(ftype)
+            self._emit(Inst("field_get", dst=dst, args=(cur_reg,), type=ftype, value=attr))
+            cur_reg = dst
+            cur_type = ftype
+        if cur_type != result_type:
+            raise RuntimeError("IR builder: field chain load type mismatch")
+        return cur_reg
+
+    def _store_field(
+        self,
+        base_reg: int,
+        attrs: list[str],
+        base_type: str,
+        value_reg: int,
+        env: dict[str, tuple[int, str]],
+    ) -> None:
+        # Copy nested record values out, mutate the deepest copy, then write
+        # the updated copies back up the chain (value semantics).
+        regs = [base_reg]
+        types = [base_type]
+        cur_type = base_type
+        for attr in attrs[:-1]:
+            ftype = self._field_type(cur_type, attr)
+            dst = self._new_reg(ftype)
+            self._emit(Inst("field_get", dst=dst, args=(regs[-1],), type=ftype, value=attr))
+            regs.append(dst)
+            types.append(ftype)
+            cur_type = ftype
+        self._emit(Inst("field_set", args=(regs[-1], value_reg), type=types[-1], value=attrs[-1]))
+        for idx in range(len(attrs) - 2, -1, -1):
+            self._emit(Inst("field_set", args=(regs[idx], regs[idx + 1]), type=types[idx], value=attrs[idx]))
+
+    # ------------------------------------------------------------- match lowering
+    def _variants_for_type(self, type_str: str) -> list[tuple[str, list[str]]]:
+        head, parts = split_generic(type_str)
+        if type_str.startswith("enum:"):
+            ename = type_str[len("enum:") :]
+            return [(v.name, [f.type for f in v.fields]) for v in self.mb.enums[ename].variants]
+        if head == "Result" and len(parts) == 2:
+            return [("Ok", [parts[0]]), ("Err", [parts[1]])]
+        if head == "Option" and len(parts) == 1:
+            return [("Some", [parts[0]]), ("Nothing", [])]
+        raise RuntimeError(f"IR builder: match on non-variant type {type_str}")
+
+    def _lower_match(self, node: ast.Match, env: dict[str, tuple[int, str]]) -> None:
+        assert isinstance(node.subject, ast.Name)
+        subj_reg, subj_type = env[node.subject.id]
+        variants = self._variants_for_type(subj_type)
+        tag_by_name = {name: idx for idx, (name, _fields) in enumerate(variants)}
+        fields_by_name = {name: fields for name, fields in variants}
+        if not node.cases:
+            raise CoreCompileError(
+                [
+                    Diagnostic(
+                        code="core.type.match_exhaustive",
+                        line=int(getattr(node, "lineno", 1)),
+                        col=int(getattr(node, "col_offset", 0)) + 1,
+                        reason="match 没有任何分支，无法覆盖全部变体。",
+                        hint="为每个 enum/Result/Option 变体添加一个 case。",
+                    )
+                ]
+            )
+
+        tag_reg = self._new_reg("int")
+        self._emit(Inst("variant_tag", dst=tag_reg, args=(subj_reg,), type="int"))
+        fail_id = self._alloc_block()
+        after_id = self._alloc_block()
+        cmp_ids = [self._alloc_block() for _ in node.cases]
+        case_ids = [self._alloc_block() for _ in node.cases]
+        self._jump(cmp_ids[0])
+
+        # Each case gets its own comparison block; the last misses to fail_id.
+        case_names: list[str] = []
+        for idx, case in enumerate(node.cases):
+            pat = case.pattern
+            assert isinstance(pat, ast.MatchClass)
+            if isinstance(pat.cls, ast.Attribute):
+                vname = pat.cls.attr
+            else:
+                assert isinstance(pat.cls, ast.Name)
+                vname = pat.cls.id
+            case_names.append(vname)
+            tag_val = tag_by_name[vname]
+            self._start(cmp_ids[idx])
+            is_case = self._new_reg("bool")
+            self._emit(
+                Inst("cmp", dst=is_case, args=(tag_reg, self._const_int(tag_val)), type="bool", value="eq")
+            )
+            false_target = cmp_ids[idx + 1] if idx + 1 < len(node.cases) else fail_id
+            self._branch(is_case, case_ids[idx], false_target)
+
+        self._start(fail_id)
+        self._term(Term("fail", target="core.runtime.invalid_tag"))
+
+        falling: list[tuple[str, dict[str, tuple[int, str]]]] = []
+        for idx, case in enumerate(node.cases):
+            pat = case.pattern
+            assert isinstance(pat, ast.MatchClass)
+            vname = case_names[idx]
+            case_env = dict(env)
+            self._start(case_ids[idx])
+            fields = fields_by_name[vname]
+            for field_idx, (sub, ftype) in enumerate(zip(pat.patterns, fields)):
+                assert isinstance(sub, ast.MatchAs)
+                if sub.name is None:
+                    continue
+                dst = self._new_reg(ftype)
+                self._emit(Inst("variant_get", dst=dst, args=(subj_reg,), type=ftype, value=f"{vname}:{field_idx}"))
+                # Bind payload by value through a fresh variable register.
+                vreg = self._var_reg(sub.name, ftype)
+                self._emit(Inst("copy", dst=vreg, args=(dst,)))
+                case_env[sub.name] = (vreg, ftype)
+            self._lower_block(case.body, case_env)
+            if self.cur is not None:
+                case_tail = self.cur.id
+                self._jump(after_id)
+                falling.append((case_tail, case_env))
+
+        if after_id not in self.referenced:
+            return
+        if not falling:
+            # All cases terminated; after block unreachable (pruned).
+            env.clear()
+            return
+        merged: dict[str, tuple[int, str]] = {}
+        differing: list[str] = []
+        for name in set.intersection(*(set(e) for _e in falling for e in [_e[1]])):
+            first = falling[0][1][name]
+            if all(env_i[name] == first for _tail, env_i in falling[1:]):
+                merged[name] = first
+            else:
+                join_reg = self._new_reg(first[1])
+                merged[name] = (join_reg, first[1])
+                differing.append(name)
+        if differing:
+            # Route each falling case through an edge block that copies the
+            # branch's differing variables into the shared join registers.
+            for tail_id, case_env in falling:
+                edge_id = self._alloc_block()
+                self.blocks[tail_id].term = Term("jump", target=edge_id)
+                self.referenced.add(edge_id)
+                self._start(edge_id)
+                for name in differing:
+                    src_reg, _typ = case_env[name]
+                    dst_reg, _typ2 = merged[name]
+                    self._emit(Inst("copy", dst=dst_reg, args=(src_reg,), type=_typ2))
+                self._jump(after_id)
+        env.clear()
+        env.update(merged)
+        self._start(after_id)
+
+    def _const_int(self, value: int) -> int:
+        reg = self._new_reg("int")
+        self._emit(Inst("const", dst=reg, type="int", value=value))
+        return reg
 
     def _lower_if(self, node: ast.If, env: dict[str, tuple[int, str]]) -> None:
         cond_reg, _ = self._expr(node.test, env, expected="bool")
@@ -531,7 +743,15 @@ class _FunctionBuilder:
             self._start(end_id)
             return result, body_type
         if isinstance(node, ast.Call):
-            return self._lower_call(node, env)
+            return self._lower_call(node, env, expected=expected)
+        if isinstance(node, ast.Attribute):
+            base_reg, base_type = self._expr(node.value, env)
+            if not base_type.startswith("record:"):
+                raise RuntimeError(f"IR builder: attribute access on non-record {base_type}")
+            ftype = self._field_type(base_type, node.attr)
+            dst = self._new_reg(ftype)
+            self._emit(Inst("field_get", dst=dst, args=(base_reg,), type=ftype, value=node.attr))
+            return dst, ftype
         if isinstance(node, ast.Subscript):
             base_reg, base_type = self._expr(node.value, env)
             idx_reg, _ = self._expr(node.slice, env, expected="int")
@@ -562,9 +782,66 @@ class _FunctionBuilder:
             return dst, ltype
         raise RuntimeError(f"IR builder: unsupported expression {type(node).__name__}")
 
-    def _lower_call(self, node: ast.Call, env: dict[str, tuple[int, str]]) -> tuple[int, str]:
-        assert isinstance(node.func, ast.Name)
-        name = node.func.id
+    def _lower_call(
+        self,
+        node: ast.Call,
+        env: dict[str, tuple[int, str]],
+        expected: Optional[str] = None,
+    ) -> tuple[int, str]:
+        func = node.func
+        # Enum variant constructor: Shape.Circle(...)
+        if isinstance(func, ast.Attribute):
+            if not isinstance(func.value, ast.Name) or func.value.id not in self.mb.enums:
+                raise RuntimeError("IR builder: unsupported attribute call")
+            ename = func.value.id
+            enum_decl = self.mb.enums[ename]
+            variant = None
+            for v in enum_decl.variants:
+                if v.name == func.attr:
+                    variant = v
+                    break
+            if variant is None:
+                raise RuntimeError(f"IR builder: unknown enum variant {ename}.{func.attr}")
+            arg_regs: list[int] = []
+            for arg, field in zip(node.args, variant.fields):
+                reg, _ = self._expr(arg, env, expected=field.type)
+                arg_regs.append(reg)
+            etype = f"enum:{ename}"
+            dst = self._new_reg(etype)
+            self._emit(Inst("variant_new", dst=dst, args=tuple(arg_regs), type=etype, value=variant.name))
+            return dst, etype
+        if not isinstance(func, ast.Name):
+            raise RuntimeError("IR builder: unsupported call target")
+        name = func.id
+        if name in self.mb.records:
+            decl = self.mb.records[name]
+            arg_regs = []
+            for arg, field in zip(node.args, decl.fields):
+                reg, _ = self._expr(arg, env, expected=field.type)
+                arg_regs.append(reg)
+            rtype = f"record:{name}"
+            dst = self._new_reg(rtype)
+            self._emit(Inst("record_new", dst=dst, args=tuple(arg_regs), type=rtype, value=name))
+            return dst, rtype
+        if name in ("Ok", "Err", "Some", "Nothing"):
+            if expected is None:
+                raise RuntimeError(f"IR builder: {name} without expected type")
+            vtype = parse_ir_type(expected)
+            if name in ("Ok", "Err"):
+                if vtype.kind != "result":
+                    raise RuntimeError(f"IR builder: {name} expected Result type, got {expected}")
+                payload_type = vtype.args[0] if name == "Ok" else vtype.args[1]
+            else:
+                if vtype.kind != "option":
+                    raise RuntimeError(f"IR builder: {name} expected Option type, got {expected}")
+                payload_type = vtype.args[0] if name == "Some" else None
+            arg_regs = []
+            if payload_type is not None:
+                reg, _ = self._expr(node.args[0], env, expected=payload_type.ir_string())
+                arg_regs.append(reg)
+            dst = self._new_reg(expected)
+            self._emit(Inst("variant_new", dst=dst, args=tuple(arg_regs), type=expected, value=name))
+            return dst, expected
         if name == "len":
             arg_reg, _ = self._expr(node.args[0], env)
             dst = self._new_reg("int")
@@ -584,6 +861,15 @@ class _FunctionBuilder:
             arg_reg, _ = self._expr(node.args[0], env)
             self._emit(Inst("print", args=(arg_reg,), type="void"))
             return -1, "void"
+        if name in ("print_int", "print_float", "print_bool"):
+            arg_reg, _ = self._expr(node.args[0], env)
+            self._emit(Inst("extern", args=(arg_reg,), type="void", value=name))
+            return -1, "void"
+        if name in ("input_int", "input_float"):
+            typ = "int" if name == "input_int" else "float"
+            dst = self._new_reg(typ)
+            self._emit(Inst("extern", dst=dst, args=(), type=typ, value=name))
+            return dst, typ
         if name == "range":
             raise RuntimeError("IR builder: range used outside for-loop")
         sig = self.mb.signatures[name]
@@ -600,20 +886,71 @@ class _FunctionBuilder:
 class _ModuleBuilder:
     def __init__(self, module: ast.Module):
         self.module = module
+        self.record_names: set[str] = set()
+        self.enum_names: set[str] = set()
+        class_nodes: dict[str, ast.ClassDef] = {}
+        for stmt in module.body:
+            if isinstance(stmt, ast.ClassDef):
+                class_nodes[stmt.name] = stmt
+                if any(isinstance(x, ast.ClassDef) for x in stmt.body):
+                    self.enum_names.add(stmt.name)
+                else:
+                    self.record_names.add(stmt.name)
+        self.records: dict[str, RecordDecl] = {}
+        self.enums: dict[str, EnumDecl] = {}
+        for name, node in class_nodes.items():
+            if name in self.record_names:
+                fields: list[FieldDecl] = []
+                for body_stmt in node.body:
+                    assert isinstance(body_stmt, ast.AnnAssign) and isinstance(body_stmt.target, ast.Name)
+                    fields.append(
+                        FieldDecl(
+                            body_stmt.target.id,
+                            _annotation_str(body_stmt.annotation, self.record_names, self.enum_names),
+                        )
+                    )
+                self.records[name] = RecordDecl(name, tuple(fields))
+        for name, node in class_nodes.items():
+            if name in self.enum_names:
+                variants: list[VariantDecl] = []
+                for vnode in node.body:
+                    assert isinstance(vnode, ast.ClassDef)
+                    fields = []
+                    for body_stmt in vnode.body:
+                        if isinstance(body_stmt, ast.Pass):
+                            continue
+                        assert isinstance(body_stmt, ast.AnnAssign) and isinstance(body_stmt.target, ast.Name)
+                        fields.append(
+                            FieldDecl(
+                                body_stmt.target.id,
+                                _annotation_str(body_stmt.annotation, self.record_names, self.enum_names),
+                            )
+                        )
+                    variants.append(VariantDecl(vnode.name, tuple(fields)))
+                self.enums[name] = EnumDecl(name, tuple(variants))
         self.signatures: dict[str, tuple[tuple[str, ...], str]] = {}
         for stmt in module.body:
             if isinstance(stmt, ast.FunctionDef):
-                params = tuple(_type_str(a.annotation) for a in stmt.args.args)
-                ret = _type_str(stmt.returns)
+                params = tuple(self.type_str(a.annotation) for a in stmt.args.args)
+                ret = self.type_str(stmt.returns)
                 self.signatures[stmt.name] = (params, ret)
+
+    def type_str(self, annotation: Optional[ast.AST]) -> str:
+        if annotation is None:
+            raise ValueError("missing Core-1 annotation passed compile gate")
+        return _annotation_str(annotation, self.record_names, self.enum_names)
 
     def build(self) -> CoreModule:
         functions: dict[str, CoreFunction] = {}
         for stmt in self.module.body:
             if isinstance(stmt, ast.FunctionDef):
                 functions[stmt.name] = _FunctionBuilder(self, stmt).build()
-        return CoreModule(functions=functions, entry="main")
-
+        return CoreModule(
+            functions=functions,
+            entry="main",
+            records=dict(self.records),
+            enums=dict(self.enums),
+        )
 
 def build_ir(source: str, filename: str = "<string>") -> CoreModule:
     """Validate Core-1 source and lower it to typed CFG IR."""

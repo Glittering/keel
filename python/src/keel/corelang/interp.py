@@ -19,6 +19,8 @@ RUNTIME_ERROR_CODES = (
     "core.runtime.invalid_cast",
     "core.runtime.step_limit",
     "core.runtime.readonly_write",
+    "core.runtime.invalid_tag",
+    "core.runtime.input_error",
 )
 
 
@@ -42,6 +44,42 @@ class _ListVal:
         self.items = items
         self.elem = elem
         self.readonly = readonly
+
+
+@dataclass
+class _RecordVal:
+    type_name: str
+    fields: dict[str, Any]
+
+
+@dataclass
+class _VariantVal:
+    type_str: str
+    variant: str
+    tag: int
+    fields: list[Any]
+
+
+def _copy_value(value: Any) -> Any:
+    if isinstance(value, _RecordVal):
+        return _RecordVal(value.type_name, {k: _copy_value(v) for k, v in value.fields.items()})
+    if isinstance(value, _VariantVal):
+        return _VariantVal(value.type_str, value.variant, value.tag, [_copy_value(v) for v in value.fields])
+    return value
+
+
+def _variant_names(module: CoreModule, type_str: str) -> list[str]:
+    if type_str.startswith("enum:"):
+        ename = type_str[len("enum:") :]
+        decl = module.enums.get(ename)
+        if decl is None:
+            raise RuntimeError(f"interp: unknown enum {ename}")
+        return [v.name for v in decl.variants]
+    if type_str.startswith("Result["):
+        return ["Ok", "Err"]
+    if type_str.startswith("Option["):
+        return ["Some", "Nothing"]
+    raise RuntimeError(f"interp: not a variant type {type_str}")
 
 
 Scalar = Union[int, float, bool]
@@ -213,6 +251,10 @@ def _compare(op: str, a: Any, b: Any) -> bool:
     raise RuntimeError(f"interp: invalid compare op {op}")
 
 
+def _is_composite_type(type_str: str) -> bool:
+    return type_str.startswith(("record:", "enum:", "Result[", "Option["))
+
+
 def _adapt_param(value: Any, type_str: str) -> Any:
     if type_str.startswith("list["):
         elem = type_str[5:-1]
@@ -221,15 +263,19 @@ def _adapt_param(value: Any, type_str: str) -> Any:
         if isinstance(value, (list, tuple)):
             return _ListVal(list(value), elem, readonly=True)
         raise CoreRuntimeError("core.runtime.invalid_cast", f"参数期望 {type_str}")
+    if _is_composite_type(type_str):
+        return _copy_value(value)
     return value
 
 
 class _Interpreter:
-    def __init__(self, module: CoreModule, step_limit: int):
+    def __init__(self, module: CoreModule, step_limit: int, stdin_text: str = ""):
         self.module = module
         self.step_limit = int(step_limit)
         self.steps = 0
         self.output: list[str] = []
+        self.stdin_lines = stdin_text.splitlines()
+        self.stdin_pos = 0
 
     def _tick(self) -> None:
         self.steps += 1
@@ -268,7 +314,10 @@ class _Interpreter:
                 cond = regs[term.args[0]]
                 bid = term.targets[0] if cond else term.targets[1]
             elif term.op == "return":
-                return regs[term.args[0]]
+                return _copy_value(regs[term.args[0]])
+            elif term.op == "fail":
+                code = term.target or "core.runtime.invalid_tag"
+                raise CoreRuntimeError(code, f"Core-1 运行时错误：{code}")
             else:
                 raise RuntimeError(f"interp: unknown terminator {term.op}")
 
@@ -278,7 +327,9 @@ class _Interpreter:
             regs[inst.dst] = inst.value
             return
         if op == "copy":
-            regs[inst.dst] = regs[inst.args[0]]
+            val = regs[inst.args[0]]
+            dst_type = inst.type or fn.reg_types[inst.dst]
+            regs[inst.dst] = _copy_value(val) if _is_composite_type(dst_type) else val
             return
         if op == "binop":
             a = regs[inst.args[0]]
@@ -358,8 +409,90 @@ class _Interpreter:
             callee_fn = self.module.functions[callee]
             raw_args = [regs[a] for a in inst.args]
             adapted = tuple(_adapt_param(v, callee_fn.reg_types[p]) for v, p in zip(raw_args, callee_fn.params))
-            regs[inst.dst] = self._exec_function(callee, adapted)
+            regs[inst.dst] = _copy_value(self._exec_function(callee, adapted))
             return
+        if op == "record_new":
+            name = str(inst.value)
+            decl = self.module.records[name]
+            vals = {}
+            for field, arg in zip(decl.fields, inst.args):
+                vals[field.name] = _copy_value(regs[arg])
+            regs[inst.dst] = _RecordVal(name, vals)
+            return
+        if op == "field_get":
+            base = regs[inst.args[0]]
+            if not isinstance(base, _RecordVal):
+                raise RuntimeError("interp: field_get on non-record")
+            regs[inst.dst] = _copy_value(base.fields[inst.value])
+            return
+        if op == "field_set":
+            base = regs[inst.args[0]]
+            if not isinstance(base, _RecordVal):
+                raise RuntimeError("interp: field_set on non-record")
+            base.fields[inst.value] = _copy_value(regs[inst.args[1]])
+            return
+        if op == "variant_new":
+            type_str = inst.type or fn.reg_types[inst.dst]
+            vname = str(inst.value)
+            names = _variant_names(self.module, type_str)
+            if vname not in names:
+                raise CoreRuntimeError("core.runtime.invalid_tag", f"未知标签 {vname!r}（{type_str}）")
+            tag = names.index(vname)
+            payload = [_copy_value(regs[a]) for a in inst.args]
+            regs[inst.dst] = _VariantVal(type_str, vname, tag, payload)
+            return
+        if op == "variant_tag":
+            base = regs[inst.args[0]]
+            if not isinstance(base, _VariantVal):
+                raise RuntimeError("interp: variant_tag on non-variant")
+            type_str = fn.reg_types[inst.args[0]]
+            names = _variant_names(self.module, type_str)
+            if base.variant not in names or base.tag < 0 or base.tag >= len(names):
+                raise CoreRuntimeError("core.runtime.invalid_tag", f"未知标签 {base.variant!r}（{type_str}）")
+            regs[inst.dst] = base.tag
+            return
+        if op == "variant_get":
+            base = regs[inst.args[0]]
+            if not isinstance(base, _VariantVal):
+                raise RuntimeError("interp: variant_get on non-variant")
+            vname, idx_s = str(inst.value).split(":", 1)
+            idx = int(idx_s)
+            if base.variant != vname or idx < 0 or idx >= len(base.fields):
+                raise CoreRuntimeError("core.runtime.invalid_tag", f"未知标签/字段 {inst.value!r}")
+            regs[inst.dst] = _copy_value(base.fields[idx])
+            return
+        if op == "extern":
+            name = str(inst.value)
+            if name in ("print_int", "print_float", "print_bool"):
+                self.output.append(_to_str(regs[inst.args[0]]))
+                return
+            if name in ("input_int", "input_float"):
+                if self.stdin_pos >= len(self.stdin_lines):
+                    raise CoreRuntimeError("core.runtime.input_error", "读取输入失败：EOF")
+                raw = self.stdin_lines[self.stdin_pos].strip()
+                self.stdin_pos += 1
+                if name == "input_int":
+                    if not raw:
+                        raise CoreRuntimeError("core.runtime.input_error", "读取整数失败：空输入")
+                    body = raw[1:] if raw[0] in "+-" else raw
+                    if not body.isdigit():
+                        raise CoreRuntimeError("core.runtime.input_error", f"读取整数失败：{raw!r}")
+                    try:
+                        v = int(raw)
+                    except ValueError:
+                        raise CoreRuntimeError("core.runtime.input_error", f"读取整数失败：{raw!r}") from None
+                    if v < INT64_MIN or v > INT64_MAX:
+                        raise CoreRuntimeError("core.runtime.input_error", f"读取整数超出 int64 范围：{raw!r}")
+                    regs[inst.dst] = v
+                    return
+                if not raw or "_" in raw:
+                    raise CoreRuntimeError("core.runtime.input_error", f"读取浮点数失败：{raw!r}")
+                try:
+                    regs[inst.dst] = _float_result(float(raw))
+                except ValueError:
+                    raise CoreRuntimeError("core.runtime.input_error", f"读取浮点数失败：{raw!r}") from None
+                return
+            raise RuntimeError(f"interp: unknown extern {name}")
         raise RuntimeError(f"interp: unknown inst {op}")
 
 
@@ -368,9 +501,10 @@ def interpret(
     entry: str = "main",
     args: tuple[Any, ...] = (),
     step_limit: int = 1_000_000,
+    stdin_text: str = "",
 ) -> InterpResult:
     """Execute Core-1 IR with Python-reference semantics and deterministic errors."""
 
-    interp = _Interpreter(module, step_limit)
+    interp = _Interpreter(module, step_limit, stdin_text)
     value = interp.call(entry, tuple(args))
     return InterpResult(value=value, output=interp.output)

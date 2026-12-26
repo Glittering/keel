@@ -16,15 +16,39 @@
 
 ### 2.1 模块与入口
 
-- 顶层只允许函数定义（含 `main`），不允许顶层执行语句、顶层 `import`、`class`。
+- 顶层只允许函数定义（含 `main`）以及受限的 record/enum 声明；普通 `class`（继承/装饰器/方法/赋值）、顶层执行语句、顶层 `import` 仍禁止。
 - 不需要/不允许 import；外部能力由规范声明的边界提供。
 
-### 2.2 类型（M9-S2 强制标注，S1 先做语法校验）
+### 2.2 类型（M9-S2 强制标注，S1 先做语法校验；S6 数据扩展）
+
+- **record（固定布局值类型）**：
+  ```python
+  class Point:
+      x: int
+      y: float
+  ```
+  顶层 `class` 只含 `字段: 类型` 注解且无赋值；字段允许 `int/float/bool` 或已声明 record，至少 1 个字段，字段名唯一；构造 `Point(1, 2.0)`；字段读 `p.x`、写 `p.x = v`、复合赋值 `p.x += v`，支持嵌套 `p.inner.x`。按值语义：赋值/传参/返回均复制，record 不能形成递归/循环嵌套（`core.type.record_cycle`）。
+- **enum（标签联合）**：
+  ```python
+  class Shape:
+      class Circle:
+          radius: float
+      class Rect:
+          width: float
+          height: float
+      class Origin:
+          pass
+  ```
+  enum 体内只允许嵌套 variant `class`，variant 字段允许标量或 record，``pass`` 表示无载荷 variant；构造 `Shape.Circle(2.0)` / `Shape.Origin()`；只能用 `match` 分支解构，不能直接字段访问或算术/比较。
+- **Result / Option**：标注 `Result[T, E]`（成功 `T`、错误 `E`）与 `Option[T]`（`T` 仅允许标量或 record）；构造 `Ok(v)` / `Err(e)` / `Some(v)` / `Nothing()` 必须由赋值标注、返回值或形参提供明确类型上下文，否则报 `core.type.untyped_result` / `core.type.untyped_option`。错误以值显式返回，不使用隐式异常/`raise`/`try`。
+- **受限 `match`**：subject 必须是局部变量且类型为 enum/Result/Option；case 仅允许位置模式 `case Shape.Circle(r):`、`case Ok(v):`、`case Nothing():`；不支持 guard/字面量/通配 `case _`/OR 模式；静态穷尽检查要求每个 variant 恰好出现一次（缺失 `core.type.match_exhaustive`、重复 `core.type.match_duplicate`），运行时未知 tag 触发确定性错误 `core.runtime.invalid_tag`。
+- **基础外部边界（仅 `main` 可调用）**：`print_int(x: int)`、`print_float(x: float)`、`print_bool(x: bool)` 写 stdout（格式与 `print` 一致）；`input_int() -> int`、`input_float() -> float` 从 stdin 按行读取一个值；纯函数/普通函数内调用报 `core.effect.pure_function`；extern 作为独立 IR 指令，优化器不得删除、内联、移动或重排。输入 EOF/格式错误/超出 int64 统一报 `core.runtime.input_error`。
+- 标量：`int`、`float`、`bool`。
 
 - 标量：`int`、`float`、`bool`。
-- 唯一数组类型写法：`list[int]`、`list[float]`、`list[bool]`。
+- 唯一数组类型写法：`list[int]`、`list[float]`、`list[bool]`；不支持 `list[record]` / `list[enum]`（报 `core.type.list_element`）。
 - 函数参数/返回值必须显式标注（S2 检查）；局部变量可标注并在需要时推断。
-- 不支持 `str/bytes/None/dict/set/tuple/class/任意对象` 类型。
+- 不支持 `str/bytes/None/dict/set/tuple/任意对象/普通 class` 类型；record/enum/Result/Option 仅按上面受限规则使用。
 
 ### 2.3 表达式
 
@@ -37,12 +61,12 @@
 - 赋值/注解赋值/复合赋值（`x = expr`、`x: int = expr`、`x += expr`、`xs[i] = expr`）。
 - `if/elif/else`、`while`（不支持 `while ... else`）、`for i in range(...)`（v0 只允许 range，不支持 `for ... else`）、`break`、`continue`、`return`。
 - 表达式语句只允许函数调用（如 `print(42)`）；不支持 `pass`/`del`/`global`/`nonlocal`。
-- 禁止 `try/except/finally`、`with`、`raise`、`assert`、`match/case`、`yield`、`async/await`、嵌套函数/闭包/装饰器/默认参数/`*args`/`**kwargs`。
+- 禁止 `try/except/finally`、`with`、`raise`、`assert`、一般 `match/case`（仅允许受上述约束的 enum/Result/Option 变体分支）、`yield`、`async/await`、嵌套函数/闭包/装饰器/默认参数/`*args`/`**kwargs`。
 
 ### 2.5 函数
 
 - 顶层 `def name(args...) -> T:`，普通位置参数；支持递归。
-- 默认纯函数：不能做 I/O/动态/全局可变写入；外部调用只能是白名单内置（`range`/`len`/`print`/`int`/`float`/`bool`/`abs`）或规范声明的 `extern`（M9 后续步骤加入）。
+- 默认纯函数：不能做 I/O/动态/全局可变写入；外部调用只能是白名单内置（`range`/`len`/`print`/`print_int`/`print_float`/`print_bool`/`input_int`/`input_float`/`int`/`float`/`bool`/`abs`，其中 I/O 仅 `main` 可用）或规范声明的 `extern`。
 
 ## 3. 禁止项目与诊断码
 
@@ -158,6 +182,19 @@
 | `core.alias.escape_return` | 返回参数/只读别名数组导致别名逃逸 |
 | `core.effect.pure_function` | 纯函数内调用 print 等外部效应 |
 | `core.effect.unknown_call` | 调用未声明函数/非函数局部变量 |
+| `core.type.record_field_type` | record/enum 字段类型不是标量/record（含 list 字段） |
+| `core.type.record_cycle` | record 递归/循环嵌套 |
+| `core.type.record_arity` | record 构造参数数量与字段数不符 |
+| `core.type.record_field` | record 字段不存在/对非 record 访问字段/enum 直接字段访问 |
+| `core.type.enum_variant` | enum 变体不存在或把变体当普通值/未知变体构造 |
+| `core.type.enum_arity` | enum 变体构造参数数量不符 |
+| `core.type.enum_duplicate` | enum 变体重复定义 |
+| `core.type.match_subject` | match 对象不是 enum/Result/Option 局部变量 |
+| `core.type.match_pattern` | match 模式/绑定/字段数/类型不匹配 |
+| `core.type.match_exhaustive` | match 未覆盖全部变体 |
+| `core.type.match_duplicate` | match 同一变体重复分支 |
+| `core.type.untyped_result` | `Ok`/`Err` 缺少 `Result[T, E]` 类型上下文 |
+| `core.type.untyped_option` | `Some`/`Nothing` 缺少 `Option[T]` 类型上下文 |
 
 ## 5. 运行语义与运行时错误码（M9-S3 参考解释器）
 
@@ -174,6 +211,8 @@
 | `core.runtime.invalid_cast` | 非有限或超出 int64 范围的 float 转 int 等非法转换 |
 | `core.runtime.step_limit` | 超过解释器步数上限（覆盖死循环/递归过深） |
 | `core.runtime.readonly_write` | 运行时尝试写入只读数组参数（静态别名检查已优先禁止） |
+| `core.runtime.invalid_tag` | enum/Result/Option 遇到未知标签（C 后端默认分支兜底） |
+| `core.runtime.input_error` | stdin 输入 EOF、格式非法或整数超出 int64 范围 |
 
 - `optimize_ir(module)` 提供保守 IR 优化：块内常量折叠、无用常量和拷贝删除（DCE）、循环不变量外提（LICM，仅提升单定义纯标量临时量，避免改变零次循环语义）。优化前后参考解释结果必须一致。
 
@@ -230,3 +269,11 @@ keel core check FILE [--json]
 - 原生可执行缓存位于 `<workspace>/.keel/core-cache/<base_key>/<entry_key>/`（设置 `KEEL_CACHE_DIR` 时为 `<dir>/core-cache/`）；缓存 key 覆盖 Core-1 源码哈希、编译参数、平台/硬件指纹以及编译器路径+版本。命中缓存时无需编译器即可运行；源码/硬件/编译器变化自动重建；缓存 exe/C 文件哈希校验失败会被拒绝并安全重建（无编译器时报中文错误）。
 - Core-1 原生可执行文件仍在 keel 沙箱（macOS `sandbox-exec` / Linux `bwrap`）与 wall/CPU/内存配额下运行；超时、超内存、非零退出和 `core.runtime.*` 错误码分别归因，不绕过既有安全策略。
 - `keel doctor` 增加 `core1_compiler` 检查项，报告 Core-1 后端 C 编译器路径/版本或中文修复建议。
+
+
+### 5.3 数据扩展与输入输出边界（M9-S6）
+
+- record 在 C 后端生成固定字段 C `struct`（嵌套 record 内嵌值）；enum 生成 `int32_t tag` + 具名 variant payload `union`；`Result[T, E]` / `Option[T]` 为每个具体类型生成固定 tagged struct typedef；不引入通用对象系统/堆分配 record。
+- 参考解释器在 `interpret(module, stdin_text="")` 注入 stdin 文本；原生运行 `run_native(artifact, input_text=None)` 透传 stdin；两者与手写 Python 参照在 record/enum/Result/Option 输出、返回值和输入错误上保持一致。
+- `print_int/print_float/print_bool` 是 stdout extern，`input_int/input_float` 是 stdin extern，均只允许在 `main` 中调用；IR `extern` 指令对优化器是不透明副作用，常量折叠/DCE/LICM 不得删除、移动、内联或重排。
+- 数据扩展基准（结构化 record/enum 行过滤聚合）相对同算法单线程 `clang -O3` C 参考几何 ≥0.85x；S4 标量/数组基准门槛不回归。

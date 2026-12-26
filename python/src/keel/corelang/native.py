@@ -201,6 +201,7 @@ def run_native(
     *,
     timeout: float = 10.0,
     env: Optional[dict[str, str]] = None,
+    input_text: Optional[str] = None,
 ) -> NativeRunResult:
     """Run a compiled Core-1 executable and capture value/output/error code."""
 
@@ -218,6 +219,7 @@ def run_native(
                 text=True,
                 timeout=timeout,
                 env=full_env,
+                input=input_text,
             )
         except subprocess.TimeoutExpired as exc:
             out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
