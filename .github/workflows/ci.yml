@@ -43,7 +43,7 @@ jobs:
       - name: Core-1 benchmark gate
         run: |
           export PYTHONPATH="$PWD/python/src${PYTHONPATH:+:$PYTHONPATH}"
-          python bench/core/run_core_bench.py --out /tmp/keel-core-bench.json --baseline bench/core/baseline.json --repeats 3 --warmup 1
+          python bench/core/run_core_bench.py --out /tmp/keel-core-bench.json --baseline bench/core/baseline.json --repeats 5 --warmup 1
       - name: Doctor smoke
         run: |
           export PYTHONPATH="$PWD/python/src${PYTHONPATH:+:$PYTHONPATH}"

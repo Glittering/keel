@@ -56,10 +56,11 @@ def _time_cmd_detail(
     warmup: int,
     env: dict[str, str] | None = None,
 ) -> tuple[float, float, str]:
-    """Return median (wall_s, child_cpu_s, stdout).
+    """Return (median wall_s, best child CPU_s, stdout).
 
-    Ratios use child CPU time (user+sys) so scheduler contention on a busy
-    machine does not inflate startup subtraction; wall time is still reported.
+    Ratios use the minimum child CPU time (user+sys) over repeats so scheduler
+    contention / frequency dips on shared runners do not inflate startup
+    subtraction; wall time is still reported as the median.
     """
     for _ in range(max(0, warmup)):
         _run(cmd, env=env)
@@ -79,7 +80,7 @@ def _time_cmd_detail(
             )
         )
         last = proc.stdout
-    return statistics.median(walls), statistics.median(cpus), last
+    return statistics.median(walls), min(cpus), last
 
 
 def _time_cmd(
@@ -281,7 +282,14 @@ def main(argv: list[str] | None = None) -> int:
         f"geomean_vs_c={geomean_c:.3f} geomean_vs_python={geomean_py:.3f} "
         f"compile_time_s={sum(compile_times):.3f} cache_hit={cache_all_hits} out={out_path}"
     )
+    case_lines = [
+        f"  {c['name']}: vs_c={c['speedup_vs_c']:.3f} vs_python={c['speedup_vs_python']:.2f} "
+        f"native_cpu={c['native_cpu_s']*1000:.1f}ms ref_c_cpu={c['ref_c_cpu_s']*1000:.1f}ms ok={c['ok']}"
+        for c in case_reports
+    ]
     print(summary)
+    for line in case_lines:
+        print(line)
     if not gate_ok:
         for reason in reasons:
             print(f"  - {reason}", file=sys.stderr)

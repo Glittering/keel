@@ -638,5 +638,5 @@
 - **基准夹具**：`structured_enum_shapes` 总和为整数但类型是 float，Core-1/Python 打印 `6375000.0`，C `%.17g` 打印 `6375000`；将 C 参考输出改为 `%.1f` 对齐显示（不改 expected/阈值/计算），首次门禁即通过。
 - **run_core_bench**：使用 `compile_native_cached` 冷+热两次记录缓存命中与编译时间；每个 case 分别测 native/C/Python 并校验输出；支持 `--only`、`--repeats`、`--warmup`、`--previous`、`--out`、`--baseline`；输出按 key 排序的确定性 JSON（`keel.m9.corebench.v1`）。
 - **CI 冒烟**：`ci_core1.py --smoke-only` 用 record 构造/字段读取/print_int 的真实 Core-1 程序经 `compile_core`+`run_native` 输出 42，并与参考解释器输出一致，且生成 C 不含 `Python.h`；真正验证 `core1-native` 不依赖 Python 运行时。
-- **计时口径坑**：墙钟包含进程调度等待，高负载下 startup 减法会把 native/Python 同时放大约 0.3s；改用子进程 CPU 时间（`RUSAGE_CHILDREN` user+sys）算比值后稳定为 vs C≈1.0–1.3x、vs Python≈8–111x（几何 21.4x），且不修改任何阈值。
+- **计时口径坑**：墙钟包含进程调度等待，高负载下 startup 减法会把 native/Python 同时放大约 0.3s；改用子进程 CPU 时间（`RUSAGE_CHILDREN` user+sys）算比值后稳定为 vs C≈1.0–1.3x、vs Python≈8–111x（几何 21.4x）；CI macOS 3.14 偶发 0.812 后进一步取 repeats 中最小 CPU 时间（CI repeats=5）并打印逐用例明细，阈值不变。
 - **版本/旧测试**：升级 0.19.0 后只改版本常量断言，不删除 README 历史述求与特性关键字；`RELEASE_v0.19.0.md` 在发布执行完成后回填真实 tag/run/PyPI 状态。
