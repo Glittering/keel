@@ -220,12 +220,16 @@ keel run   .keel-core1/hot.sum_list.core1.py
 
 ## 文档
 
+- [docs/PROJECT_OVERVIEW.md](docs/PROJECT_OVERVIEW.md) —— 项目全景、开发节奏、测试水准、下一阶段建议与交接手册（建议先读）
 - [docs/VISION.md](docs/VISION.md) —— 第一性原理、定位与取舍
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 系统架构、组件、数据对象、运行时序
 - [docs/PLAN.md](docs/PLAN.md) —— 里程碑、范围、验收标准、风险
 - [docs/PLAN_M5.md](docs/PLAN_M5.md) —— M5 三阶段计划（体验收口 / 真加速 / AI 闭环产品化）
-- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D054）
+- [docs/CORE1_SPEC.md](docs/CORE1_SPEC.md) —— Core-1 语法/语义/IR/运行时规范
+- [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D065）
 - [docs/PLAN_M8.md](docs/PLAN_M8.md) —— M8 计划与总目标证据表
+- [docs/PLAN_M9.md](docs/PLAN_M9.md) —— M9 Core-1 有限核心语言与原生编译纵向计划
+- [docs/RELEASE_v0.19.0.md](docs/RELEASE_v0.19.0.md) —— v0.19.0 发布与实机验证记录
 - [docs/RELEASE_v0.18.0.md](docs/RELEASE_v0.18.0.md) —— v0.18.0 发布与实机验证记录
 - `task_plan.md` / `findings.md` / `progress.md` —— 执行工作记忆、实测发现与执行日志
 

@@ -5,6 +5,8 @@
 
 ## 当前目标
 
+**当前状态（2026-12-27）：M9 全部完成并发布 v0.19.0（S1–S8）。** 当前无已立项的进行中阶段；项目全景、开发纪律、测试水准、下一阶段 M10 候选路线与交接清单见 `docs/PROJECT_OVERVIEW.md`。若启动下一阶段：先写 `docs/PLAN_M10.md` 与红测，按测试先行→实现→全量回归→文档/决策→提交推送→CI 六矩阵 success→验收的顺序推进。以下为历史阶段记录：
+
 **M9 进行中（2026-12-26，`docs/PLAN_M9.md`，S1–S8，三阶段 v0.19.0）**：M9-P0 契约与门禁（S1 语法校验 ✅ → S2 类型/形状/别名/效应语义校验）→ M9-P1 原生编译纵向（S3 类型化 IR/参考解释器 → S4 最小 C 后端 → S5 `keel build/run` 接入）→ M9-P2 数据/迁移/发布（S6 record/enum/Result → S7 Agent Core-1 工作流/热函数迁移原型 → S8 语料/基准/CI 六矩阵/v0.19.0 发布）。**S1 已完成**：`docs/CORE1_SPEC.md` + `keel.corelang` 语法门禁 + `keel core check FILE [--json]`（`tests/test_m9_core_spec.py` 6/6，红测 `b073771`，D058/F048）；版本仍 0.18.0。**S2 已完成**：`typecheck.py`/`validate.py` 静态类型/形状/别名/效应检查 + `docs/CORE1_SPEC.md` §4 语义契约/36 诊断码（`tests/test_m9_core_types.py` 5/5 + S1 6/6，红测 `cc9ebef`，D059/F049）。**S3 已完成**：`corelang/ir.py`/`ir_build.py`/`interp.py`/`ir_opt.py` 类型化 CFG IR、参考解释器（7 个确定性运行时错误码）、常量折叠/DCE/保守 LICM；`typecheck.py` 支持带上下文空列表与 `core.type.int_literal_range`（37 语义码）；`tests/test_m9_core_ir.py` 13/13 + S2 5/5 + S1 6/6，红测 `8b960ae`，D060/F050。**下一步：提交实现、推送并验 CI 六矩阵；随后 S4 先写 `tests/test_m9_core_native.py` 红测，再实现最小 C 后端与原生可执行。**
 
 
