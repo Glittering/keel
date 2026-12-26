@@ -37,6 +37,8 @@ class Tok:
             if not tmplist:
                 tmplist.append(k)
             DAG[k] = tmplist
+            if k < 0:
+                del DAG[k]
         return DAG
 
     def calc(self, sentence, DAG, route):
@@ -134,11 +136,12 @@ class LibraryBlockerDiagnosticTests(unittest.TestCase):
         dag = entries["get_DAG"]
         dag_kinds = {b["kind"]: b for b in dag.get("blockers") or []}
         self.assertIn("dict_container", dag_kinds)
-        self.assertIn("string_slice", dag_kinds)
-        self.assertTrue({"BUILD_MAP", "CONTAINS_OP"}.issubset(set(dag_kinds["dict_container"]["ops"])))
-        self.assertIn("BINARY_SLICE", dag_kinds["string_slice"]["ops"])
+        self.assertIn("DELETE_SUBSCR", dag_kinds["dict_container"]["ops"])
+        # S4b moved BUILD_MAP/CONTAINS_OP/BINARY_SLICE into the compiled object
+        # IR; DELETE_SUBSCR remains an explicit blocker in this fixture.
+        self.assertNotIn("string_slice", dag_kinds)
         self.assertIn("字典/成员测试/下标写入", dag["suggestion"]["summary"])
-        self.assertIn("字符串切片", dag["suggestion"]["summary"])
+        self.assertIn("del d[k]", dag["suggestion"]["summary"])
 
         calc = entries["calc"]
         calc_kinds = {b["kind"]: b for b in calc.get("blockers") or []}

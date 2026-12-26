@@ -117,13 +117,28 @@ def describe_args(args: tuple) -> list[dict[str, Any]]:
     return specs
 
 
-def _library_self_spec(instance: Any) -> dict[str, Any] | None:
+def _library_self_spec(instance: Any, code: Any = None) -> dict[str, Any] | None:
     if instance is None:
         return None
     cls = type(instance)
     attrs: dict[str, dict[str, Any]] = {}
-    for attr in ("test_func",):
-        value = getattr(instance, attr, None)
+    attr_types: dict[str, str] = {}
+    names: list[str] = []
+    if code is not None:
+        import dis
+
+        for ins in dis.get_instructions(code):
+            if ins.opname in ("LOAD_ATTR", "LOAD_METHOD") and isinstance(ins.argval, str):
+                names.append(ins.argval)
+    else:
+        names = ["test_func"]
+    for attr in dict.fromkeys(names):
+        if not hasattr(instance, attr):
+            continue
+        try:
+            value = getattr(instance, attr)
+        except Exception:
+            continue
         original = value
         seen: set[int] = set()
         while (
@@ -133,19 +148,23 @@ def _library_self_spec(instance: Any) -> dict[str, Any] | None:
         ):
             seen.add(id(original))
             original = getattr(original, "__wrapped__", None)
-        code = getattr(original, "__code__", None)
-        if code is not None:
+        func_obj = getattr(original, "__func__", original)
+        code_obj = getattr(func_obj, "__code__", None)
+        if code_obj is not None:
             from . import bytecode_trace
 
             attrs[attr] = {
-                "code_sha": bytecode_trace.code_fingerprint(code),
+                "code_sha": bytecode_trace.code_fingerprint(code_obj),
                 "name": getattr(original, "__name__", None),
             }
+        elif type(value) is dict:
+            attr_types[attr] = "dict"
     return {
         "type": "self",
         "class": cls.__name__,
         "module": cls.__module__,
         "attrs": attrs,
+        "attr_types": attr_types,
     }
 
 
@@ -197,7 +216,7 @@ def trace_call(
         "arg_spec": specs,
     }
     if scope == "library" and args:
-        self_spec = _library_self_spec(args[0])
+        self_spec = _library_self_spec(args[0], getattr(fn, "__code__", None))
         if self_spec is not None:
             job["self_spec"] = self_spec
             if specs:
@@ -347,6 +366,7 @@ def _select_job(
     entry_resolved = _resolve(str(entry_abs), workspace)
     profile = record.get("profile") if isinstance(record.get("profile"), dict) else {}
     top = profile.get("top") if isinstance(profile.get("top"), list) else []
+    first_match: dict[str, Any] | None = None
     for row in top:
         if not isinstance(row, dict):
             continue
@@ -364,11 +384,25 @@ def _select_job(
             if is_library:
                 if job_file is None or job_file != row_file:
                     continue
+                self_spec = job.get("self_spec")
+                if not isinstance(self_spec, dict) or not (
+                    self_spec.get("attrs") or self_spec.get("attr_types")
+                ):
+                    continue
             elif not is_entry_row:
                 continue
             lines = {int(job.get("line", -1)), int(trace.get("firstlineno", -2))}
             if job["function"] == row.get("func") and row_line in lines:
-                return job
+                if not trace.get("unsupported_ops"):
+                    loop = trace.get("loop")
+                    if not trace.get("truncated") or (
+                        isinstance(loop, dict) and int(loop.get("iterations") or 0) >= 1
+                    ):
+                        return job
+                if first_match is None:
+                    first_match = job
+    if first_match is not None:
+        return first_match
     # Shared-runner wall-clock noise can push the only user function out of
     # cProfile top-N. A single truncated trace from the entry script still
     # carries an exact reason; surface it instead of masking it as no_hotspot.
@@ -394,13 +428,27 @@ def _arg_spec_issue(arg_spec: list[dict[str, Any]]) -> str | None:
             cls = spec.get("class")
             module = spec.get("module")
             attrs = spec.get("attrs")
+            attr_types = spec.get("attr_types")
             if not isinstance(cls, str) or not cls or not isinstance(module, str) or not module:
                 return f"arg{index}: malformed self spec"
-            if not isinstance(attrs, dict) or "test_func" not in attrs:
-                return f"arg{index}: self spec missing test_func"
-            test_func = attrs.get("test_func")
-            if not isinstance(test_func, dict) or not isinstance(test_func.get("code_sha"), str):
-                return f"arg{index}: malformed self.test_func spec"
+            if attrs is None:
+                attrs = {}
+            if attr_types is None:
+                attr_types = {}
+            if not isinstance(attrs, dict) or not isinstance(attr_types, dict):
+                return f"arg{index}: malformed self spec"
+            if not attrs and not attr_types:
+                return f"arg{index}: self spec missing attrs"
+            for attr_name, attr_spec in attrs.items():
+                if (
+                    not isinstance(attr_name, str)
+                    or not isinstance(attr_spec, dict)
+                    or not isinstance(attr_spec.get("code_sha"), str)
+                ):
+                    return f"arg{index}: malformed self.{attr_name} spec"
+            for attr_name, attr_type in attr_types.items():
+                if not isinstance(attr_name, str) or attr_type not in ("dict",):
+                    return f"arg{index}: malformed self.{attr_name} type spec"
             continue
         if kind in ("list", "tuple"):
             elem = spec.get("elem")
@@ -441,17 +489,48 @@ def cold_optimization(
     platform_info: dict[str, str],
     entry_abs: Path,
 ) -> dict[str, Any]:
-    """Try to specialize the hottest traced user function via bytecode JIT.
+    """Try traced candidate functions in profile order until one compiles.
 
-    Returns `{"attempted": False}` when no traced hotspot applies, otherwise
-    `{"attempted": True, "optimization": <optimization record>}`.
+    A truncated top trace (e.g. jieba's gen_pfdict) can carry no unsupported
+    ops yet still fail IR construction; helpers lower in the profile may be
+    complete but cold. Retrying candidates keeps the hottest compilable
+    function from being masked by an earlier failed candidate.
     """
     if not isinstance(bytecode_traces, list) or not bytecode_traces:
         return {"attempted": False}
-    job = _select_job(record, bytecode_traces, entry_abs)
-    if job is None:
-        return {"attempted": False}
+    remaining = list(bytecode_traces)
+    best_failure: dict[str, Any] | None = None
+    while remaining:
+        job = _select_job(record, remaining, entry_abs)
+        if job is None:
+            break
+        result = _cold_optimization_job(
+            record, job, cache_dir, hardware, platform_info, entry_abs
+        )
+        opt = result.get("optimization") if isinstance(result, dict) else None
+        if (
+            isinstance(result, dict)
+            and result.get("attempted")
+            and isinstance(opt, dict)
+            and opt.get("status") == "prepared"
+        ):
+            return result
+        if best_failure is None and isinstance(result, dict) and result.get("attempted"):
+            best_failure = result
+        remaining = [item for item in remaining if item is not job and item != job]
+    if best_failure is not None:
+        return best_failure
+    return {"attempted": False}
 
+
+def _cold_optimization_job(
+    record: dict[str, Any],
+    job: dict[str, Any],
+    cache_dir: Path,
+    hardware: str,
+    platform_info: dict[str, str],
+    entry_abs: Path,
+) -> dict[str, Any]:
     from . import bytecode_codegen, bytecode_ir, bytecode_passes, cache
 
     function = str(job["function"])

@@ -1816,6 +1816,12 @@ def optimize_ir(
         raise ValueError(f"unsupported IR schema {ir.get('schema')!r}")
     if ir.get("special"):
         return copy.deepcopy(dict(ir)) if "copy" in globals() else dict(ir)
+    var_types = ir.get("vars") if isinstance(ir.get("vars"), Mapping) else {}
+    if any(t in ("dict", "ostr", "pyobj") for t in var_types.values()):
+        # M11-S4b: object-container IR has ownership/refcount semantics that
+        # the scalar/vector passes do not model yet; keep the IR untouched
+        # until dedicated object passes exist.
+        return copy.deepcopy(dict(ir)) if "copy" in globals() else dict(ir)
     if passes is None:
         names = list(PASS_NAMES)
     else:

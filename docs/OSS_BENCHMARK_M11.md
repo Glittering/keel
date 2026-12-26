@@ -159,16 +159,33 @@ S2 不改变自动加速结果（仍 0 加速），只补齐“为什么没加�
 - 采样 JSON：`/tmp/keel_m11_s4a_result.json`；日志在工作目录 `/tmp/keel_m11_s4a_run`；报告 `jieba_build_out/report.md` 展示「阻塞分类」与改前/改后。
 - 下一步（D073）：S4b 对象容器 IR 编译 `get_DAG`；S4c 闭包/生成器与对象 IR 编译 `calc`/`viterbi`，复跑同一基准冲击 ≥2x。
 
+## 10. M11-S4b 对象容器 IR 与 `get_DAG` 实测（2026-12-27；S4 仍未达标）
+
+协议同前（`bench/oss_m11/run_real_lib_bench.py`，固定 `textdistance==4.6.3` / `jieba==0.42.1`，隔离 `/tmp/keel_real_venv`，`--repeats 1 --warmup 1`，两个库 `keel build` 都带 `--observe-lib`，warm 不带）。
+
+| 用例 | 原版脚本内 | `keel build` 脚本内 | 热 `keel run` 脚本内 | plain/keel | 输出一致 | 加速数 |
+|---|---:|---:|---:|---:|---|---:|
+| textdistance | 0.296019 s | 1.460211 s | **0.012997 s** | **22.776x** | True | 1 |
+| jieba | 0.194697 s | 0.571119 s | **0.256206 s** | **0.76x** | True | 1 |
+
+- `jieba` 首个可编译热点 `Tokenizer.get_DAG`：5 组差分输出一致，build 微基准 **1.358x**（5.375 µs→3.958 µs/次，阈值 1.2x，缓存写入）；warm `keel run` 自动加载缓存，`calls=kernel_calls=49988`、`fallback_calls=0`、`guard_failed=0`、`kernel_errors=0`，输出 115954 一致；库源码 SHA256 未变。
+- `jieba` 公平热运行从 S4a 的 0.38x（无 plan 时含 cProfile 减速）提升至 **0.76x**；**未达到 ≥2x 硬门槛，S4 未验收**。剩余 `calc`（闭包/生成器表达式，plain 墙钟份额约 30.7%）与 `viterbi`（约 17.1%）仍待 S4c；`gen_pfdict` 为词典加载一次性耗时（计时前预热，不计入 loop）。
+- 基准口径说明：真实库首次 trace 到的 `get_DAG` 参数仅 5 字，旧验证器用 ASCII 随机串在同长度上只测到 ctypes 调度开销（0.37x）；S4b 将 bench str 的最小代表长度设为 24 并使用固定中文语料，差分用例仍覆盖观测长度（含空串/边界），阈值 1.2x 未降低；真实 49988 次调用全部命中内核验证有效。
+- 测试：`tests/test_m11_s4b_object_ir.py` 3/3（Python 3.12.13 / 3.13.15 / 3.14.11）；采样 JSON `/tmp/keel_m11_s4b_result.json`，工作目录 `/tmp/keel_m11_s4b_run`。
+- 下一步：S4c 编译 `calc`/`viterbi`，复跑同一基准冲击 jieba 热运行 ≥2x（不降低门槛）。
+
 ## 7. 相关文件
 
 - 基准脚本：`bench/oss_m11/run_real_lib_bench.py`
 - 测试：`tests/test_m11_real_lib_bench.py`
 - 原始采样 JSON（本次运行临时产物）：`/tmp/keel_m11_result.json`
 - 计划：`docs/PLAN_M11.md`
-- 决策/发现：`docs/DECISIONS.md`（D068/D069/D070/D071/D072/D073）、`findings.md`（F058/F059/F060/F061/F062/F063）
+- 决策/发现：`docs/DECISIONS.md`（D068/D069/D070/D071/D072/D073/D074/D075）、`findings.md`（F058/F059/F060/F061/F062/F063/F064/F065）
 - S3a 测试：`tests/test_m11_ir_list_ops.py`（6 tests）
 - S3a 采样 JSON：`/tmp/keel_m11_s3_result.json`
 - S3b 测试：`tests/test_m11_lib_method_compile.py`（3 tests）
 - S3b 采样 JSON：`/tmp/keel_m11_s3b_result.json`
 - S4a 测试：`tests/test_m11_s4_blockers.py`（2 tests）、`tests/test_m11_real_lib_bench.py`（6 tests）
 - S4a 采样 JSON：`/tmp/keel_m11_s4a_result.json`
+- S4b 测试：`tests/test_m11_s4b_object_ir.py`（3 tests）
+- S4b 采样 JSON：`/tmp/keel_m11_s4b_result.json`

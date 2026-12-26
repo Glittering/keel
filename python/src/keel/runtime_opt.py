@@ -207,12 +207,25 @@ def _bytecode_guard(fn, args: tuple, plan: dict, fp_cache: dict | None = None):
             ):
                 seen.add(id(original))
                 original = getattr(original, "__wrapped__", None)
-            code = getattr(original, "__code__", None)
+            func_obj = getattr(original, "__func__", original)
+            code = getattr(func_obj, "__code__", None)
             if code is None:
                 return False, f"self.{attr_name} is not a Python callable"
             actual = _code_sha(code)
             if actual != expected_attr.get("code_sha"):
                 return False, f"self.{attr_name} code fingerprint mismatch"
+    attr_types = self_spec.get("attr_types")
+    if isinstance(attr_types, dict):
+        for attr_name, expected_type in attr_types.items():
+            value = getattr(instance, attr_name, None)
+            if expected_type == "dict":
+                if type(value) is not dict:
+                    return False, f"self.{attr_name} is no longer a dict"
+                inst_dict = getattr(instance, "__dict__", None)
+                if not isinstance(inst_dict, dict) or inst_dict.get(attr_name) is not value:
+                    return False, f"self.{attr_name} is not a plain instance dict attribute"
+            else:
+                return False, f"unsupported self attr type guard {expected_type!r}"
     guards = plan.get("global_guards")
     if isinstance(guards, list) and guards:
         globals_ = getattr(fn, "__globals__", None)
@@ -226,6 +239,13 @@ def _bytecode_guard(fn, args: tuple, plan: dict, fp_cache: dict | None = None):
                 return False, "malformed global guard name"
             if guard.get("kind") == "none" and globals_.get(name) is not None:
                 return False, f"library global {name!r} is no longer None"
+            if guard.get("kind") == "builtin":
+                import builtins
+
+                builtin_name = guard.get("builtin")
+                target = getattr(builtins, builtin_name, None) if isinstance(builtin_name, str) else None
+                if target is None or globals_.get(name, target) is not target:
+                    return False, f"library global {name!r} is no longer builtins.{builtin_name}"
     return True, None
 
 

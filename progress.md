@@ -475,3 +475,12 @@
 ### M11-S4a 后 CI 修正（Python 3.14 测试夹具）
 
 - CI run `52022319518`（S3b 兼容修正 `9599c35`）Ubuntu/macOS Python 3.14 失败 `test_m6_trace.test_unsupported_ops_are_reported`（3.14 切片用 `BINARY_OP 26`）；改为 `with_lambda`/`MAKE_FUNCTION` 跨版本夹具，3.12.13/3.13.15/3.14.7 定向 9/9。取消含旧测试的 S4a 排队 run `52023590496`，随修复重新推送验证。D074/F064。
+
+
+### M11-S4b 对象容器 IR 与 `get_DAG` 编译（完成；S4 仍未验收）
+
+- 实现：trace 支持 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE` 与 builtin 反馈；IR 新增 `dict/ostr/self_dict_cache/pyobj` 与 8 个对象 op、self.FREQ 每函数一次绑定并在 self 方法调用后清除；ABI v3 `keel_bc_call_obj` 返回新引用/fallback NULL + owned 清理；库守卫 `attr_types {FREQ: exact dict}` + callable 代码指纹；`cache._valid_arg_spec` 支持只有 attrs 或 attr_types 的 self spec（修复 warm 未加载）；`_select_job` 过滤空 self 伪任务，`cold_optimization` 按 profile 顺序逐个尝试候选直到编译成功（修复 jieba 截断 `gen_pfdict` 遮蔽 `get_DAG`，同时保持 M8 `call_chain` 编译路径）；生成 C 的 self 读取/调用改为 `tp_getattro`/`PyObject_GenericGetAttr` + `PyObject_Vectorcall` 以兼容 c-kernel 白名单；bench str 用最小 24 字中文固定语料（阈值 1.2x 不变，D075）。
+- 测试：`tests/test_m11_s4b_object_ir.py` 3/3（3.12.13/3.13.15/3.14.11：fake `get_DAG` build→warm 端到端含 `cache.load_plans` 重载与 runtime 计数、FREQ 守卫负例、短串基准长度）；定向 M11 13/13；M6 AI c-kernel、M6 IR 字典拒绝、M8 callchain 13/13 全部通过；夹具更新以 `DELETE_SUBSCR` 继续覆盖字典阻塞诊断（未删覆盖项）。
+- 真实基准（macOS arm64 / Python 3.13.15 / `/tmp/keel_real_venv`，1 预热 + 1 重复，1 样本，JSON `/tmp/keel_m11_s4b_result.json`）：textdistance plain 0.296019 s → build 1.460211 s → 热 run **0.012997 s（22.776x）**，输出一致；jieba plain 0.194697 s → build 0.571119 s → 热 run **0.256206 s（0.760x，较 S4a 0.38x 提升）**，输出 115954 一致。`get_DAG` build 5 组差分一致，微基准 **1.358x**（5.375 µs→3.958 µs/次，阈值 1.2x 通过）；warm `calls=kernel_calls=49988 / fallback=0 / guard_failed=0 / kernel_errors=0`。**S4 最终门槛 jieba ≥2x 未达，不宣称 S4 验收通过**。
+- 全量回归：`488 tests` 中 485 通过、2 skipped、1 failure 为既有环境负载敏感性能用例 `test_m7_strings.text_clean`（1.78–1.96x <2.0；干净 HEAD 81500c5 同机复现 1.75x e2e / 1.91x best 失败），判定宿主环境波动，未降阈值；日志 `/tmp/keel_m11_s4b_full.log`。测试过程偏离：原型先于正式红测，补写后在干净 HEAD 确认 1 failure+1 error，记 D075。
+- 文档：PLAN_M11、OSS_BENCHMARK_M11 第 10 节、D075、F065、progress、task_plan、README、skills/keel/SKILL.md。下一步：S4c 闭包/生成器表达式/`max` 归约与对象 IR → 编译 `calc`/`viterbi`，复跑基准冲击 jieba ≥2x。

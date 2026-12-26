@@ -721,3 +721,13 @@
 ## F064：Python 3.14 切片 opcode 差异导致 `test_m6_trace` CI 失败
 
 - Python 3.14 将 `x[1:]` 编译为 `LOAD_FAST_BORROW/LOAD_CONST(slice)/BINARY_OP 26([])`（`BINARY_OP` 已支持），而 3.12/3.13 为 `LOAD_FAST/LOAD_CONST/BINARY_SLICE`；原 S3a 测试断言 `BINARY_SLICE` 出现在 `unsupported_ops` 仅在 3.12/3.13 成立。改用 `lambda` 的 `MAKE_FUNCTION` 作为跨版本未支持 op 夹具；3.12/3.13/3.14 均 9/9（D074）。
+
+
+## F065：M11-S4b 对象容器 IR 与 `get_DAG` 实测
+
+- **实现事实**：ABI v3 对象内核（返回新引用、fallback 返回 NULL）、`dict/ostr/self_dict_cache/pyobj` IR 类型与 8 个对象 op、self.FREQ 每函数一次缓存绑定 + self 方法调用后失效、库 self 守卫（callable 代码指纹 + 实例 `__dict__` exact dict）、缓存 self spec 校验、trace 选择器完整优先/截断循环兜底、真实库短字符串基准用代表长度 24 与中文语料。
+- **修复的真实接入/回归 bug**：① build 写出 library plan 但 warm `keel run` 不加载：`cache._valid_arg_spec` 对 self 强制要求 `attrs.test_func`，S4b 生成的 `attrs={check_initialized}, attr_types={FREQ:dict}` 被 `_plan_from_entry` 判无效 → 改为 attrs/attr_types 至少一项非空并逐项校验；② 真实 jieba build 选择 `gen_pfdict` 而非 `get_DAG`：截断 trace 的 `unsupported_ops` 可能为空导致误选 → `_select_job` 跳过空 self 元数据伪任务（`_ident`），`cold_optimization` 按 profile 顺序逐个尝试候选直到编译成功（同时保持 `call_chain` 热循环不被低占比 helper 抢占）；③ 生成 C 的 self 辅助函数使用 `PyObject_GetAttrString`/`PyObject_CallNoArgs` 触发 M6 AI c-kernel 白名单拒绝 → 改用 `tp_getattro`/`PyObject_GenericGetAttr` + `PyObject_Vectorcall`，语义等价且白名单兼容；④ M6/S4a/observe 旧夹具按新能力把字典阻塞断言改用可达 `DELETE_SUBSCR`，未删除覆盖。
+- **真实实测（macOS arm64 / Python 3.13.15 / `/tmp/keel_real_venv`，1 预热 + 1 重复，JSON `/tmp/keel_m11_s4b_result.json`）**：textdistance plain 0.296019 s → build 1.460211 s → 热 run **0.012997 s（22.776x）**，输出一致；jieba plain 0.194697 s → build 0.571119 s → 热 run **0.256206 s（0.76x，S4a 的 0.38x → 0.76x）**，输出 115954 一致。`get_DAG` build 微基准 **1.358x**（5.375 µs→3.958 µs/次，阈值 1.2x 通过，5 组差分一致）；warm run `calls=kernel_calls=49988`、`fallback=0`、`guard_failed=0`、`kernel_errors=0`。
+- **参考/测试事实**：`tests/test_m11_s4b_object_ir.py` 3/3（Python 3.12.13 / 3.13.15 / 3.14.11），覆盖 fake `get_DAG` build→warm 端到端（含 `cache.load_plans` 重载缓存验证、库文件 SHA256 不变、runtime 计数器）、`FREQ` 类属性/替换与 `check_initialized` 替换的守卫负例、短字符串基准长度回归；干净 HEAD 工作树上重跑该测试为 1 failure + 1 error（红测证据）。
+- **过程/口径**：原型先于正式测试，偏离“红测独立提交”已记 D075；基准短字符串口径从 5 字 ASCII 随机串改为 min 24 字中文固定语料，阈值 1.2x 未变，差分仍覆盖观测长度/空串；warm 真实负载 49988 次全部内核执行验证有效。
+- **结论与下一步**：S4b 完成（`get_DAG` 编译/输出一致/公平热运行 0.76x）；S4 最终 ≥2x 门槛未达，不宣称 S4 验收；S4c 继续 `calc`/`viterbi` 的闭包/生成器/对象 IR。

@@ -862,8 +862,15 @@ def build_ir(
                 f"library method self type mismatch: observed {observed!r}, expected {expected_class!r}"
             )
         attrs = library_method.get("attrs")
-        if not isinstance(attrs, Mapping) or "test_func" not in attrs:
-            raise NotCompilable("library method self specialization requires test_func metadata")
+        attr_types = library_method.get("attr_types")
+        if attrs is None:
+            attrs = {}
+        if attr_types is None:
+            attr_types = {}
+        if not isinstance(attrs, Mapping) or not isinstance(attr_types, Mapping):
+            raise NotCompilable("library method self specialization has malformed attrs metadata")
+        if not attrs and not attr_types:
+            raise NotCompilable("library method self specialization requires attrs metadata")
         var_types[self_name] = "self"
     arg_types = [var_types[name] for name in arg_names]
     container_elems = _container_elems_from_trace(trace)
@@ -876,6 +883,18 @@ def build_ir(
     if not instructions:
         raise NotCompilable("empty code object")
     instructions = _rewrite_inline_comprehensions(instructions)
+    # Locals that receive a string slice must hold a real Python str object
+    # (not an int32 codepoint), because slices can flow into dict keys /
+    # membership tests and other Python object operations.
+    for _idx, _ins in enumerate(instructions):
+        if (
+            _ins.opname == "BINARY_SLICE"
+            and _idx + 1 < len(instructions)
+            and instructions[_idx + 1].opname == "STORE_FAST"
+        ):
+            _target = instructions[_idx + 1].argval
+            if var_types.get(_target) == "str":
+                var_types[_target] = "ostr"
     by_offset = {ins.offset: idx for idx, ins in enumerate(instructions)}
     offsets = [ins.offset for ins in instructions]
     instruction_offsets = set(offsets)
@@ -898,6 +917,7 @@ def build_ir(
 
     counters = {"t": 0, "it": 0, "rg": 0, "en": 0, "zp": 0}
     vars_table: dict[str, str] = dict(var_types)
+    self_dict_cache: dict[tuple[str, str], str] = {}
 
     def new_temp(prefix: str, type_name: str) -> str:
         if prefix not in counters:
@@ -906,6 +926,12 @@ def build_ir(
         counters[prefix] += 1
         vars_table[name] = type_name
         return name
+
+    def self_dict_cache_var(receiver: str, attr: str) -> str:
+        key = (receiver, attr)
+        if key not in self_dict_cache:
+            self_dict_cache[key] = new_temp("sd", "self_dict_cache")
+        return self_dict_cache[key]
 
     def _simple_operand(item: Mapping[str, Any], offset: int) -> Any:
         if (
@@ -1145,15 +1171,35 @@ def build_ir(
             if isinstance(vtype, str) and vtype.startswith("record<"):
                 tname = vtype
             elif vtype == "char":
+                if var_types.get(name) == "ostr":
+                    var_types[name] = "ostr"
+                    vars_table[name] = "ostr"
+                    instrs_out.append(
+                        {
+                            "op": "char_to_str",
+                            "dst": name,
+                            "src": operand(value, offset),
+                            "type": "ostr",
+                        }
+                    )
+                    return
                 tname = "char"
+            elif vtype == "ostr":
+                tname = "ostr"
+            elif vtype == "dict":
+                if "name" not in value:
+                    raise NotCompilable(
+                        f"unsupported dict store to local {name!r} at offset {offset}"
+                    )
+                tname = "dict"
             elif vtype == "none":
                 tname = var_types.get(name)
-                if tname != "intvec":
+                if tname not in ("intvec", "dict", "ostr"):
                     raise NotCompilable(
                         f"unsupported local type {vtype!r} for {name!r} at offset {offset}"
                     )
             else:
-                if vtype == "str" or vtype == "dict":
+                if vtype == "str":
                     raise NotCompilable(
                         f"unsupported local type {vtype!r} for {name!r} at offset {offset}"
                     )
@@ -1250,6 +1296,17 @@ def build_ir(
                         if guard not in global_guards:
                             global_guards.append(guard)
                         stack.append({"const": None, "type": "none"})
+                    elif (
+                        isinstance(feedback, Mapping)
+                        and feedback.get("name") == name
+                        and isinstance(feedback.get("builtin"), str)
+                        and feedback.get("builtin") in ALLOWED_GLOBALS
+                    ):
+                        builtin_name = feedback["builtin"]
+                        guard = {"name": name, "kind": "builtin", "builtin": builtin_name}
+                        if guard not in global_guards:
+                            global_guards.append(guard)
+                        stack.append({"builtin": builtin_name, "type": "builtin"})
                     else:
                         raise NotCompilable(
                             f"unsupported global {name!r} at offset {offset}"
@@ -1262,6 +1319,37 @@ def build_ir(
                     )
                 args = [pop(offset) for _ in range(nargs)][::-1]
                 target = pop(offset)
+                if target.get("type") == "self_method":
+                    attr = target.get("attr")
+                    if nargs != 0:
+                        raise NotCompilable(
+                            f"unsupported self.{attr} call shape at offset {offset}"
+                        )
+                    if (
+                        attr not in (attrs or {})
+                        or target.get("receiver") != arg_names[0]
+                    ):
+                        raise NotCompilable(
+                            f"unsupported self method {attr!r} at offset {offset}"
+                        )
+                    if not (
+                        idx + 1 < len(instructions)
+                        and instructions[idx + 1].opname == "POP_TOP"
+                    ):
+                        raise NotCompilable(
+                            f"self.{attr} result must be discarded at offset {offset}"
+                        )
+                    instrs_out.append(
+                        {
+                            "op": "call_self_method",
+                            "receiver": target.get("receiver"),
+                            "attr": attr,
+                            "type": "none",
+                        }
+                    )
+                    stack.append({"const": None, "type": "none"})
+                    idx += 1
+                    continue
                 if target.get("type") == "bound_callable":
                     if target.get("attr") != "test_func" or nargs != 2:
                         raise NotCompilable(
@@ -1615,6 +1703,62 @@ def build_ir(
                 index = pop(offset)
                 container = pop(offset)
                 _lower_subscr(instrs_out, stack, container, index, offset, container_elems, new_temp, container_layouts)
+            elif op == "BINARY_SLICE":
+                slice_stop = pop(offset)
+                slice_start = pop(offset)
+                slice_container = pop(offset)
+                ctype = slice_container.get("type")
+                if ctype not in ("str", "ostr"):
+                    raise NotCompilable(
+                        f"BINARY_SLICE requires str container at offset {offset}: {ctype!r}"
+                    )
+                if slice_start.get("type") not in ("int", "bool") or slice_stop.get("type") not in ("int", "bool"):
+                    raise NotCompilable(
+                        f"BINARY_SLICE bounds must be int at offset {offset}: "
+                        f"{slice_start.get('type')!r}, {slice_stop.get('type')!r}"
+                    )
+                if "values" in slice_container or "builtin" in slice_container:
+                    raise NotCompilable(f"unsupported BINARY_SLICE container at offset {offset}")
+                dst = new_temp("t", "ostr")
+                instrs_out.append(
+                    {
+                        "op": "str_slice",
+                        "dst": dst,
+                        "src": operand(slice_container, offset),
+                        "start": operand(slice_start, offset),
+                        "stop": operand(slice_stop, offset),
+                        "type": "ostr",
+                    }
+                )
+                stack.append({"name": dst, "type": "ostr"})
+            elif op == "CONTAINS_OP":
+                right = pop(offset)
+                left = pop(offset)
+                invert = bool(ins.arg) if isinstance(ins.arg, int) else (ins.argrepr.strip() == "not in")
+                rtype = right.get("type")
+                ltype = left.get("type")
+                if rtype in ("self_dict", "dict") and "name" in right:
+                    if ltype not in ("ostr", "str", "int", "bool"):
+                        raise NotCompilable(
+                            f"dict membership key unsupported at offset {offset}: {ltype!r}"
+                        )
+                    dst = new_temp("t", "bool")
+                    instrs_out.append(
+                        {
+                            "op": "dict_contains",
+                            "dst": dst,
+                            "container": right.get("name"),
+                            "key": operand(left, offset),
+                            "key_type": ltype,
+                            "invert": invert,
+                            "type": "bool",
+                        }
+                    )
+                    stack.append({"name": dst, "type": "bool"})
+                else:
+                    raise NotCompilable(
+                        f"unsupported CONTAINS_OP container at offset {offset}: {rtype!r}"
+                    )
             elif op == "BINARY_OP":
                 kind = BINARY_KINDS.get(ins.argrepr)
                 if kind is None:
@@ -1749,7 +1893,12 @@ def build_ir(
                         )
                     rtype = "float" if value["type"] == "float" else "int"
                 else:
-                    if value["type"] not in NUMERIC_TYPES:
+                    if value["type"] not in NUMERIC_TYPES and value["type"] not in (
+                        "intvec",
+                        "pyobj",
+                        "ostr",
+                        "dict",
+                    ):
                         raise NotCompilable(
                             f"non-numeric unary {kind} at offset {offset}: {value['type']}"
                         )
@@ -1966,6 +2115,21 @@ def build_ir(
                 else:
                     raise NotCompilable(f"FOR_ITER on non-iterator at offset {offset}")
                 break
+            elif op == "BUILD_MAP":
+                count = ins.arg if isinstance(ins.arg, int) else ins.argval
+                if count != 0:
+                    raise NotCompilable(
+                        f"only empty dict literal is supported at offset {offset}: size={count!r}"
+                    )
+                dst = new_temp("t", "dict")
+                instrs_out.append(
+                    {
+                        "op": "dict_new",
+                        "dst": dst,
+                        "type": "dict",
+                    }
+                )
+                stack.append({"name": dst, "type": "dict"})
             elif op == "BUILD_LIST":
                 count = ins.arg if isinstance(ins.arg, int) else ins.argval
                 if not isinstance(count, int) or count < 0 or count > 8:
@@ -1992,6 +2156,34 @@ def build_ir(
                 index = pop(offset)
                 container = pop(offset)
                 value = pop(offset)
+                if container.get("type") == "dict" and "name" in container:
+                    itype = index.get("type")
+                    vtype = value.get("type")
+                    if itype not in ("int", "bool", "ostr", "str"):
+                        raise NotCompilable(
+                            f"dict store key must be int/str at offset {offset}: {itype!r}"
+                        )
+                    if vtype not in ("intvec", "ostr", "str", "int", "bool"):
+                        raise NotCompilable(
+                            f"unsupported dict store value at offset {offset}: {vtype!r}"
+                        )
+                    if "values" in index or "values" in value or "builtin" in value:
+                        raise NotCompilable(f"unsupported dict store operand at offset {offset}")
+                    if vtype == "intvec" and "name" not in value:
+                        raise NotCompilable(f"dict store intvec requires local at offset {offset}")
+                    instrs_out.append(
+                        {
+                            "op": "dict_set",
+                            "container": container["name"],
+                            "key": operand(index, offset),
+                            "key_type": itype,
+                            "value": operand(value, offset),
+                            "value_type": vtype,
+                            "type": "none",
+                        }
+                    )
+                    idx += 1
+                    continue
                 if container.get("type") != "intvec" or "name" not in container:
                     raise NotCompilable(
                         f"STORE_SUBSCR requires numeric local list at offset {offset}: {container.get('type')!r}"
@@ -2082,6 +2274,20 @@ def build_ir(
                     and "name" not in cond
                     and cond.get("type") in ("none", "bool", "int", "float")
                 )
+                if not const_cond and cond.get("type") in ("intvec", "pyobj", "ostr", "dict"):
+                    if "values" in cond or "builtin" in cond:
+                        raise NotCompilable(f"unsupported branch operand at offset {offset}")
+                    dst = new_temp("t", "bool")
+                    instrs_out.append(
+                        {
+                            "op": "unary",
+                            "dst": dst,
+                            "kind": "bool",
+                            "src": operand(cond, offset),
+                            "type": "bool",
+                        }
+                    )
+                    cond = {"name": dst, "type": "bool"}
                 if not const_cond and cond.get("type") not in ("bool", "int", "float"):
                     raise NotCompilable(
                         f"non-numeric branch condition at offset {offset}: {cond.get('type')}"
@@ -2133,9 +2339,13 @@ def build_ir(
                         raise NotCompilable(
                             f"unsupported return value at offset {offset}"
                         )
-                    if value["type"] not in NUMERIC_TYPES:
+                    if value["type"] not in NUMERIC_TYPES and value["type"] not in ("dict", "ostr"):
                         raise NotCompilable(
                             f"unsupported return type {value['type']!r} at offset {offset}"
+                        )
+                    if value["type"] in ("dict", "ostr") and "name" not in value:
+                        raise NotCompilable(
+                            f"object return requires a local at offset {offset}"
                         )
                     term = {
                         "op": "return",
@@ -2174,22 +2384,51 @@ def build_ir(
                     continue
                 if stack and stack[-1].get("type") == "self":
                     receiver = pop(offset)
-                    if (
-                        library_method is None
-                        or attr_name != "test_func"
-                        or receiver.get("name") != arg_names[0]
-                    ):
+                    if library_method is None or receiver.get("name") != arg_names[0]:
                         raise NotCompilable(
                             f"unsupported self attribute {attr_name!r} at offset {offset}"
                         )
-                    stack.append(
-                        {
-                            "type": "bound_callable",
-                            "receiver": receiver.get("name"),
-                            "attr": attr_name,
-                            "method": attr_name,
-                        }
-                    )
+                    if attr_name == "test_func" and attr_name in (attrs or {}):
+                        stack.append(
+                            {
+                                "type": "bound_callable",
+                                "receiver": receiver.get("name"),
+                                "attr": attr_name,
+                                "method": attr_name,
+                            }
+                        )
+                    elif attr_name in (attrs or {}):
+                        stack.append(
+                            {
+                                "type": "self_method",
+                                "receiver": receiver.get("name"),
+                                "attr": attr_name,
+                                "method": attr_name,
+                            }
+                        )
+                    elif (attr_types or {}).get(attr_name) == "dict":
+                        cvar = self_dict_cache_var(receiver.get("name"), attr_name)
+                        instrs_out.append(
+                            {
+                                "op": "self_dict_bind",
+                                "dst": cvar,
+                                "receiver": receiver.get("name"),
+                                "attr": attr_name,
+                                "type": "self_dict_cache",
+                            }
+                        )
+                        stack.append(
+                            {
+                                "type": "self_dict",
+                                "receiver": receiver.get("name"),
+                                "attr": attr_name,
+                                "name": cvar,
+                            }
+                        )
+                    else:
+                        raise NotCompilable(
+                            f"unsupported self attribute {attr_name!r} at offset {offset}"
+                        )
                     idx += 1
                     continue
                 raise NotCompilable(f"unsupported opcode {op} at offset {offset}")
@@ -2287,6 +2526,28 @@ def _lower_subscr(
         stack.append({"name": dst, "type": ftype})
         return
 
+    if ctype in ("dict", "self_dict"):
+        key_type = index.get("type")
+        if key_type not in ("ostr", "str", "int", "bool"):
+            raise NotCompilable(
+                f"dict subscript key must be str/int at offset {offset}: {key_type!r}"
+            )
+        if "values" in index or "builtin" in index:
+            raise NotCompilable(f"unsupported dict subscript key at offset {offset}")
+        if "name" not in container:
+            raise NotCompilable(f"dict subscript requires a dict local at offset {offset}")
+        dst = new_temp("t", "pyobj")
+        instr: dict[str, Any] = {
+            "op": "dict_get",
+            "dst": dst,
+            "container": container["name"],
+            "key": _operand(index),
+            "key_type": key_type,
+            "type": "pyobj",
+        }
+        instrs_out.append(instr)
+        stack.append({"name": dst, "type": "pyobj"})
+        return
     if "values" in container or "builtin" in container or "name" not in container:
         raise NotCompilable(f"subscript requires a list/tuple/str variable at offset {offset}")
     if container.get("type") == "intvec":

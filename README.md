@@ -293,13 +293,13 @@ keel run app.py --out .keel-out --observe-lib jieba --observe-lib /path/to/pkg/_
 
 - `--observe-lib MODULE_OR_FILE` 可重复；仅在显式传入时启用，默认关闭；会带来观测开销，不影响正常语义。
 - 运行记录 `runs.jsonl` 写 `library_observation`（targets/wrapped/errors），`bytecode_traces.json` 包含库函数 trace 作业。
-- 默认不承诺任意第三方库自动加速；M11-S3b 起，对显式 `--observe-lib` 观测到的库类方法（如 `textdistance.Levenshtein._cycled`）可在只读验证后编译并在热 `keel run` 命中缓存内核：实测 textdistance 热运行 **22.48x**（构建时传 `--observe-lib textdistance`，之后 `keel run app.py` 自动启用）；M11-S4a 起库热点未加速时报告会给出结构化「阻塞分类」与改写示例（如生成器表达式→显式 for 循环）。`jieba` 仍为 0 加速（0.38x，M11-S4b/S4c 继续）。实测数据与阻塞清单见 [docs/OSS_BENCHMARK_M11.md](docs/OSS_BENCHMARK_M11.md)，计划见 [docs/PLAN_M11.md](docs/PLAN_M11.md)。
+- 默认不承诺任意第三方库自动加速；M11-S3b 起，对显式 `--observe-lib` 观测到的库类方法（如 `textdistance.Levenshtein._cycled`）可在只读验证后编译并在热 `keel run` 命中缓存内核：实测 textdistance 热运行 **22.48x**（构建时传 `--observe-lib textdistance`，之后 `keel run app.py` 自动启用）；M11-S4a 起库热点未加速时报告会给出结构化「阻塞分类」与改写示例（如生成器表达式→显式 for 循环）。`jieba` 的 `Tokenizer.get_DAG` 已在 M11-S4b 编译（微基准 1.36x，热运行全部 49988 次命中内核、0 回退），整库公平热运行从 0.38x 提升到 0.76x；仍低于 ≥2x 目标，M11-S4c 继续处理 `calc`/`viterbi` 的闭包与生成器 IR。实测数据与阻塞清单见 [docs/OSS_BENCHMARK_M11.md](docs/OSS_BENCHMARK_M11.md)，计划见 [docs/PLAN_M11.md](docs/PLAN_M11.md)。
 
 ## 数值列表字节码 IR（M11-S3a）
 
 - 字节码 IR 新增局部数值列表 `intvec`：`BUILD_LIST` / 重复 / 拼接 / 下标读写 / `append` / `len`，以及 `min`、`int`、双参 `range`；字符串列表等非数值列表仍拒绝编译并安全回退。
 - 入口脚本上的 Levenshtein DP 实测：`keel build` 内核微基准 **12.41x**（1.1795 ms → 0.095042 ms），热 `keel run` 整脚本约 7.6x；测试见 `tests/test_m11_ir_list_ops.py`。
-- S3b 已补齐库类方法 `self`/`self.test_func` 特化、库全局 `None` 反馈与守卫、跨模块差分验证和 warm 自动库观测；真实 `textdistance` 热运行 **22.76x**（构建需 `--observe-lib textdistance`，warm 自动派生），`jieba` 仍 0 加速（归 M11-S4），详见 `docs/PLAN_M11.md`、D071、F061。
+- S3b 已补齐库类方法 `self`/`self.test_func` 特化、库全局 `None` 反馈与守卫、跨模块差分验证和 warm 自动库观测；真实 `textdistance` 热运行 **22.76x**（构建需 `--observe-lib textdistance`，warm 自动派生）；S4b 起 `jieba.Tokenizer.get_DAG` 可编译（build 1.36x 通过 1.2x 阈值，warm 49988/49988 命中内核），整库公平热运行 0.76x，仍未达 M11-S4 ≥2x 门槛，继续 S4c 覆盖 `calc`/`viterbi`；详见 `docs/PLAN_M11.md`、D071/D075、F061/F065。
 
 ## License
 

@@ -35,6 +35,15 @@ def _timed_ms(callable_obj) -> float:
 
 
 def _same_output(python_value, kernel_value) -> bool:
+    if isinstance(python_value, dict) or isinstance(kernel_value, dict):
+        if not isinstance(python_value, dict) or not isinstance(kernel_value, dict):
+            return False
+        if set(python_value.keys()) != set(kernel_value.keys()):
+            return False
+        return all(
+            _same_output(python_value[key], kernel_value[key])
+            for key in python_value
+        )
     if isinstance(python_value, (tuple, list)) or isinstance(kernel_value, (tuple, list)):
         if not isinstance(python_value, (tuple, list)) or not isinstance(kernel_value, (tuple, list)):
             return False

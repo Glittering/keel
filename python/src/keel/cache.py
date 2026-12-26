@@ -144,11 +144,25 @@ def _valid_arg_spec(value: Any) -> bool:
             if not isinstance(spec.get("module"), str) or not spec.get("module"):
                 return False
             attrs = spec.get("attrs")
-            if not isinstance(attrs, dict):
+            attr_types = spec.get("attr_types")
+            if attrs is None:
+                attrs = {}
+            if attr_types is None:
+                attr_types = {}
+            if not isinstance(attrs, dict) or not isinstance(attr_types, dict):
                 return False
-            test_func = attrs.get("test_func")
-            if not isinstance(test_func, dict) or not isinstance(test_func.get("code_sha"), str):
+            if not attrs and not attr_types:
                 return False
+            for attr_name, attr_spec in attrs.items():
+                if (
+                    not isinstance(attr_name, str)
+                    or not isinstance(attr_spec, dict)
+                    or not isinstance(attr_spec.get("code_sha"), str)
+                ):
+                    return False
+            for attr_name, attr_type in attr_types.items():
+                if not isinstance(attr_name, str) or attr_type not in ("dict",):
+                    return False
             continue
         if kind == "str":
             length = spec.get("len")

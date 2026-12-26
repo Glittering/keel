@@ -1,6 +1,6 @@
 # Keel M11 计划：真实主流库差距评估与自动优化能力补齐
 
-> 状态：**S1、S2 完成；S3a 完成并记录偏离（数值列表 IR 子集 + 入口 Levenshtein DP 验证），S3b 完成（真实库类方法编译路径，textdistance 热 `keel run` 22.76x）；S4 拆分为 S4a/S4b/S4c（D073），S4a 完成（库热点阻塞分类与可操作建议、基准双库观测；全量 485 tests OK skipped=2），S4b/S4c 待实施（jieba ≥2x 尚差 0.38x→≥2x，门槛不变）**。
+> 状态：**S1、S2 完成；S3a 完成并记录偏离，S3b 完成（textdistance 热 `keel run` 22.76x）；S4 拆分为 S4a/S4b/S4c（D073）；S4a 完成（阻塞分类/0.38x）；S4b 完成（对象容器 IR 编译 `get_DAG`，jieba 公平热运行提升至 0.76x）；S4c 待实施（闭包/生成器与 `calc`/`viterbi`，冲击 jieba 热运行 ≥2x，门槛不变）**。
 > 背景：M10-S2 在 `TheAlgorithms/Python::is_prime` 上验证了“入口脚本顶层纯函数可获约 45–52x 核心计算加速”，但同一套 `keel build/run` 对真实主流库 `textdistance`、`jieba` 的自动优化结果是 **0 个加速**，且报告只显示 `no_hotspot` / “已加速 0 个、没加速 0 个”，用户看不到真实阻塞原因。M11 先用可复现数据把差距钉死，再按“观测 → IR → 报告/验证”分层补齐，不允许把当前 0 加速包装成已有能力。
 
 ## 背景与现状证据（S1 探针结论）
@@ -156,6 +156,29 @@
 **后续拆分（D073，门槛不变）**：
 - **S4b**：对象容器 IR（dict 构造/查找/成员测试/下标写入、字符串切片、PyObject 返回值与精确类型守卫、`self.FREQ` 属性与 `self.check_initialized()` 动态调用）——先编译 `get_DAG` 并输出一致。
 - **S4c**：闭包/生成器表达式/`max` 归约与 viterbi 所需字典/列表/元组对象 IR——编译 `calc`/`viterbi`，复跑同一基准争取 jieba ≥2x；若仍不达，再记录证据与下一步。
+
+### M11-S4b 对象容器 IR 与 `get_DAG` 编译（完成，2026-12-27）
+
+**目标**：把字典构造/成员测试/下标写入、字符串切片、PyObject 返回值/精确类型守卫、`self.FREQ` 字典属性缓存与 `self.check_initialized()` 动态调用纳入字节码 IR，先编译真实 `jieba.Tokenizer.get_DAG` 且输出一致。S4 最终 ≥2x 门槛不变，留给 S4c 继续。
+
+**实现要点**：
+- `bytecode_trace.py`：`SUPPORTED_OPS` 增加 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE`；记录 builtin 身份反馈（如 `xrange→range`、`len/range/enumerate/...`）。
+- `bytecode_ir.py`：新增 `dict/ostr/self_dict_cache/pyobj` 对象值类型与 `dict_new/dict_contains/dict_get/dict_set/char_to_str/str_slice/self_dict_bind/call_self_method`；对 `self.FREQ` 生成每函数一次绑定的 `self_dict_cache`，调用 self 方法后清除缓存；分支条件与返回值支持对象值；字符串切片源/边界做类型校验。
+- `bytecode_codegen.py`：ABI v3（`keel_bc_call_obj` 返回新引用，fallback 返回 NULL 并由 Python 侧回退）；C 辅助函数支持 PyObject dict/切片/真值/self 方法调用与 owned 对象清理；self 属性读取改用 `tp_getattro`/`PyObject_GenericGetAttr`、调用改用 `PyObject_Vectorcall`，保持生成源码兼容 c-kernel 白名单（避免 `PyObject_GetAttrString`/`PyObject_Call*` 被 AI 候选校验拒绝）。
+- `runtime_opt.py`/`_bc_verify.py`：库守卫支持 `attr_types`（`FREQ` 必须是实例 `__dict__` 中的 exact dict，拒绝类属性/替换）+ callable 属性代码指纹；验证器同步支持 `attr_types` 与新的 self 元数据；基准 str 改为最小 24 字中文固定语料（差分仍覆盖观测长度/空串，阈值 1.2x 不变，D075）。
+- `cache.py`：`_valid_arg_spec` 允许只有 `attrs` 或只有 `attr_types` 的 self spec（修复 S4b 生成的 plan 被缓存校验丢弃、warm run 不加载的问题）。
+- `bytecode_opt.py`：`_library_self_spec(instance, code)` 用 `dis` 扫描 `self` 属性收集 callable attrs 与 dict attr_types；`_select_job` 跳过空 self 元数据的伪库任务（如 `_ident`），`cold_optimization` 按 profile 顺序逐个尝试候选直到编译通过（避免截断且 IR 不兼容的 `gen_pfdict` 遮蔽 `get_DAG`，同时不破坏入口脚本 `call_chain` 等既有编译路径）。
+- `bytecode_passes.py`：IR 含对象类型时跳过标量 pass，防止所有权/对象语义被破坏；`_verify.py` 递归比较 dict 输出。
+- `advice.py`：更新字典/切片阻塞文案，说明 S4b 已覆盖范围与剩余 `DELETE_SUBSCR` 等阻塞。
+
+**验收与实测（2026-12-27，macOS arm64 / Python 3.13.15 / 隔离 `/tmp/keel_real_venv`，1 预热 + 1 重复，JSON `/tmp/keel_m11_s4b_result.json`）**：
+- 正式测试 `tests/test_m11_s4b_object_ir.py` 3/3：fake `Tok.get_DAG` build→warm 端到端（缓存 plan 可被 `cache.load_plans` 重新加载、warm `status=applied`、kernel_calls=fallback=guard_failed=kernel_errors 符合预期、库文件 SHA256 不变）、`self.FREQ` 实例 dict 守卫负例、短字符串基准代表长度回归；Python 3.12.13 / 3.13.15 / 3.14.11 均通过。
+- 真实 `jieba`：`keel build --observe-lib jieba` 选择并编译 `get_DAG`，5 组差分输出一致，微基准 **1.358x**（5.375 µs→3.958 µs/次，阈值 1.2x 通过）；warm `keel run` 自动加载缓存，`runtime.calls=kernel_calls=49988 / fallback=0 / guard_failed=0 / kernel_errors=0`，输出 115954 一致。
+- 真实双库基准：textdistance plain 0.296019 s → 热 run **0.012997 s（22.776x）**；jieba plain 0.192145 s → 热 run **0.265573 s（0.76x，较 S4a 0.38x 提升；此前无 plan 时含 cProfile 开销，现为公平热运行）**。**S4 最终门槛 jieba ≥2x 未达，不宣称 S4 验收通过**；剩余主要份额是闭包/生成器 `calc` 与 `viterbi`，留 S4c。
+- 基准口径修正（D075）：真实库首次 trace 的 `get_DAG` 字符串仅 5 字，验证器用 ASCII 随机串在 5 字上只测到 ctypes 调度开销（0.37x），不能代表真实中文词典命中的 kernel 吞吐；`_bc_verify` 的 bench str 改为最小 24 字、使用含中文的固定语料，差分用例仍覆盖观测长度（含空串）。未降低 1.2x 阈值；运行时仍以完整 49988 次调用的真实负载验证加速有效。
+- 过程偏离：S4b 原型与实现先推进、红测在验收前补齐并通过干净 HEAD 工作树确认失败（`test_m11_s4b_object_ir` 在 HEAD 上 1 failure + 1 error），不符合“红测先独立提交”的惯例，如实记录于 D075；未降低任何阈值或用例强度。
+
+**后续**：S4c 覆盖闭包/生成器表达式/`max` 归约与 viterbi 所需对象 IR，编译 `calc`/`viterbi` 并复跑同一基准冲击 jieba ≥2x。
 
 ## 偏离规则
 

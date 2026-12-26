@@ -114,7 +114,11 @@ def _scalar_for_case(spec: dict, case_index: int):
     return values[case_index % len(values)]
 
 
-_BENCH_STR_PATTERN = "alpha beta gamma delta epsilon 0123456789\t\n"
+_BENCH_STR_PATTERN = "今天天气很好我们一起去公园散步看到很多花和树人工智能软件性能优化"
+# Tiny traced strings (e.g. 5-char tokens from a library's first call) are
+# dominated by ctypes dispatch rather than kernel throughput; benchmark on a
+# representative length while differential cases still cover the observed one.
+_BENCH_MIN_STR_LEN = 24
 
 
 def _gen_str(length: int, case_index: int, *, bench: bool) -> str:
@@ -147,7 +151,12 @@ def _make_args(arg_spec: list[dict], case_index: int, seed: int, *, bench: bool 
         if kind == "str":
             observed_len = int(spec.get("len", 0))
             if bench:
-                args.append(_gen_str(observed_len, case_index, bench=True))
+                bench_len = (
+                    observed_len
+                    if observed_len == 0
+                    else max(observed_len, _BENCH_MIN_STR_LEN)
+                )
+                args.append(_gen_str(bench_len, case_index, bench=True))
             else:
                 args.append(_gen_str(observed_len, case_index, bench=False))
             continue
@@ -265,7 +274,8 @@ def _load_library_callable(config: dict):
             ):
                 seen.add(id(original))
                 original = getattr(original, "__wrapped__", None)
-            code = getattr(original, "__code__", None)
+            func_obj = getattr(original, "__func__", original)
+            code = getattr(func_obj, "__code__", None)
             if code is None:
                 return None, None, None, f"self.{attr_name} is not a Python callable"
             got = code_fingerprint(code)
@@ -273,6 +283,16 @@ def _load_library_callable(config: dict):
                 return None, None, None, (
                     f"self.{attr_name} code fingerprint mismatch: {got} != {expected.get('code_sha')}"
                 )
+    attr_types = self_spec.get("attr_types")
+    if isinstance(attr_types, dict):
+        for attr_name, expected_type in attr_types.items():
+            value = getattr(instance, attr_name, None)
+            if expected_type == "dict":
+                if type(value) is not dict:
+                    return None, None, None, f"self.{attr_name} is no longer a dict"
+                inst_dict = getattr(instance, "__dict__", None)
+                if not isinstance(inst_dict, dict) or inst_dict.get(attr_name) is not value:
+                    return None, None, None, f"self.{attr_name} is not a plain instance dict attribute"
     guards = config.get("global_guards") if isinstance(config.get("global_guards"), list) else []
     globals_ = getattr(fn, "__globals__", {})
     for guard in guards:
@@ -284,6 +304,13 @@ def _load_library_callable(config: dict):
         if guard.get("kind") == "none" and isinstance(globals_, dict):
             if globals_.get(name) is not None:
                 return None, None, None, f"library global {name!r} is no longer None"
+        if guard.get("kind") == "builtin":
+            import builtins
+
+            builtin_name = guard.get("builtin")
+            target = getattr(builtins, builtin_name, None) if isinstance(builtin_name, str) else None
+            if target is None or globals_.get(name, target) is not target:
+                return None, None, None, f"library global {name!r} is no longer builtins.{builtin_name}"
     try:
         bound = getattr(instance, function)
     except Exception as exc:

@@ -45,6 +45,8 @@ def with_dict(xs):
     d = {}
     for x in xs:
         d[x] = x
+        if x < 0:
+            del d[x]
     return len(d)
 
 
@@ -190,11 +192,13 @@ class IRTests(unittest.TestCase):
         self.assertIn("LOAD_ATTR", str(ctx.exception))
 
     def test_dict_ops_are_rejected(self):
-        trace = trace_function(with_dict, ([1, 2],))
+        # S4b supports BUILD_MAP/CONTAINS_OP/STORE_SUBSCR in the object IR;
+        # DELETE_SUBSCR (and dict len) remain explicit non-compilable ops.
+        trace = trace_function(with_dict, ([1, -2],))
         with self.assertRaises(NotCompilable) as ctx:
             build_ir(with_dict, trace=trace)
         text = str(ctx.exception)
-        self.assertTrue("BUILD_MAP" in text or "STORE_SUBSCR" in text, text)
+        self.assertIn("DELETE_SUBSCR", text, text)
 
     def test_early_return_const_terminator(self):
         ir = _ir(has_negative, [1.0, -2.0])

@@ -148,3 +148,11 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - **S4a 完成**：库热点阻塞分类（`advice.classify_library_blockers` 7 类）+ 可操作建议（含 `max(生成器)`→显式 for 改写示例）+ 报告「阻塞分类」+ 基准双库 `--observe-lib`/summary；测试 8/8 先红后绿；关联 46/46、全量 485 tests OK (skipped=2)；实测 textdistance 22.478x，jieba 0.38x（仍 0 加速，输出一致；无 plan 时 warm 脚本计时含 cProfile 减速，S4b/S4c 落盘 plan 后测公平热运行）。过程偏离：红测未单独提交（D073）。S4 原 ≥2x 门槛不降低，S4 整体未验收。
 - **下一步 S4b**：对象容器 IR（dict 构造/查找/成员测试/下标写入、字符串切片、PyObject 返回值/精确类型守卫、`self.FREQ` 与 `self.check_initialized()`）→ 编译 `get_DAG` 输出一致。
 - **再下一步 S4c**：闭包/生成器表达式/`max` 归约 + 字典/列表/元组对象 IR → 编译 `calc`/`viterbi`，复跑基准冲击 jieba ≥2x。
+
+
+### M11-S4b 完成（2026-12-27）
+
+- 对象容器 IR：局部 dict（构造/成员测试/下标读写）、字符串切片、PyObject 返回值/精确守卫、`self.FREQ` 实例 dict 缓存 + `self.check_initialized()` 自调用；ABI v3；`get_DAG` 真实编译并 5 组输出一致，build 微基准 1.358x；warm jieba 公平热运行 0.760x（49988/49988 内核调用、0 fallback），textdistance 22.776x。
+- 关键修复：缓存校验支持 attrs/attr_types self spec（warm 加载）；候选按 profile 重试（`gen_pfdict` 失败后落到 `get_DAG`，同时 M8 `call_chain` 保持内联编译）；生成 C 辅助函数白名单兼容（M6 AI c-kernel 通过）；旧夹具字典阻塞改为 `DELETE_SUBSCR` 保留诊断覆盖。
+- 验证：`test_m11_s4b_object_ir` 3/3（3.12/3.13/3.14）；定向 M11 13/13；M6 AI、M6 IR、M8 callchain 通过；全量 488 tests 中 485 通过 + 2 skipped，1 项为既有环境敏感 `test_m7_strings.text_clean`（HEAD 同机亦失败 1.75x），阈值不降低。
+- 状态：**S4b 完成；S4 最终 ≥2x 门槛未达，不验收**。下一步 S4c：闭包/生成器表达式/`max` 归约 + viterbi 对象 IR，编译 `calc`/`viterbi`，复跑同一基准冲击 jieba ≥2x。文档 D075/F065/PLAN_M11/OSS_BENCHMARK_M11 第 10 节/README/SKILL 已同步。

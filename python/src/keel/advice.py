@@ -687,23 +687,23 @@ _LIBRARY_BLOCKER_GROUPS: dict[str, dict[str, Any]] = {
             "BUILD_CONST_KEY_MAP",
         },
         "suggestion": (
-            "检测到字典构造/成员测试/下标写入：当前字节码 IR 只覆盖标量、字符串、元组和数值列表，"
-            "尚未覆盖 Python 字典对象语义；这类库热点归入 M11-S4b（对象容器 IR）后再自动编译。"
+            "检测到尚未覆盖的 Python 字典操作（如 `del d[k]`、字典解包合并）：M11-S4b 已覆盖字典构造、"
+            "成员测试和下标读写，剩余删除/合并等操作仍保持解释执行。可把删除改成重建字典或移出热循环后再编译。"
         ),
         "before": "",
         "after": "",
-        "est_gain": "中（等待 M11-S4b 字典/对象容器 IR）",
+        "est_gain": "中（避开未覆盖的字典操作后可自动编译）",
     },
     "string_slice": {
         "title": "字符串切片",
         "ops": {"BINARY_SLICE", "SLICE"},
         "suggestion": (
-            "检测到字符串切片：当前 IR 尚未覆盖切片对象语义；先保留解释执行，"
-            "或在入口脚本中改写为逐字符循环/`str.startswith` 等当前可编译的写法。"
+            "检测到字符串切片：M11-S4b 对象 IR 已覆盖 `s[a:b]` 形式的切片；若该热点仍阻塞，"
+            "通常是切片与其他未覆盖 opcode 组合所致，可先单独编译小函数或改写为逐字符循环定位阻塞。"
         ),
         "before": "",
         "after": "",
-        "est_gain": "中（等待 M11-S4b 字符串切片 IR）",
+        "est_gain": "中（单切片已可由对象 IR 编译）",
     },
     "text_format": {
         "title": "字符串格式化",

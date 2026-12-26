@@ -16,6 +16,7 @@ Tracing is strictly opt-in: nothing here runs unless `trace_function` is called.
 
 from __future__ import annotations
 
+import builtins
 import dis
 import hashlib
 import re
@@ -48,6 +49,9 @@ SUPPORTED_OPS = frozenset(
         "BUILD_TUPLE",
         "LOAD_ATTR",
         "LOAD_METHOD",
+        "BUILD_MAP",
+        "CONTAINS_OP",
+        "BINARY_SLICE",
         "UNPACK_SEQUENCE",
         "STORE_FAST_STORE_FAST",
         "SWAP",
@@ -149,6 +153,27 @@ def _sample_container_layout(value: Any) -> dict[str, Any]:
 
 def _type_name(value: Any) -> str:
     return type(value).__name__
+
+
+_TRACKED_BUILTINS = (
+    "len",
+    "range",
+    "enumerate",
+    "zip",
+    "min",
+    "max",
+    "int",
+    "str",
+    "float",
+    "bool",
+)
+
+
+def _builtin_identity(value: Any) -> str | None:
+    for name in _TRACKED_BUILTINS:
+        if value is getattr(builtins, name, None):
+            return name
+    return None
 
 
 def code_fingerprint(code) -> str:
@@ -421,12 +446,21 @@ def trace_call(
                     name = ins.argval
                     if isinstance(name, str):
                         value = frame.f_globals.get(name, _MISSING_GLOBAL)
+                        builtin = None
                         if value is _MISSING_GLOBAL:
-                            entry = {"name": name, "type": "missing"}
+                            value = getattr(builtins, name, _MISSING_GLOBAL)
+                            builtin = _builtin_identity(value)
+                            if value is _MISSING_GLOBAL:
+                                entry = {"name": name, "type": "missing"}
+                            else:
+                                entry = {"name": name, "type": _type_name(value)}
                         elif value is None:
                             entry = {"name": name, "type": "NoneType"}
                         else:
+                            builtin = _builtin_identity(value)
                             entry = {"name": name, "type": _type_name(value)}
+                        if builtin is not None:
+                            entry["builtin"] = builtin
                         global_feedback[str(offset)] = entry
             except Exception:
                 # Type feedback is best-effort and must never alter execution.
