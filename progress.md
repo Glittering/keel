@@ -340,3 +340,12 @@
 - 文档：PLAN_M9 状态/执行记录、D059、F049、progress、task_plan；版本保持 0.18.0，未改任何性能/安全门禁。
 - CI：run `51900842597`（`33d251c`）attempt 1 六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success。
 - 下一步：M9-S3 Core-1 类型化 IR + 参考解释器（`corelang/ir.py`、`ir_build.py`、`interp.py`；先写 `tests/test_m9_core_ir.py` 红测）。
+
+
+### M9-S3 Core-1 类型化 IR 与参考解释器（完成）
+
+- 红测：提交 `8b960ae`，`tests/test_m9_core_ir.py` 13 条首跑 1 failure + 27 errors（缺 `ir/ir_build/interp/ir_opt` 且 S2 拒绝空列表、缺 `core.type.int_literal_range`）。
+- 实现：`python/src/keel/corelang/ir.py`（IR dataclasses + `keel.m9.coreir.v1` JSON 往返）、`ir_build.py`（`build_ir` 语法/语义门禁→类型化 CFG IR）、`interp.py`（`interpret` 参考解释器 + 7 个 `RUNTIME_ERROR_CODES`）、`ir_opt.py`（`optimize_ir` 常量折叠/DCE/保守 LICM）；`__init__.py` 导出；`typecheck.py` 增加 `LIST_ANY` 空列表上下文解析、`core.type.int_literal_range`；`docs/CORE1_SPEC.md` 补 §5 运行语义/运行时错误码/空列表与 int64 字面量规则；红测文件一处笔误断言修正（D060/F050）。
+- 验证：`tests.test_m9_core_ir` 13/13（含 100 例 fuzz、IR JSON 往返、运行时错误码、LICM/DCE 断言）、`tests.test_m9_core_types` 5/5、`tests.test_m9_core_spec` 6/6；全量 `/tmp/keel_m9_s3_full.log` 396 tests 中仅 `test_m7_rows.RowPerformanceTests.test_other_bench_cases_stay_within_regression_tolerance` 因本机高负载（load ~3.7）nested_loops 11.7325x < 11.79x 失败，定向重跑 `/tmp/keel_m9_s3_rerun.log` 1/1 OK（未改任何阈值/门禁）。
+- 文档：PLAN_M9 状态/执行记录、D060、F050、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。
+- 下一步：提交实现并推送，验证 CI 六矩阵；随后进入 M9-S4 最小 C 后端与原生可执行（先写 `tests/test_m9_core_native.py` 红测）。

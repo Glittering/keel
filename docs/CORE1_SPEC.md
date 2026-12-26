@@ -89,7 +89,8 @@
 
 ### 4.1 类型与形状
 
-- 标量只有 `int`、`float`、`bool`；数组只有一维 `list[int/float/bool]`，不支持嵌套 list、空列表字面量（无法推断类型）。
+- 标量只有 `int`、`float`、`bool`；数组只有一维 `list[int/float/bool]`，不支持嵌套 list。空列表字面量只允许出现在有 `list[T]` 类型上下文的位置（`xs: list[int] = []`、返回 `list[T]`、传给 `list[T]` 形参、赋给已有 `list[T]` 变量）；裸赋值 `xs = []` 报 `core.type.untyped_list`。
+- 整数字面量必须在 int64 范围内；`-9223372036854775808` 作为负字面量合法，超出报 `core.type.int_literal_range`。
 - 函数参数与返回值必须显式标注（缺失报 `core.type.missing_annotation`）；所有顶层函数名/参数名不能重定义内置名，不能重复定义同名函数/参数/同一变量的二次类型标注。
 - 变量类型固定：普通赋值推断首次类型，之后只能赋相同类型；不隐式 `int -> float` 赋值（需显式 `float(x)`）；条件表达式两分支必须同类型。
 - 算术：`+ - *` 同 int 得 int，涉及 float 得 float（仅数值 int/float 混合提升）；`/` 恒为 float；`//`、`%` 同 int 得 int、涉及 float 得 float。`bool`/`list` 不参与算术，须显式 `int()/float()` 转换。
@@ -133,6 +134,7 @@
 | `core.type.arg_type` | 函数调用实参类型不匹配 |
 | `core.type.arity` | 函数/内置调用参数个数不匹配 |
 | `core.type.missing_initializer` | 局部变量类型标注未初始化 |
+| `core.type.int_literal_range` | 整数字面量超出 Core-1 int64 范围 |
 | `core.type.mixed_list` | 列表字面量元素类型混装 |
 | `core.type.untyped_list` | 空列表字面量无法推断类型 |
 | `core.type.list_element` | 不支持嵌套 list 元素 |
@@ -157,7 +159,25 @@
 | `core.effect.pure_function` | 纯函数内调用 print 等外部效应 |
 | `core.effect.unknown_call` | 调用未声明函数/非函数局部变量 |
 
-## 5. 示例
+## 5. 运行语义与运行时错误码（M9-S3 参考解释器）
+
+- Core-1 类型化 IR 使用稳定 JSON schema `keel.m9.coreir.v1`（`core_version=1`），可由 `keel.corelang.build_ir` 生成、`CoreModule.to_json/from_json` 往返。
+- 参考解释器 `interpret(module, entry="main", args=(), step_limit=1_000_000)` 按 Python 参考语义执行：int64 溢出检查、IEEE double（含 `inf`/`nan`/`-0.0`）、`//` 与 `%` 采用 Python floor 符号规则、负数下标按长度归一化。
+- 运行时错误是确定性的 `CoreRuntimeError`，错误码由 `RUNTIME_ERROR_CODES` 锁定并与本节一致：
+
+| 运行时错误码 | 含义 |
+|---|---|
+| `core.runtime.overflow` | int64 加减乘、取负、绝对值、`INT64_MIN // -1` 溢出 |
+| `core.runtime.div_zero` | 整数或浮点 `/`、`//`、`%` 除数为零（含 `-0.0`） |
+| `core.runtime.index_oob` | 数组读写下标越界（含负数归一化后越界） |
+| `core.runtime.range_step_zero` | `range(..., 0)` 步长为零 |
+| `core.runtime.invalid_cast` | 非有限或超出 int64 范围的 float 转 int 等非法转换 |
+| `core.runtime.step_limit` | 超过解释器步数上限（覆盖死循环/递归过深） |
+| `core.runtime.readonly_write` | 运行时尝试写入只读数组参数（静态别名检查已优先禁止） |
+
+- `optimize_ir(module)` 提供保守 IR 优化：块内常量折叠、无用常量和拷贝删除（DCE）、循环不变量外提（LICM，仅提升单定义纯标量临时量，避免改变零次循环语义）。优化前后参考解释结果必须一致。
+
+## 6. 示例
 
 ```python
 def total(xs: list[float]) -> float:
@@ -172,7 +192,7 @@ def main() -> float:
     return total(ys)
 ```
 
-## 6. CLI
+## 7. CLI
 
 ```text
 keel core check FILE [--json]

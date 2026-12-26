@@ -26,6 +26,7 @@ SEMANTIC_RULE_CODES: tuple[str, ...] = (
     "core.type.arg_type",
     "core.type.arity",
     "core.type.missing_initializer",
+    "core.type.int_literal_range",
     "core.type.mixed_list",
     "core.type.untyped_list",
     "core.type.list_element",
@@ -71,6 +72,9 @@ FLOAT = CoreType("float")
 BOOL = CoreType("bool")
 VOID = CoreType("void")
 ERROR = CoreType("error")
+LIST_ANY = CoreType("list_any")
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
 
 
 def LIST(elem: str) -> CoreType:
@@ -131,6 +135,14 @@ class _TypeChecker:
     def _add(self, node: ast.AST, code: str, reason: str, hint: str) -> None:
         line, col = _loc(node)
         self.diagnostics.append(Diagnostic(code=code, line=line, col=col, reason=reason, hint=hint))
+
+    def _flag_untyped_list(self, node: ast.AST) -> None:
+        self._add(
+            node,
+            "core.type.untyped_list",
+            "空列表字面量缺少 list[T] 类型上下文",
+            "写成 xs: list[int] = []、返回 list[T] 或传给 list[T] 形参；裸赋值 x = [] 不合法",
+        )
 
     # ------------------------------------------------------------------ module
     def check_module(self, module: ast.Module) -> None:
@@ -272,6 +284,12 @@ class _TypeChecker:
                 self._add(node, "core.type.return_type", "return 缺少返回值但函数声明了返回类型", "返回声明类型的值")
             return
         val = self._expr(node.value, env)
+        if val is LIST_ANY:
+            if sig.ret.kind == "list":
+                val = sig.ret
+            else:
+                self._flag_untyped_list(node.value)
+                return
         if val is ERROR or sig.ret.kind == "error":
             return
         if val.kind == "void":
@@ -297,6 +315,13 @@ class _TypeChecker:
         value_type = self._expr(node.value, env)
         writable = self._expr_writable(node.value, env)
         target = node.targets[0]
+        if value_type is LIST_ANY:
+            if isinstance(target, ast.Name) and target.id in env and env[target.id].vtype.kind == "list":
+                value_type = env[target.id].vtype
+                writable = True
+            else:
+                self._flag_untyped_list(node.value)
+                return
         if isinstance(target, ast.Name):
             self._bind_name(target, value_type, writable, env, annotated=False)
         elif isinstance(target, ast.Subscript):
@@ -313,6 +338,12 @@ class _TypeChecker:
             self._add(node, "core.type.missing_initializer", "Core-1 局部变量标注必须同时初始化", "写成 x: T = 初值 或改在赋值处推断")
         else:
             value_type = self._expr(node.value, env)
+            if value_type is LIST_ANY:
+                if declared.kind == "list":
+                    value_type = declared
+                elif declared.kind != "error":
+                    self._flag_untyped_list(node.value)
+                    value_type = ERROR
         target = node.target
         if isinstance(target, ast.Name):
             if target.id in BUILTIN_NAMES:
@@ -380,6 +411,9 @@ class _TypeChecker:
         env[name] = VarInfo(value_type, writable=writable, readonly_reason=reason)
 
     def _write_subscript(self, target: ast.Subscript, value_type: CoreType, env: dict[str, VarInfo]) -> None:
+        if value_type is LIST_ANY:
+            self._flag_untyped_list(target)
+            value_type = ERROR
         base_type = self._expr(target.value, env)
         idx_type = self._expr(target.slice, env)
         if idx_type is not ERROR and idx_type != INT:
@@ -419,6 +453,9 @@ class _TypeChecker:
 
     def _check_augassign(self, node: ast.AugAssign, env: dict[str, VarInfo]) -> None:
         rhs = self._expr(node.value, env)
+        if rhs is LIST_ANY:
+            self._flag_untyped_list(node.value)
+            rhs = ERROR
         target = node.target
         if isinstance(target, ast.Name):
             if target.id in BUILTIN_NAMES:
@@ -529,6 +566,14 @@ class _TypeChecker:
             if isinstance(v, bool):
                 return BOOL
             if isinstance(v, int):
+                if v < INT64_MIN or v > INT64_MAX:
+                    self._add(
+                        node,
+                        "core.type.int_literal_range",
+                        f"整数字面量超出 Core-1 int64 范围：{v}",
+                        "保持在 -9223372036854775808..9223372036854775807 内；-9223372036854775808 可直接写为负字面量",
+                    )
+                    return ERROR
                 return INT
             if isinstance(v, float):
                 return FLOAT
@@ -550,6 +595,13 @@ class _TypeChecker:
             right = self._expr(node.right, env)
             return self._binop_result(node.op, left, right, node)
         if isinstance(node, ast.UnaryOp):
+            if (
+                isinstance(node.op, ast.USub)
+                and isinstance(node.operand, ast.Constant)
+                and type(node.operand.value) is int
+                and node.operand.value == (1 << 63)
+            ):
+                return INT
             operand = self._expr(node.operand, env)
             if isinstance(node.op, ast.Not):
                 if operand is not ERROR and operand != BOOL:
@@ -600,10 +652,15 @@ class _TypeChecker:
                 return ERROR
             return CoreType(base.elem or "")
         if isinstance(node, ast.List):
+            if not node.elts:
+                return LIST_ANY
             elem: Optional[CoreType] = None
             for elt in node.elts:
                 t = self._expr(elt, env)
                 if t is ERROR:
+                    continue
+                if t is LIST_ANY:
+                    self._add(elt, "core.type.list_element", "Core-1 v0 不支持嵌套 list 元素", "使用一维标量数组")
                     continue
                 if t.kind == "list":
                     self._add(elt, "core.type.list_element", "Core-1 v0 不支持嵌套 list 元素", "使用一维标量数组")
@@ -616,7 +673,6 @@ class _TypeChecker:
                 elif t != elem:
                     self._add(elt, "core.type.mixed_list", f"列表元素类型混装：{elem.display()} 与 {t.display()}", "列表字面量元素保持同一类型")
             if elem is None:
-                self._add(node, "core.type.untyped_list", "空列表无法推断元素类型", "至少放一个同类型标量，或显式构造局部数组")
                 return ERROR
             return LIST(elem.kind)
         return ERROR
@@ -625,6 +681,11 @@ class _TypeChecker:
         assert isinstance(node.func, ast.Name)
         name = node.func.id
         args = [self._expr(arg, env) for arg in node.args]
+        if name in BUILTIN_NAMES:
+            for idx, arg_type in enumerate(args):
+                if arg_type is LIST_ANY:
+                    self._flag_untyped_list(node.args[idx])
+                    args[idx] = ERROR
 
         def arity(n: int) -> bool:
             if len(args) != n:
@@ -678,6 +739,9 @@ class _TypeChecker:
 
         sig = self.functions.get(name)
         if sig is None:
+            for idx, arg_type in enumerate(args):
+                if arg_type is LIST_ANY:
+                    self._flag_untyped_list(node.args[idx])
             if name in env:
                 self._add(node, "core.effect.unknown_call", f"不能调用局部变量 {name!r}（Core-1 只允许调用顶层函数）", "改为调用顶层 def 函数")
             else:
@@ -687,6 +751,11 @@ class _TypeChecker:
             self._add(node, "core.type.arity", f"函数 {name!r} 需要 {len(sig.params)} 个参数，实际 {len(args)} 个", "按函数定义传参")
             return sig.ret
         for arg_node, arg_type, param_type in zip(node.args, args, sig.params):
+            if arg_type is LIST_ANY:
+                if param_type.kind == "list":
+                    continue
+                self._flag_untyped_list(arg_node)
+                continue
             if arg_type is ERROR or param_type is ERROR:
                 continue
             if arg_type != param_type:

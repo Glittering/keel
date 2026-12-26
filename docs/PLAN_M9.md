@@ -1,6 +1,6 @@
 # Keel M9 计划：Core-1 有限核心语言与原生编译纵向
 
-> 状态：**进行中（M9-S1、S2 已完成，下一步 S3）**。执行纪律：**每步测试先行 → 确认红测 → 实现 → 全量回归 → 更新记录与真实基线/文档 → 本地提交**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步、不通过放宽阈值掩盖失败。
+> 状态：**进行中（M9-S1、S2、S3 已完成，下一步 S4）**。执行纪律：**每步测试先行 → 确认红测 → 实现 → 全量回归 → 更新记录与真实基线/文档 → 本地提交**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步、不通过放宽阈值掩盖失败。
 >
 > 目标不是重写 Python，而是把 keel 从“继续猜哪些 Python 写法能编”切换到“**明确的小核心语言 + 通用编译器 + 边界运行时 + 机器门禁**”。
 
@@ -108,7 +108,9 @@ v0.18.0 已完成字节码热点特化、控制流/容器/字符串/批量 I/O�
 - **实现方向**：在 AST 上做单遍/多遍静态类型与作用域检查、局部数组写权限标记、纯度/effect 传播；诊断带 `keel.core.<category>` 编码；不执行代码。
 - **验收标准**：`tests/test_m9_core_types.py` 全绿；S1 合法语料仍通过；全量回归通过；更新 `docs/CORE1_SPEC.md` 中类型/别名条目；记录 D/F。
 
-### S3 Core-1 类型化 IR 与参考解释器（`corelang/ir.py`、`ir_build.py`、`interp.py`；`tests/test_m9_core_ir.py`）
+### S3 Core-1 类型化 IR 与参考解释器（`corelang/ir.py`、`ir_build.py`、`interp.py`、`ir_opt.py`；`tests/test_m9_core_ir.py`）
+
+- **状态**：✅ 已完成（2026-12-26；红测 `8b960ae`，实现后 13/13 通过）。
 
 - **先写测试**：
   1. AST → 类型化 Core IR：基本块/SSA 形式或明确 CFG、带类型操作数、函数表、数组分配/读取/写入、错误边；非法 AST 不应到达 IR。
@@ -202,3 +204,4 @@ v0.18.0 已完成字节码热点特化、控制流/容器/字符串/批量 I/O�
 - 2026-12-26：M9 计划草案创建；确认后严格从 S1 开始，先写红测再实现。
 - 2026-12-26：**S2 完成**。红测提交 `cc9ebef`（`tests/test_m9_core_types.py` 5 条/43 非法子用例）；在 S1 基线 `2244147` 临时工作树复现红（43 failures/1 error，`/tmp/keel_m9_s2_red.log`）。实现 `corelang/typecheck.py`（静态类型/形状/别名/效应、控制流确定赋值与确定返回、不可达、main 校验；36 个 `core.*` 语义码）、`corelang/validate.py`（语法门禁→语义检查组合入口）、CLI 改用 `check_file`；`docs/CORE1_SPEC.md` 补全 §4 类型/别名/效应规则与语义码表。`tests.test_m9_core_types` 5/5 + `tests.test_m9_core_spec` 6/6 通过；未改版本（0.18.0）、未改产品门禁。记录 D059/F049。S2 全量回归 `/tmp/keel_m9_s2_full.log`：383 tests OK (skipped=2)。S2 CI：run `51900842597`（commit `33d251c`）attempt 1 六矩阵全部 success。下一步：S3 类型化 IR + 参考解释器。
 - 2026-12-26：**S1 完成**。红测提交 `b073771`（`tests/test_m9_core_spec.py` 6 条）首跑全红；实现 `docs/CORE1_SPEC.md`（v0 契约 + 32 个诊断码表）、`python/src/keel/corelang/{__init__,syntax}.py`（纯 AST 静态校验、不执行用户代码/不写缓存）、CLI `keel core check FILE [--json]`（JSON schema `keel.m9.corecheck.v1`，退出码 0/1/2，中文 reason/hint）。`tests.test_m9_core_spec` 6/6 通过；`test_m8_release` + `test_m7_platform` 15 条通过（1 skip）；全量回归 `/tmp/keel_m9_s1_full.log`：378 tests 中 2 条既有计时用例受本机高负载（load ~6，node 119% CPU）抖动失败（`call_chain` e2e 1.9176x/1.2435x < 2.0x；`whole_process_hot_startup` 602.9ms ≥ 510.7ms）；冷却后定向重跑均通过（`/tmp/keel_m9_s1_rerun.log`、`/tmp/keel_m9_s1_callchain_rerun2.log`），未改任何阈值/产品门禁。未改版本（仍 0.18.0，S8 统一升 0.19.0）。记录 D058/F048。S1 CI：run `51897827295`（commit `2244147`；attempt 1/2/3 因 macOS 3.12 排队超时取消后重跑，attempt 3 六矩阵 macOS/Ubuntu × Python 3.12/3.13/3.14 全部 success）。
+- 2026-12-26：**S3 完成**。红测提交 `8b960ae`（`tests/test_m9_core_ir.py` 13 tests：IR JSON/结构、标量/控制流/递归/数组/空数组/print、float IEEE、运行时错误码、int64 范围、100 fuzz、常量折叠/DCE/LICM、CLI 兼容、运行时码文档一致；首跑 1 failure + 27 errors）。实现 `corelang/ir.py`（`Inst`/`Term`/`BasicBlock`/`CoreFunction`/`CoreModule`，schema `keel.m9.coreir.v1` 往返）、`ir_build.py`（`build_ir`：`check_source` 门禁→AST 降到类型化 CFG IR，含短路 `and/or`/链式比较/条件表达式/for range CFG/参数寄存器）、`interp.py`（`interpret` 参考解释器：int64 溢出/除法/取模/类型转换/数组只读/步数上限，`RUNTIME_ERROR_CODES` 7 个确定性错误码）、`ir_opt.py`（`optimize_ir`：块内常量折叠、DCE、保守 LICM）；`typecheck.py` 调整 S2：支持带类型上下文的空列表（`xs: list[int] = []`/返回/传参）、新增第 37 个语义码 `core.type.int_literal_range`（int64 范围与 `-9223372036854775808` 负字面量特判）；`docs/CORE1_SPEC.md` 补 §5 运行语义/7 个运行时错误码/空列表与 int64 字面量契约；红测文件内一处明显笔误断言（`assertEqual(len(reg_types), len(set(reg_types)) or len(reg_types))`）修正为合法寄存器类型集合断言（见 D060/F050）。验证：`tests.test_m9_core_ir` 13/13、`tests.test_m9_core_types` 5/5、`tests.test_m9_core_spec` 6/6；全量 `/tmp/keel_m9_s3_full.log` 396 tests 中仅 `test_m7_rows...test_other_bench_cases_stay_within_regression_tolerance` 因高负载（load ~3.7）nested_loops 11.7325x < 11.79x 失败，定向重跑 `/tmp/keel_m9_s3_rerun.log` 通过（未改阈值）。下一步：S4 最小 C 后端与原生可执行。

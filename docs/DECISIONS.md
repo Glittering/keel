@@ -569,3 +569,17 @@
   8. 调整既有 S1 测试 `test_valid_script_is_never_executed`：因 S2 现在合法地拒绝未声明函数调用，改用“合法 `main` 中 `print(424242)` 静态检查通过且 stdout 不出现 424242”证明不执行用户代码（原测试意图不变）。
 - **验证**：红测 `cc9ebef` 在 S1 基线 `2244147` 临时树复现红（43 failures/1 error，`/tmp/keel_m9_s2_red.log`）；实现后 `tests.test_m9_core_types` 5/5（9 个 S2 合法语料 + S1 10 合法语料全通过；43 个非法语料逐条中文诊断）与 `tests.test_m9_core_spec` 6/6 通过；全量 `/tmp/keel_m9_s2_full.log` 383 tests OK (skipped=2)；CI run `51900842597` attempt 1 六矩阵 success。
 - **代价/边界**：v0 不隐式转换、空列表需非空初始化、不支持嵌套数组/dict/str、函数数组返回必须新建（不做跨函数别名共享）；这些是刻意收窄，M10 数据扩展再补；S3/S4 必须遵守同一语义（int64 溢出/除零/越界在运行时确定错误）。
+
+
+## D060：M9-S3 —— Core-1 类型化 CFG IR、参考解释器与 S2 两处契约微调
+
+- **背景/证据**：S3 红测 `tests/test_m9_core_ir.py`（commit `8b960ae`）要求稳定可往返的 IR JSON（`keel.m9.coreir.v1`）、Python 参考语义解释器（int64 溢出/除法/float IEEE/数组下标/确定运行时错误码）、100 例固定种子差分 fuzz 与基础 IR 优化；同时暴露 S2 当前拒绝带声明上下文的 `xs: list[int] = []` / `return []` / `size([])`，且测试要求超出 int64 的字面量在静态诊断阶段报 `core.type.int_literal_range`。
+- **决定**：
+  1. 新增 `corelang/ir.py`：`Inst`/`Term`/`BasicBlock`/`CoreFunction`/`CoreModule` dataclass 与 `to_dict/to_json/from_json`（schema `keel.m9.coreir.v1`、`core_version=1`；float 特殊常量 JSON 用 `"inf"`/`"-inf"`/`"nan"` 编码）；寄存器按索引寻址，`reg_types` 为每寄存器类型，IR 保持 SSA-like 单定义临时量 + 少量变量寄存器（由 copy 更新）。
+  2. 新增 `corelang/ir_build.py`：`build_ir(source, filename="<string>")` 先调用 `check_source`，有诊断抛 `CoreCompileError(diagnostics)`；AST 降低为显式 CFG（`jump`/`branch`/`return`），短路 `and/or`、链式比较、条件表达式、`for range`（正/负步长共享头块）均显式分块；int/float 混合算术在 IR 中显式插入 `cast`，int/int 真除保留整数操作数；空列表使用上下文期望类型生成 `list` 指令。
+  3. 新增 `corelang/interp.py`：`interpret(module, entry="main", args=(), step_limit=1_000_000)` 返回 `InterpResult(value, output)`；`CoreRuntimeError.code` 使用 7 个确定性码（`core.runtime.{overflow,div_zero,index_oob,range_step_zero,invalid_cast,step_limit,readonly_write}`），`RUNTIME_ERROR_CODES` 与 `docs/CORE1_SPEC.md` §5 由测试锁定；int64 运算按 Python floor `//`/`%` 符号规则并检查溢出，float 除法/整除/取模检查 ±0.0 除零，数组参数运行时包装为只读。
+  4. 新增 `corelang/ir_opt.py`：`optimize_ir(module)` 深拷贝后做块内常量折叠、`const/copy` DCE、基于支配树自然循环识别与唯一前导的 LICM（仅提升函数内单定义纯标量临时量的指令，避免跨变量/零次循环语义漂移）；优化前后解释值保持等价。
+  5. **S2 契约微调（强证据：S3 红测）**：`typecheck.py` 引入 `LIST_ANY` 内部类型；空列表字面量在 `xs: list[int] = []`、返回 `list[T]`、传入 `list[T]` 形参、赋给已有 `list[T]` 变量时可解析为上下文类型，裸 `xs = []` 仍报 `core.type.untyped_list`；新增语义码 `core.type.int_literal_range`（`SEMANTIC_RULE_CODES` 由 36 增至 37），`-9223372036854775808` 作为 `USub(Constant(2^63))` 特判合法，`9223372036854775808` / `-9223372036854775809` 静态拒绝；`docs/CORE1_SPEC.md` 同步。
+  6. **测试笔误修正**：红测 `tests/test_m9_core_ir.py` 中 `self.assertEqual(len(fn.reg_types), len(set(fn.reg_types)) or len(fn.reg_types))` 因 `or` 语义恒把第二参数变成唯一类型数（与按寄存器类型列表 API 冲突），修正为断言 `set(fn.reg_types) <= {int,float,bool,list[int],list[float],list[bool]}`；测试意图（寄存器类型合法）不变，未放宽任何功能/性能断言。
+- **验证**：`tests.test_m9_core_ir` 13/13、`tests.test_m9_core_types` 5/5、`tests.test_m9_core_spec` 6/6；全量 `/tmp/keel_m9_s3_full.log` 396 tests 中仅既有高负载计时用例 `test_m7_rows...test_other_bench_cases_stay_within_regression_tolerance` 抖动失败，冷却定向重跑 `/tmp/keel_m9_s3_rerun.log` 通过（未改阈值）。
+- **代价/边界**：参考解释器仅作语义基准与差分 oracle，不追求性能；LICM 保守（多定义变量寄存器、非标量/list 分配不提升）；`Core-1` 仍不支持 str/dict/set/record/enum/Result（S6 数据扩展）；版本保持 `0.18.0`（S8 统一升 `0.19.0`）。
