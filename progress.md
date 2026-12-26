@@ -414,3 +414,14 @@
 - 实测（macOS arm64 / Python 3.13.15 / 1 预热 + 5 次中位）：脚本内计时 1.258002 s → 0.025928 s（**48.52x**）；整进程墙钟 1.340879 s → 0.127935 s（**10.48x**）；整进程 CPU 1.333702 s → 0.133400 s（**10.00x**）；`keel build` 微基准 12.1455 ms → 0.268292 ms/次（**45.27x**，accepted）；`RESULT 100 EXPECTED 100` 一致，`calls=kernel_calls=105`、`fallback_calls=0`、`kernel_errors=0`、`cache_hit=true`。
 - 边界：当前自动路径只观测入口脚本顶层函数且 IR 不覆盖列表写入/通用方法调用等；pylev wfi unsupported ops、trailing_zeroes 0.283x 被丢弃且报告丢原因；主流库自动命中仍待 M11+ 扩展。
 - 测试：`tests.test_m10_oss_benchmark` 4/4；全量回归 463 tests OK (skipped=2，377.902s，日志 `/tmp/keel_m10_s2_full.log`)；提交 `d2b5ff8`（红测）与 `3499f16`（实现/报告/文档）推送后 CI run `51996443062` 六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success。
+
+
+### M11-S1 真实主流库（textdistance/jieba）差距基准（完成）
+
+- 红测：`tests/test_m11_real_lib_bench.py`（4 tests）先因 `bench/oss_m11/run_real_lib_bench.py` 缺失而失败，实现后 4/4 通过。
+- 实现：新增 `bench/oss_m11/run_real_lib_bench.py`（schema `keel.m11.reallibbench.v1`，固定 `textdistance==4.6.3`/`jieba==0.42.1`，校验版本、隔离缓存、采样脚本内计时/整进程墙钟/CPU、记录 profile/optimization/advice、直接 bytecode trace 探针、JSON 输出）；新增 `docs/PLAN_M11.md` 与 `docs/OSS_BENCHMARK_M11.md`。
+- 实测（macOS arm64 / Python 3.13.15 / 1 预热 + 3 次中位）：textdistance 原版脚本内 0.630617s vs 热 Keel 1.863025s（plain/keel 0.338x，变慢约 2.95x），整进程 CPU 0.667885s→2.480528s；jieba 原版 0.417361s vs Keel 1.120986s（0.372x，变慢约 2.69x），整进程 CPU 1.389148s→3.999507s；输出分别 3600/115954 一致；两者 `keel build` 均“已加速 0 个 / 没加速 0 个”、`optimization.status=no_hotspot`。
+- 阻塞证据：只观测入口脚本顶层函数；`_is_user_source`/`select_hotspots` 过滤 site-packages；trace unsupported ops 见 `_cycled`（`BUILD_LIST/LOAD_ATTR/STORE_SUBSCR`，truncated）、`get_DAG`（`LOAD_ATTR/BUILD_MAP/BUILD_LIST/CONTAINS_OP/BINARY_SLICE/STORE_SUBSCR`）、`calc`（`LOAD_DEREF/STORE_SUBSCR/LOAD_ATTR/STORE_DEREF/MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE`）。
+- 文档：D068、F058、PLAN_M11、OSS_BENCHMARK_M11、progress、task_plan。
+- 验证：全量回归 467 tests 中 3 条既有计时/编译缓存用例在整轮高负载下失败（`test_m6_ai.test_c_kernel_candidate_compiles_verifies_and_is_adopted` 未找到 kernel.c、`test_m7_coverage.test_new_forms_reach_5x_speedup` unpack_rows_sum 0.85x、`test_m7_optimize.test_multi_round...` ir-slow 噪声）；冷却后定向重跑 3/3 通过（未改阈值/用例），日志 `/tmp/keel_m11_s1_full.log`、`/tmp/keel_m11_s1_rerun.log`。
+- 下一步：M11-S2 报告可见性与第三方库热点 opt-in 观测（先写红测：报告列出库热点/unsupported ops、显式 opt-in 只观测不改库、默认行为不变）。

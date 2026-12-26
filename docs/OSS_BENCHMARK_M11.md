@@ -1,0 +1,118 @@
+# M11 真实库差距基准报告：textdistance / jieba
+
+> 结论先行：在固定依赖版本和同机隔离环境下，当前 Keel 对 `textdistance==4.6.3` 和 `jieba==0.42.1` 的自动优化结果都是 **0 个加速**；冷启动/热运行脚本内计时相对原版 Python 变慢约 **2.7–3.0x**（主要来自无缓存时 cProfile 剖析开销），整进程墙钟/CPU 也更慢。阻塞原因已定位到三层：默认只观测入口脚本顶层函数、第三方库热点被用户代码过滤、字节码 IR 缺少容器写入/属性调用/字符串/dict/闭包等操作。本报告只记录真实结果，不包装成能力。
+
+## 1. 环境与协议
+
+- 日期：2026-12-26（UTC+8）
+- 机器：macOS-27.3.1 arm64（Apple M4，10 logical CPU），Python 3.13.15
+- 隔离环境：`/tmp/keel_real_venv`（由项目 `.venv/bin/python -m venv` 创建）
+- 固定依赖：`textdistance==4.6.3`、`jieba==0.42.1`（`importlib.metadata` 校验；textdistance 模块 `__version__` 显示旧值 4.6.2 属上游元数据不一致，基准以安装包版本为准）
+- 采样：1 次预热 + 3 次计时重复，取中位数；每个脚本内计时由脚本自身 `time.perf_counter()` 输出 `RESULT/EXPECTED/TIME`，同时记录子进程墙钟与 CPU（user+sys）；`keel build` 执行 1 次；所有运行使用隔离的 `KEEL_CACHE_DIR` / `KEEL_HOME`
+- 被测负载：
+  - **textdistance**：`Levenshtein(qval=1)` 对两个 88 字符字符串（`the quick brown fox...` / `the quick brown cat...`）连续调用 **300 次**；预期结果 `RESULT 3600 EXPECTED 3600`
+  - **jieba**：5000 条唯一中文句子（前缀不同、长度 20–49 字符）调用 `jieba.lcut`；预期分词总数 `RESULT 115954 EXPECTED 115954`。字典首次加载与 `expected` 预热遍历不计入脚本内计时，但计入整进程墙钟/CPU
+
+## 2. 复现命令
+
+```bash
+# 一次性准备隔离环境（当前项目 .venv 可用）
+python3 -m venv /tmp/keel_real_venv
+/tmp/keel_real_venv/bin/pip install 'textdistance==4.6.3' 'jieba==0.42.1'
+
+# 运行基准（脚本会校验两个库的 pinned 版本）
+PYTHONPATH=python/src /tmp/keel_real_venv/bin/python bench/oss_m11/run_real_lib_bench.py \
+  --work-dir /tmp/keel_m11_run \
+  --out /tmp/keel_m11_result.json
+```
+
+## 3. 实测数据
+
+### 3.1 总览（脚本内计时中位数；ratio=plain/keel，>1 才是加速）
+
+| 用例 | 原版 Python 脚本内 | `keel build` 脚本内 | `keel run` 热运行脚本内 | ratio（plain/keel） | 加速数 | 输出一致 |
+|---|---:|---:|---:|---:|---:|---|
+| textdistance | 0.630617 s | 1.843012 s | 1.863025 s | **0.338x**（变慢约 2.95x） | 已加速 0 / 没加速 0 | 是（3600） |
+| jieba | 0.417361 s | 1.104736 s | 1.120986 s | **0.372x**（变慢约 2.69x） | 已加速 0 / 没加速 0 | 是（115954） |
+
+### 3.2 整进程墙钟 / CPU 中位数
+
+| 用例 | 原版墙钟 | Keel 热运行墙钟 | 原版 CPU | Keel 热运行 CPU |
+|---|---:|---:|---:|---:|
+| textdistance | 0.699195 s | 2.101758 s | 0.667885 s | 2.480528 s |
+| jieba | 1.448191 s | 3.344645 s | 1.389148 s | 3.999507 s |
+
+说明：`jieba` 整进程包含解释器/包导入与首次加载字典（`gen_pfdict` 约 0.5–0.8 s），因此原版整进程 CPU 明显大于脚本内计时；Keel 路径下还叠加了剖析与沙箱/记录开销。
+
+### 3.3 `keel build` 输出与优化结论
+
+两个用例的 `keel build` 终端摘要完全一致的结构：
+
+```
+已加速 0 个：
+  （无）
+没加速 0 个：
+  （无）
+```
+
+记录中的 `optimization`：
+
+- `status=no_hotspot`
+- `reason="no user-code hotspot in profile and no supported numeric reduction in entry script"`
+- `backend=clang-llvm`，`function=null`，`line=null`
+
+即：并非“尝试编译后失败”，而是热点在过滤阶段就被判定为“非用户代码”，没有任何库函数进入编译/验证流程；报告也没有向用户展示这些库热点的真实 unsupported ops。
+
+### 3.4 剖析热点（cProfile 摘要，来自 `runs.jsonl`）
+
+**textdistance**
+
+| 函数 | 文件 | 调用次数 | self_ms | share |
+|---|---|---:|---:|---:|
+| `Levenshtein._cycled` | `.../textdistance/algorithms/edit_based.py:107` | 301 | 822.714 | 42.8% |
+| `textdistance.algorithms.base._ident` | `.../textdistance/algorithms/base.py:103` | 2,173,822 | 671.478 | 35.0% |
+| `builtins.min` | `~` | 2,173,711 | 233.826 | 12.2% |
+| `builtins.len` | `~` | 2,177,529 | 146.911 | 7.7% |
+
+**jieba**
+
+| 函数 | 文件 | 调用次数 | self_ms | share |
+|---|---|---:|---:|---:|
+| `gen_pfdict` | `.../jieba/__init__.py:71` | 1 | 609.943 | 19.2% |
+| `Tokenizer.get_DAG` | `.../jieba/__init__.py:180` | 49,988 | 317.551 | 10.0% |
+| `<genexpr>` | `.../jieba/__init__.py:177` | 954,072 | 309.140 | 9.7% |
+| `finalseg.viterbi` | `.../jieba/finalseg/__init__.py:37` | 39,330 | 224.151 | 7.1% |
+| `builtins.max` | `~` | 543,319 | 222.103 | 7.0% |
+
+（`gen_pfdict` 只在首次加载字典时发生；稳定态分词热点仍是 `get_DAG` / 生成器表达式 / `viterbi` / `calc`。）
+
+### 3.5 字节码 trace 探针（直接调用 `keel.bytecode_trace.trace_function`）
+
+| 函数 | unsupported_ops | truncated | 循环迭代采样 |
+|---|---|---:|---:|
+| `textdistance.Levenshtein._cycled` | `BUILD_LIST`, `LOAD_ATTR`, `STORE_SUBSCR` | true | 473 |
+| `jieba.Tokenizer.get_DAG` | `LOAD_ATTR`, `BUILD_MAP`, `BUILD_LIST`, `CONTAINS_OP`, `BINARY_SLICE`, `STORE_SUBSCR` | false | 35 |
+| `jieba.Tokenizer.calc` | `LOAD_DEREF`, `STORE_SUBSCR`, `LOAD_ATTR`, `STORE_DEREF`, `MAKE_FUNCTION`, `SET_FUNCTION_ATTRIBUTE` | false | 25 |
+
+即使手工把 `Levenshtein` 等价 DP 循环复制到入口脚本顶层，当前字节码路径仍因局部变量类型不稳定（`range` vs `list`）或 `CALL list` 不支持而保持解释执行，说明缺口同时在观测层和 IR 层。
+
+## 4. 为什么是 0 加速（按源码定位）
+
+1. **只观测入口脚本顶层函数**：`python/src/keel/_bootstrap.py::_inject_observe` 只遍历入口脚本 `tree.body` 的 `ast.FunctionDef`；库函数/类方法不会自动 obtain observe/trace。
+2. **库热点被过滤**：`python/src/keel/optimizer.py::_is_user_source` 要求热点文件位于 workspace 且排除 `.venv`/`venv`/`site-packages`/`dist-packages`；`advice.select_hotspots` 同样过滤，导致 `advice` 中“没加速”也为空。
+3. **IR 覆盖不足**：`python/src/keel/bytecode_trace.py::SUPPORTED_OPS` 缺 `STORE_SUBSCR`、`LOAD_ATTR`、`BUILD_LIST`、`BUILD_MAP`、`BINARY_SLICE`、`CONTAINS_OP`、`LOAD_DEREF`/`STORE_DEREF`、`MAKE_FUNCTION`/`SET_FUNCTION_ATTRIBUTE` 等真实库热点必需操作。
+4. **冷跑剖析成本**：无缓存时 `keel build/run` 用 cProfile 做热点分析，实测使脚本内计时放大约 2.7–3.0x；因此“Keel 慢”不能只看脚本内数字，整进程墙钟/CPU 同样需要如实展示。
+
+## 5. 与 M10 的边界对比
+
+- M10-S2 的 `TheAlgorithms/Python::is_prime` 是入口脚本顶层纯函数、仅整数算术/循环，当前后端可完整编译：脚本内 48.52x、整进程墙钟 10.48x。
+- M11 的 textdistance/jieba 是真实库的类方法/闭包/容器操作：当前自动路径 **0 加速**、冷跑更慢。
+- 结论：Keel 的能力边界不是“Python 都一样快”，而是“落在当前观测范围 + IR 子集内的纯函数可获大幅加速”；真实主流库需要按 M11-S2（可见性与 opt-in 观测）→ S3（容器/属性/字符串 IR）→ S4（闭包/生成器与 jieba 热路径）逐步补齐。详细验收标准见 `docs/PLAN_M11.md`。
+
+## 6. 相关文件
+
+- 基准脚本：`bench/oss_m11/run_real_lib_bench.py`
+- 测试：`tests/test_m11_real_lib_bench.py`
+- 原始采样 JSON（本次运行临时产物）：`/tmp/keel_m11_result.json`
+- 计划：`docs/PLAN_M11.md`
+- 决策/发现：`docs/DECISIONS.md`（D068）、`findings.md`（F058）

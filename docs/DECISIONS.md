@@ -675,3 +675,14 @@
   3. 交付 `docs/OSS_BENCHMARK_M10.md` 记录选型理由、候选失败证据（pylev wfi 的 unsupported ops、trailing_zeroes 微基准 0.283x 被丢弃且报告丢失真实原因）、协议/复现命令/数据/边界；不把教学算法仓库包装成任意生产库可一键加速，下一步优先扩展模块/类方法观测与容器写入/方法调用 IR。
 - **验证**：`tests.test_m10_oss_benchmark` 4/4；全量回归 463 tests OK (skipped=2)；实测脚本输出 `outputs_match=True` 且返回码 0；提交 `d2b5ff8`（红测）与 `3499f16`（实现/报告/文档）推送后 CI run `51996443062` 六矩阵全部 success，M10 验收通过。
 - **边界**：本次只比较 Python 原版与 Keel，未在本脚本内加入 C 对照；被测函数是教学算法仓库的上游函数，不代表任意 Python 项目已达到一键极致优化。
+
+
+## D068：M11-S1 —— 真实主流库（textdistance/jieba）差距基准与分层补齐计划
+
+- **背景/证据**：M10-S2 只验证了入口顶层纯函数 `TheAlgorithms/Python::is_prime`（48.52x）。用户要求用 Keel 跑真实主流库 `textdistance`/`jieba` 做极致优化测试、量化差距。前置探针与 M11-S1 基准证实：当前两者自动优化均为 **0 个加速**，冷跑 cProfile 使脚本内计时比原版慢约 2.7–3.0x；热点是类方法/库函数（`Levenshtein._cycled`、`_ident`、`Tokenizer.get_DAG`、`<genexpr>`、`finalseg.viterbi`、`calc`），被“只包裹入口脚本顶层 FunctionDef + `_is_user_source` 排除 site-packages”双重过滤，报告只给 `no_hotspot`；直接 trace 证明缺少 `STORE_SUBSCR`/`LOAD_ATTR`/`BUILD_LIST`/`BUILD_MAP`/`BINARY_SLICE`/`CONTAINS_OP`/`LOAD_DEREF`/`MAKE_FUNCTION` 等操作。红测 `tests/test_m11_real_lib_bench.py`（4 tests）先失败后实现。
+- **决定**：
+  1. 新增 `bench/oss_m11/run_real_lib_bench.py`（schema `keel.m11.reallibbench.v1`）：固定版本 `textdistance==4.6.3`、`jieba==0.42.1` 并在运行前校验；textdistance 负载为 `Levenshtein(qval=1)` 对两个 88 字符字符串 300 次调用，jieba 负载为 5000 条唯一中文句子 `lcut`（字典预热及 expected 遍历不计入脚本内计时但计入整进程墙钟/CPU）；每模式 1 预热 + 3 次重复取中位，隔离 `KEEL_CACHE_DIR`/`KEEL_HOME`，比较原版 Python、`keel build` 与热 `keel run`，记录脚本内计时、整进程墙钟/CPU、records 摘要（profile top/optimization/advice）、输出一致性与直接 bytecode trace 探针，支持 `--work-dir/--out/--python/--repeats/--warmup`。
+  2. 实测（macOS arm64 / M4 / Python 3.13.15 / 隔离 `/tmp/keel_real_venv`）：textdistance 原版脚本内中位 0.630617s vs 热 Keel 1.863025s（plain/keel 0.338x，变慢约 2.95x），整进程墙钟 0.699195s→2.101758s、CPU 0.667885s→2.480528s，输出 3600 一致；jieba 原版 0.417361s vs Keel 1.120986s（0.372x，变慢约 2.69x），墙钟 1.448191s→3.344644s、CPU 1.389148s→3.999507s，输出 115954 一致；两者 `keel build` 均输出“已加速 0 个 / 没加速 0 个”，`optimization.status=no_hotspot`。
+  3. 交付 `docs/OSS_BENCHMARK_M11.md`（环境/协议/复现命令/完整数据/源码定位/边界）与 `docs/PLAN_M11.md`（S1 已完成；S2 报告可见性与第三方库观测 opt-in；S3 容器写入/属性调用/字符串/dict IR 并实现 textdistance ≥10x 硬门槛；S4 闭包/生成器与 jieba 热路径 ≥2x 硬门槛；每步先写红测、阈值不得事后放宽，达不到须留档真实差距）。
+- **验证**：`tests.test_m11_real_lib_bench` 4/4；基准脚本两用例输出一致且返回码 0；不修改任何上游库源码与项目运行时代码。全量回归 467 tests 仅 3 条既有计时/缓存用例在整轮高负载下失败（`test_m6_ai` kernel.c 缓存发现、`test_m7_coverage` unpack_rows_sum 0.85x、`test_m7_optimize` 多轮候选选择噪声），冷却后定向重跑 3/3 通过，未改任何阈值或用例。
+- **边界**：本步只量化差距与制定计划，不宣称已加速 textdistance/jieba；冷跑数字包含当前 cProfile 剖析开销；jieba 字典首次加载不计入脚本内计时但计入整进程指标。
