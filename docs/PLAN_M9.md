@@ -1,6 +1,6 @@
 # Keel M9 计划：Core-1 有限核心语言与原生编译纵向
 
-> 状态：**进行中（M9-S1、S2、S3、S4、S5、S6 已完成，下一步 S7）**。执行纪律：**每步测试先行 → 确认红测 → 实现 → 全量回归 → 更新记录与真实基线/文档 → 本地提交**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步、不通过放宽阈值掩盖失败。
+> 状态：**进行中（M9-S1、S2、S3、S4、S5、S6、S7 已完成，下一步 S8）**。执行纪律：**每步测试先行 → 确认红测 → 实现 → 全量回归 → 更新记录与真实基线/文档 → 本地提交**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步、不通过放宽阈值掩盖失败。
 >
 > 目标不是重写 Python，而是把 keel 从“继续猜哪些 Python 写法能编”切换到“**明确的小核心语言 + 通用编译器 + 边界运行时 + 机器门禁**”。
 
@@ -158,6 +158,8 @@ v0.18.0 已完成字节码热点特化、控制流/容器/字符串/批量 I/O�
 
 ### S7 Agent Core-1 工作流与旧 Python 热函数迁移原型（`corelang/migrate.py`、`optimize.py`、`skills/keel/SKILL.md`；`tests/test_m9_core_agent.py`）
 
+- **状态**：✅ 已完成（2026-12-26；红测 `7e8e3fd`，9/9 通过，定向 89/89，全量 438 tests OK skipped=2；记录 D064/F054）。
+
 - **先写测试**：
   1. Agent 门禁：给定一个只输出 Core-1 的提示词模板/技能入口；模拟 Agent 返回合法 Core-1 → 通过 `keel core check` 并可编译；返回越界语法/动态特性 → 明确拒绝进入编译/合并，报告违规项和改法；不得修改工作区。
   2. 迁移原型：对典型纯计算 Python 函数（标量循环、数组循环、简单条件/聚合、纯递归）用 `keel core migrate FILE --function NAME`（或等价内部/CLI入口）生成 Core-1 候选：通过 `keel core check`、三方差分与基准后输出；不支持的写法逐条给出中文原因（动态 dict、闭包、异常、属性调用、生成器等），不伪造成功。
@@ -213,3 +215,4 @@ v0.18.0 已完成字节码热点特化、控制流/容器/字符串/批量 I/O�
 - 2026-12-26：**S5 CI 实机**：实现提交 `dbae4c0` + 文档提交 `51361b1` 推送 `main`；run `51953203698` attempt 1 Ubuntu 3 项与 macOS 3.13/3.14 success，macOS 3.12 排队超时取消；attempt 2 重跑后六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success。下一步：S6 Core-1 v0 数据扩展与基础外部边界。
 - 2026-12-26：**S6 完成**。红测 `36ac706`（`tests/test_m9_core_data.py` 12 tests：record 值语义/嵌套字段三方对照、record 非法声明与类型错误中文诊断、enum/Result/Option + 穷尽 match 三方对照、缺失/重复/未知变体/未定上下文诊断、未知 tag 运行时 `invalid_tag`、普通函数调用 extern 拒绝、`print_*/input_*` 边界与输入错误、优化器保持 extern 顺序、规范同步、结构化 record 基准 vs clang C ≥0.85x）。实现 `corelang/typerep.py` 共享类型表示；`syntax.py`/`typecheck.py` 扩展 record/enum/Result/Option/受限 match/字段/边界 extern 语法语义门禁（新增 13 个 `core.type.*` 语义码 + 2 个运行时码）并修复属性调用诊断；`ir.py`/`ir_build.py` 新增声明表与 `record_new/field_get/field_set/variant_new/variant_tag/variant_get/extern/fail` 及 match 分支 copy 合并；`interp.py` 实现复合值深拷贝与 stdin 注入；`codegen_c.py` 新增 `_TypeEnv`（固定 struct/tagged union/Result/Option typedef、新指令与 extern/fail 代码生成）；`ir_range.py` 复合类型 top 与新指令保守处理；`native.py` `run_native` 支持 `input_text`；`docs/CORE1_SPEC.md` 同步。测试夹具修正：冻结 `Inst` 改用 `dataclasses.replace`；C 基准参考补 `floor_mod` 对齐 Core-1 floor `%`（未放宽门槛）。验证：`tests.test_m9_core_data` 12/12；`test_m9_core_spec + types + ir + native + cli + data` 57/57；全量 `/tmp/keel_m9_s6_full.log` 429 tests 中仅既有高负载计时用例 `test_m8_pipeline.IoBatchPipelineTests.test_io_batch_workload_end_to_end_speedup` 抖动失败（1.928x < 2.0x），冷却定向重跑 `/tmp/keel_m9_s6_rerun.log` 通过（未改阈值）。记录 D063/F053。下一步：提交实现并推送验证 CI 六矩阵，然后进入 S7 Agent Core-1 工作流与旧 Python 热函数迁移原型（先写 `tests/test_m9_core_agent.py` 红测）。
 - 2026-12-26：**S6 CI 实机**：实现提交 `f1279e8` + 文档提交 `9439d44` 推送 `main`；run `51959778015` 六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success（macOS 多次排队超时，按既有流程 `gh run rerun --failed` 补跑直至全绿，未改任何测试或阈值）。下一步：S7 Agent Core-1 工作流与旧 Python 热函数迁移原型（先写 `tests/test_m9_core_agent.py` 红测）。
+- 2026-12-26：**S7 完成**。红测 `7e8e3fd`（`tests/test_m9_core_agent.py` 9 tests）。新增 `corelang/agent_gate.py`（只输出 Core-1 提示词、`validate_agent_output` 纯函数门禁=check_source+build_ir、中文诊断、PROMPT_SUMMARY/optimize_guidance）；新增 `corelang/migrate.py` 与 `keel core migrate FILE --function NAME [--json] [--out DIR] [--apply]`：支持 5 类纯计算函数（标量循环、数组循环、条件聚合、纯递归、record 构造/字段聚合）三方对照，其余写法逐条中文原因且 candidate=None/不改源文件；`--apply` 要求 git 仓库+HEAD+已跟踪干净+`agent.validate_proposal`，写 backup/diff 并原子替换；optimize 提示词/报告/optimize.md 加入 Core-1 引导；SKILL.md 记录门禁与迁移。测试夹具修正 git 临时目录唯一化（不放宽断言）。验证：`tests.test_m9_core_agent` 9/9；M7/M8/M9 定向 89/89；全量 `/tmp/keel_m9_s7_full.log` 438 tests OK（skipped=2，312.763s）；实测 `sum_linear(50000000)` Python 0.8209s vs Core-1 原生 0.0168s（48.8x）。记录 D064/F054。下一步：提交推送并验证 CI 六矩阵，随后 M9-S8 语料/基准/CI 六矩阵/v0.19.0 发布收尾。

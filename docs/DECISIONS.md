@@ -623,3 +623,16 @@
   6. **过程中的实现修正**：`syntax.visit_Call` 对非 Name 根属性调用补 visit，恢复旧 `attribute_access` 诊断；`ir_build._lower_match` 改为每分支独立比较块，并实现多分支 fallthrough 的 edge block copy 合并，避免无活跃块/未初始化 join 寄存器；解释器补 `_is_composite_type` 等定义。
 - **验证**：`tests.test_m9_core_data` 12/12；`tests.test_m9_core_spec + types + ir + native + cli + data` 57/57；全量 `/tmp/keel_m9_s6_full.log` 429 tests 仅既有计时用例 `io_batch` 抖动（1.928x < 2.0x），冷却定向重跑 `/tmp/keel_m9_s6_rerun.log` 通过；性能测试（结构化 record 基准 6,000,000 行）通过 ≥0.85x 门禁。
 - **代价/边界**：record/enum/Result/Option 仅值语义，不支持字段级引用/指针与 `list[record]`；无通用异常/闭包/动态类型；`match` 分支绑定变量无 guard/字面量模式；C 后端 `variant_get` 访问依赖 match 穷尽校验，未知 tag 由生成分支兜底报 `invalid_tag`；版本仍保持 0.18.0（S8 统一升 0.19.0）。
+
+## D064：M9-S7 —— Core-1 Agent 门禁、旧 Python 热函数迁移原型与 optimize 引导
+
+- **背景/证据**：S6 已把 Core-1 扩到 record/enum/Result/Option 与 I/O 边界，但缺少让 Agent 安全产出 Core-1 的门禁，也缺少从旧 Python 纯函数到 Core-1 的可验证迁移路径。S7 红测 `tests/test_m9_core_agent.py` 先提交（`7e8e3fd`）并确认失败；实现后针对 M7/M8/M9 定向 89 tests 全过。
+- **决定**：
+  1. **Agent 门禁（`corelang/agent_gate.py`）**：`render_prompt` 只给 Core-1 规则/示例/校验命令；`validate_agent_output` 纯函数调用 `check_source` + `build_ir`，合法返回 `schema=keel.m9.agent_gate.v1, ok, compilable, ir_schema`，非法返回结构化中文诊断（code/line/col/reason/hint），不写工作区/缓存；任何 Agent 候选必须通过 `keel core check`（语法+类型+效果+IR）才可进入编译/合并。`PROMPT_SUMMARY` 与 `optimize_guidance` 提供 optimize 集成文本与命令。
+  2. **迁移原型（`corelang/migrate.py`）**：`keel core migrate FILE --function NAME [--json] [--out DIR] [--apply]`，schema `keel.m9.coremigrate.v1`。AST 可证明纯计算子集：显式类型标注的标量/`list[...]`/固定字段 record（含 `@dataclass` 剥离）参数与标量返回；`if/while/for i in range(...)`、算术/比较、纯函数调用及递归、record 构造/字段读写。自动包含传递依赖函数与被引用 record，生成带样例参数的 `main`（int=5、float=2.5、bool=True、list[int]=[1,2,3,4]、record 字段 2,3...），输出用 `print_int/print_float/print_bool`。
+  3. **不支持写法显式拒绝**：dict/set/推导式/字符串/bytes/None/复数、闭包/嵌套函数/lambda、try/raise/assert/with、yield/生成器、import（除 `dataclasses.dataclass` 与 `__future__.annotations`）、默认参数/*args/仅关键字、属性方法调用（`xs.append`）、非 `range` 的 for、未知函数调用/非纯标量返回等均逐条输出中文 reason+hint，`candidate=None`、退出码 1、默认不改源文件也不留下临时文件；翻译后仍需 `check_source(candidate)` 全通过才返回成功。
+  4. **--apply 保护**：默认只读/写 --out 新文件；--apply 必须当前目录为 git 仓库、已有 HEAD、已跟踪工作区干净，复用 `agent.validate_proposal`（keel.m6.ai.v1 提案）校验，写回前生成 backup/diff 并临时文件原子替换，任何拒绝/异常都不改源文件并返回中文 reasons。
+  5. **optimize/技能集成**：新增 core1 报告字段 `keel.m9.optimize_core1.v1`（check_command/migrate_command/summary），optimize 提示词（多轮与 fallback）追加 PROMPT_SUMMARY，optimize.md 加 Core-1 迁移行；`skills/keel/SKILL.md` 记录 Agent 门禁、migrate 用法与 optimize 引导，不改变既有 m6.ai 候选包/证据门禁。
+  6. **实测基准（本机 M4）**：`sum_linear(50000000)` 原 Python 0.8209s vs 迁移后 Core-1 原生 0.0168s（48.8x，输出均为 1249999975000000）；S7 测试夹具修正：git 仓库目录改用唯一临时目录避免同用例二次创建冲突（不降低断言）。
+- **验证**：`tests.test_m9_core_agent` 9/9；M7/M8/M9 定向 89/89；全量日志 `/tmp/keel_m9_s7_full.log`（见 progress 记录）；版本保持 0.18.0（S8 升 0.19.0）。
+- **边界**：迁移是确定性 AST 原型，不是任意 Python 通用翻译器；仅标量返回函数可自动生成 main；`--apply` 全文件替换需 git 保护，后续扩展放到 M10+。

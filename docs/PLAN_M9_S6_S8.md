@@ -1,6 +1,6 @@
 # Keel M9 S6–S8 执行计划（Core-1 v0 收尾）
 
-> 状态：**执行中（S6 已完成，下一步 S7）**。纪律：每个子步先写/提交红测 → 确认失败 → 实现 → 定向测试 → 全量回归 → 更新 `CORE1_SPEC.md` / `DECISIONS.md` / `findings.md` / `PLAN_M9.md` → 提交推送 → CI 六矩阵成功 → 验收后再进下一步。不得跳步，不得放宽安全/差分/性能阈值。
+> 状态：**执行中（S6、S7 已完成，下一步 S8）**。纪律：每个子步先写/提交红测 → 确认失败 → 实现 → 定向测试 → 全量回归 → 更新 `CORE1_SPEC.md` / `DECISIONS.md` / `findings.md` / `PLAN_M9.md` → 提交推送 → CI 六矩阵成功 → 验收后再进下一步。不得跳步，不得放宽安全/差分/性能阈值。
 >
 > 基线：`main` = `27d1938`，v0.18.0，S1–S5 已完成。S6–S8 完成后统一升 `0.19.0`。
 
@@ -97,3 +97,5 @@
 
 - 2026-12-26：**S6 完成**。红测 `36ac706` 已提交并确认失败；实现覆盖 record/enum/Result/Option/受限 match 与 print_*/input_* 外部边界，`corelang/typerep.py` 共享类型、C 后端固定 struct/tagged union/Result/Option typedef、解释器深拷贝与 stdin 注入、范围分析保守兼容、规范文档全部新增码与示例。测试夹具两处修正（冻结 `Inst` 用 `dataclasses.replace`；C 基准参考补 `floor_mod` 对齐 Core-1 `%`）未放宽任何门槛。验证：`tests.test_m9_core_data` 12/12、S1–S5 定向 57/57；全量 `/tmp/keel_m9_s6_full.log` 429 tests 仅既有 `io_batch` 高负载计时抖动失败，冷却定向重跑 `/tmp/keel_m9_s6_rerun.log` 通过。记录 D063/F053；版本保持 0.18.0。下一步：提交推送并验证 CI 六矩阵，随后启动 S7（先写 `tests/test_m9_core_agent.py` 红测）。
 - 2026-12-26：**S6 CI 实机**：`f1279e8` + `9439d44` 推送 `main`，run `51959778015` 六矩阵全部 success（macOS 队列超时后用 `--failed` 补跑）。S6 验收通过，下一步 S7。
+
+- 2026-12-26：**S7 完成**。红测 `7e8e3fd`；Agent 门禁（`agent_gate.py`）、迁移原型（`migrate.py` + `keel core migrate` 默认/json/--out/--apply）、optimize/skill 引导完成；`tests.test_m9_core_agent` 9/9、定向 89/89、全量 438 tests OK skipped=2；实测 `sum_linear(50000000)` 迁移后 48.8x（0.8209s → 0.0168s，输出一致）；记录 D064/F054。下一步：提交推送验证 CI 六矩阵，然后进入 S8。

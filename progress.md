@@ -380,3 +380,10 @@
 - 测试夹具修正：冻结 `Inst` 用 `dataclasses.replace` 篡改；C 参考基准补 `floor_mod` 对齐 Core-1 取模语义（不降低门槛）。
 - 下一步：提交实现并推送，验证 CI 六矩阵；随后进入 M9-S7 Agent Core-1 工作流与旧 Python 热函数迁移原型（先写 `tests/test_m9_core_agent.py` 红测）。
 - S6 CI：实现提交 `f1279e8` + 文档提交 `9439d44` 推送 `main`；run `51959778015` 六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success（期间 macOS 多次排队超时，`gh run rerun --failed` 补跑后全绿，未改测试/阈值）。下一步：M9-S7 Agent Core-1 工作流与旧 Python 热函数迁移原型。
+
+### M9-S7 Agent Core-1 工作流与旧 Python 热函数迁移原型（完成）
+
+- 红测：提交 `7e8e3fd`，`tests/test_m9_core_agent.py` 9 tests（Agent 门禁合法/非法中文诊断/提示词、5 类迁移三方对照、不支持写法逐条中文原因且不改源文件、migrate CLI 默认/json/--out、--apply git 干净+提案校验+备份/差异+原子写回、build/run core1-native、optimize 提示词/报告引导、SKILL.md）。
+- 实现：新增 `corelang/agent_gate.py`（PROMPT_TEMPLATE/PROMPT_SUMMARY、render_prompt、validate_agent_output、optimize_guidance）与 `corelang/migrate.py`（AST 子集校验、5 类纯函数翻译+依赖收集+样例 main、不支持项中文 reason/hint、check_source 双重兜底、--out 写候选、--apply git 干净/agent.validate_proposal/backup/diff/mkstemp+os.replace）；`cli.py` 新增 `keel core migrate` 子命令；`optimize.py` 提示词/报告/optimize.md 加入 Core-1 引导；`skills/keel/SKILL.md` 同步 Core-1 门禁与迁移用法。
+- 验证：`tests.test_m9_core_agent` 9/9；M7/M8/M9 定向 89/89；全量 `/tmp/keel_m9_s7_full.log` 438 tests OK（skipped=2，312.763s）。实测基准：`sum_linear(50000000)` Python 0.8209s vs Core-1 原生 0.0168s（48.8x，输出一致 1249999975000000）。测试夹具修正：git 仓库临时目录唯一化。
+- 文档：D064/F054/PLAN_M9/PLAN_M9_S6_S8/progress/task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。下一步：提交推送并验证 CI 六矩阵，随后 M9-S8 语料/基准/CI 六矩阵/v0.19.0 发布收尾。

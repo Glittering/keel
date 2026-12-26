@@ -623,3 +623,10 @@
 - **范围分析兼容**：复合类型值域用 `("other", -1)`，`_join_val` 必须显式分支处理 `other`，否则会误走 list 分支取 `va[2]` 越界；新指令 `variant_tag` 归为 int full，`extern` 按类型给 int/float top，`field_set/print` 无 dst。
 - **输入/输出 extern**：C 端 `core_input_i` 用 `strtoll`（拒绝空串、多余字符、超 int64，统一 `core.runtime.input_error`），`core_input_f` 用 `strtod` 拒绝空串/下划线；参考解释器按行 `splitlines()` 读取、校验后 `float()`；测试覆盖 EOF/非法/溢出与顺序敏感 extern（优化前后 main 的 `extern` 序列不变）。
 - **测试夹具两处必要修正**：① 冻结 `Inst` 不能原地改字段，用 `dataclasses.replace`；② C 参考 `%` 与 Core-1 floor `%` 负数结果不同，补 `floor_mod` 后两者结果一致（native=999862），未改性能门槛。S6 定向 57/57；全量 429 tests 仅 `io_batch` 高负载抖动，冷却定向重跑通过。
+
+## F054：M9-S7 Agent 门禁与迁移原型实现要点
+
+- **门禁契约**：`agent_gate.validate_agent_output` = `check_source` + `build_ir`，纯函数不碰磁盘；诊断字段统一 code/line/col/reason/hint，中文 reason/hint。
+- **迁移样例策略**：标量参数 int=5、float=2.5、bool=True；`list[int]=[1,2,3,4]`；record 字段 int=2,3（按字段序号）、float=1.5,2.5；因此 `sum_squares(5)=30`、`fib(5)=5`、`Box(2,3)+extra5=11`、`manhattan(5,5)=25`。
+- **迁移实现坑**：record `@dataclass` 仅允许 `dataclass`/`dataclasses.dataclass` 装饰器；`ast.unparse` 前剥离装饰器与 docstring；`visit_Attribute` 的 Call 根（`xs.append`）必须先报 method_call 不能误当 record 字段；pre-scan 未知函数调用与最终 check_source 双重兜底，任何失败 candidate=None。
+- **--apply**：`git status --porcelain --untracked-files=no` 必须为空、HEAD 存在、目标在工作区内；`agent.validate_proposal` 复用 keel.m6.ai.v1 提案校验；备份 `<stem>.core1-backup.py` 与 diff `<stem>.core1.diff` 写到 out 或源目录；写回用同目录 mkstemp + os.replace 原子替换。

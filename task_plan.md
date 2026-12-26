@@ -125,3 +125,4 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - 进度：S1 完成（语法门禁与规范，D058/F048）；S2 完成（类型/形状/别名/效应语义，D059/F049）；S3 完成（类型化 IR + 参考解释器 + IR 优化，D060/F050）；**S4 完成（最小 C11 后端与原生可执行 + 范围分析去检查，D061/F051，`tests/test_m9_core_native.py` 11/11，全量 407 tests OK skipped=2，基准 vs C 0.9687x / vs Python 13.87x）**；**S5 完成（`keel build/run` 自动分发 Core-1 原生 + 内容寻址缓存/无编译器命中/篡改拒绝 + 沙箱配额 + 中文报告/doctor，D062/F052，`tests/test_m9_core_cli.py` 10/10，全量 417 tests 中仅既有高负载计时用例抖动失败、定向重跑通过）**。下一步：S6 Core-1 v0 数据扩展与基础外部边界（`tests/test_m9_core_data.py` 先写红测）。
 
 - **M9 S6 已完成（2026-12-26）**：Core-1 record/enum/Result/Option/受限 match 与 print_*/input_* 边界；`tests/test_m9_core_data.py` 12/12；S1–S5 定向 57/57；全量 429 tests 仅既有 `io_batch` 计时抖动、定向重跑通过；D063/F053。下一步：提交推送并验证 CI 六矩阵，然后 M9-S7。
+- **M9 S7 已完成（2026-12-26）**：Agent Core-1 门禁 + 5 类旧 Python 热函数迁移 + optimize/skill 引导；红测 `7e8e3fd`；定向 89/89、全量 438 tests OK skipped=2；实测 `sum_linear(50000000)` 48.8x；D064/F054。下一步：提交推送并验证 CI 六矩阵，然后 M9-S8 语料/基准/CI 六矩阵/v0.19.0 发布收尾。
