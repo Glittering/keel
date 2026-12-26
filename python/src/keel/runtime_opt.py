@@ -25,6 +25,18 @@ _BC_TRACED: set = set()
 _MAX_BC_TRACES = 6
 
 
+def _max_bc_traces() -> int:
+    raw = os.environ.get("KEEL_BC_TRACE_MAX")
+    if raw:
+        try:
+            value = int(raw)
+            if value >= 1:
+                return value
+        except ValueError:
+            pass
+    return _MAX_BC_TRACES
+
+
 # Small inputs are faster in pure Python than through the guarded kernel
 # dispatch (ctypes call + arg/shape guards dominate empty/tiny loops). Plans
 # whose observed sequence arguments are all below this length skip the kernel
@@ -408,17 +420,24 @@ def observe(fn, name: str, line: int | None = None):
     }
 
     def wrapper(*args, **kwargs):
+        if state["traced"] or state.get("skip"):
+            return fn(*args, **kwargs)
         info = observation.get(name)
         if info is None:
             info = {"calls": 0, "signature": _describe_call(args, kwargs)}
             observation[name] = info
         info["calls"] = int(info["calls"]) + 1
+        if state.get("untraceable"):
+            # Signature is all the numeric optimizer needs from an untraceable
+            # helper; avoid per-call bookkeeping on hot library helpers.
+            state["skip"] = True
+            return fn(*args, **kwargs)
         if (
             not state["traced"]
             and not state["tracing"]
             and not kwargs
             and os.environ.get("KEEL_BC_TRACE") == "1"
-            and len(_BC_TRACES) < _MAX_BC_TRACES
+            and len(_BC_TRACES) < _max_bc_traces()
             and trace_key not in _BC_TRACED
             and not state.get("untraceable")
         ):

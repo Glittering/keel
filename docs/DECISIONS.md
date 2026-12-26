@@ -686,3 +686,15 @@
   3. 交付 `docs/OSS_BENCHMARK_M11.md`（环境/协议/复现命令/完整数据/源码定位/边界）与 `docs/PLAN_M11.md`（S1 已完成；S2 报告可见性与第三方库观测 opt-in；S3 容器写入/属性调用/字符串/dict IR 并实现 textdistance ≥10x 硬门槛；S4 闭包/生成器与 jieba 热路径 ≥2x 硬门槛；每步先写红测、阈值不得事后放宽，达不到须留档真实差距）。
 - **验证**：`tests.test_m11_real_lib_bench` 4/4；基准脚本两用例输出一致且返回码 0；不修改任何上游库源码与项目运行时代码。全量回归 467 tests 仅 3 条既有计时/缓存用例在整轮高负载下失败（`test_m6_ai` kernel.c 缓存发现、`test_m7_coverage` unpack_rows_sum 0.85x、`test_m7_optimize` 多轮候选选择噪声），冷却后定向重跑 3/3 通过，未改任何阈值或用例。
 - **边界**：本步只量化差距与制定计划，不宣称已加速 textdistance/jieba；冷跑数字包含当前 cProfile 剖析开销；jieba 字典首次加载不计入脚本内计时但计入整进程指标。
+
+
+## D069：M11-S2 —— 第三方库热点可见性与 `--observe-lib` 只读观测
+
+- **背景/证据**：S1 基准显示 textdistance/jieba 的库热点被过滤，报告只给“已加速 0 个 / 没加速 0 个”，用户无法知道是库代码、缺哪些字节码操作或是否只追踪了部分事件。S2 红测 `tests/test_m11_lib_observe.py`（5 tests）先失败后实现。
+- **决定**：
+  1. `optimizer.py` 新增 `_is_library_source`/`row_is_library_function_def`；`analyze_record` 识别首个 site-packages 真实 def 并返回 `not_supported`（只读、不改库代码），用户入口热点仍优先；`select_hotspots` 同时保留用户函数与库函数并标 `scope`。
+  2. `advice.py` 对库热点静态反汇编（`compile`+`dis`，不执行库代码）列 unsupported ops；有 `bytecode_traces` 时匹配库文件/函数/行号并写 `trace_truncated`；原因包含 site-packages、unsupported ops、`truncated=true` 时“只采集到部分事件”。`report.py` 输出“字节码阻塞”和“追踪完整性”，终端摘要对仅库热点说明只读不改库并给对应下一步。
+  3. 新增 `python/src/keel/_lib_observe.py`：仅在 `--observe-lib` 显式传入时由 `_bootstrap.py` 在入口导入前安装窄范围 import hook（模块名/包目录/`.py` 文件，可重复），导入完成后只读包裹目标模块内函数/普通方法/staticmethod/classmethod 为 `runtime_opt.observe`，记录 `library_observation`（targets/wrapped/errors）；不修改库文件。`runtime_opt` 支持 `KEEL_BC_TRACE_MAX`（opt-in 32，默认 6），已追踪/不可追踪包装器跳过后续逐次记账。
+  4. `keel build`/`keel run` 新增可重复 `--observe-lib MODULE_OR_FILE`（默认关闭，opt-in 才开启 `KEEL_BC_TRACE=1` 与 32 上限）；`runs.jsonl` 写 `library_observation`，`bytecode_traces` 传入建议引擎（含 warm 路径）。
+- **验证**：`tests.test_m11_lib_observe` 5/5；连带 `test_m11_real_lib_bench`/`test_m5_build`/`test_optimizer_analysis` 21/21；全量回归 472 tests 仅既有计时敏感用例 `test_m7_coverage.test_new_forms_reach_5x_speedup`（unpack_rows_sum 0.90x 高负载噪声）失败，冷却后定向重跑通过，未改阈值；真实库复跑：textdistance 无 opt-in 列出 `_cycled`/`_ident` + ops；`--observe-lib textdistance` 包裹 147 个函数/方法、7 个 trace 作业、`_cycled` truncated=true；`--observe-lib jieba` 列出 `gen_pfdict`/`get_DAG`/`viterbi`，退出码 0；无 opt-in 不包装库；库文件 SHA256 不变。
+- **边界**：S2 仍为 0 自动加速；`--observe-lib` 有观测开销且默认关闭；S3 才扩展 IR 追求 textdistance ≥10x。

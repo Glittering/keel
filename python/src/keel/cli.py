@@ -170,6 +170,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             aot_dir=getattr(args, "aot", None),
             no_aot=bool(getattr(args, "no_aot", False)),
             profile_startup=bool(getattr(args, "profile_startup", False)),
+            observe_libs=getattr(args, "observe_lib", None),
         )
     except FileNotFoundError:
         print(f"keel run: file not found: {args.script}", file=sys.stderr)
@@ -209,7 +210,13 @@ def cmd_build(args: argparse.Namespace) -> int:
     from .runner import run_script
 
     try:
-        result = run_script(args.script, policy=policy, out_dir=args.out, force_profile=True)
+        result = run_script(
+            args.script,
+            policy=policy,
+            out_dir=args.out,
+            force_profile=True,
+            observe_libs=getattr(args, "observe_lib", None),
+        )
     except FileNotFoundError:
         print(f"keel build: file not found: {args.script}", file=sys.stderr)
         return 2
@@ -678,6 +685,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="record startup phase timings (also via KEEL_PROFILE_STARTUP=1)",
     )
+    p_run.add_argument(
+        "--observe-lib",
+        action="append",
+        default=None,
+        metavar="MODULE_OR_FILE",
+        help="opt-in read-only observation of third-party module/package or file (repeatable)",
+    )
     _add_quota_args(p_run)
     p_run.set_defaults(func=cmd_run)
 
@@ -706,6 +720,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument(
         "--aot",
         help="also export verified kernels + keel.m7.aot.v1 manifest into this directory",
+    )
+    p_build.add_argument(
+        "--observe-lib",
+        action="append",
+        default=None,
+        metavar="MODULE_OR_FILE",
+        help="opt-in read-only observation of third-party module/package or file (repeatable)",
     )
     _add_quota_args(p_build)
     p_build.set_defaults(func=cmd_build)

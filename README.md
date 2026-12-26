@@ -278,6 +278,23 @@ keel build server.py --network allow --workspace rw --long-running
 - `keel build` 内置微基准：12.1455 ms → 0.268292 ms/次（**45.27x**，`accepted=true`）；热运行 `cache_hit=true`、`kernel_calls=105`、`fallback_calls=0`，输出一致 `RESULT 100 EXPECTED 100`
 - 完整协议、复现命令与当前边界见 [docs/OSS_BENCHMARK_M10.md](docs/OSS_BENCHMARK_M10.md)；脚本 `bench/oss_m10/run_oss_benchmark.py`。
 
+## 第三方库热点可见性与只读观测（M11-S2）
+
+当热点落在 `site-packages`/`dist-packages` 的第三方库函数/类方法里，`keel build`/`keel run` 不再只报“没加速 0 个”，而会在报告里列出库文件、函数、行号、静态反汇编得到的未支持字节码操作和原因，并明确标注 `trace_truncated`（`truncated=true` 表示“只采集到部分事件”）。Keel 只读分析，不会修改库文件。
+
+```bash
+# 默认：列出库热点 + 静态 unsupported ops（不包装库函数）
+keel build app.py --out .keel-out
+
+# 显式只读观测：临时包裹目标模块/包/文件的函数与类方法，采集首调签名与有界字节码 trace
+keel build app.py --out .keel-out --observe-lib textdistance
+keel run app.py --out .keel-out --observe-lib jieba --observe-lib /path/to/pkg/__init__.py
+```
+
+- `--observe-lib MODULE_OR_FILE` 可重复；仅在显式传入时启用，默认关闭；会带来观测开销，不影响正常语义。
+- 运行记录 `runs.jsonl` 写 `library_observation`（targets/wrapped/errors），`bytecode_traces.json` 包含库函数 trace 作业。
+- 本阶段仍不承诺第三方库自动加速（当前 0 个加速）；真实加速依赖后续 M11-S3/S4 扩展字节码 IR。实测数据与阻塞清单见 [docs/OSS_BENCHMARK_M11.md](docs/OSS_BENCHMARK_M11.md)，计划见 [docs/PLAN_M11.md](docs/PLAN_M11.md)。
+
 ## License
 
 [MIT](LICENSE) © 2026 Glittering.

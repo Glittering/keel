@@ -351,6 +351,18 @@ def _advice_markdown(record: dict[str, Any]) -> list[str]:
                 f"- 原因：{entry.get('reason')}",
             ]
         )
+        unsupported_ops = entry.get("unsupported_ops") or []
+        if unsupported_ops:
+            lines.append(
+                "- 字节码阻塞：" + "、".join(str(op) for op in unsupported_ops)
+            )
+        truncated = entry.get("trace_truncated")
+        if truncated is True:
+            lines.append(
+                "- 追踪完整性：只采集到部分事件（truncated=true），以上判断只覆盖已采集到的执行路径"
+            )
+        elif truncated is False:
+            lines.append("- 追踪完整性：已完整采集（truncated=false）")
         suggestion = entry.get("suggestion")
         if isinstance(suggestion, dict):
             lines.append(f"- 预计收益：{suggestion.get('est_gain', '—')}")
@@ -365,16 +377,19 @@ def _advice_markdown(record: dict[str, Any]) -> list[str]:
         lines.append("")
     if not_accelerated:
         script_path = _pretty_path(record, record.get("entry"))
-        lines.extend(
-            [
-                "## 下一步",
-                "",
+        lines.extend(["## 下一步", ""])
+        if any(entry.get("scope") != "library" for entry in not_accelerated):
+            lines.append(
                 f"- 按上方「改前/改后」手动修改后重跑 `keel run {script_path}`；"
                 "或配置编码 Agent 后运行 "
-                f"`keel optimize {script_path}` 自动改写并走证据门禁（配置 `KEEL_AGENT_CMD` 或 `.keel/optimize.json` 的 `agent_cmd`）。",
-                "",
-            ]
-        )
+                f"`keel optimize {script_path}` 自动改写并走证据门禁（配置 `KEEL_AGENT_CMD` 或 `.keel/optimize.json` 的 `agent_cmd`）。"
+            )
+        if any(entry.get("scope") == "library" for entry in not_accelerated):
+            lines.append(
+                "- 第三方库热点只做只读分析，Keel 不会修改库文件；可用 `--observe-lib <模块或文件>` 只读追踪其字节码阻塞，"
+                "或把需要加速的热点逻辑移到入口脚本内。"
+            )
+        lines.append("")
     return lines
 
 
@@ -781,7 +796,9 @@ def render_build_summary(
                 f" 占 {_pct(entry.get('share'))} — {entry.get('reason')}"
             )
             suggestion = entry.get("suggestion")
-            if isinstance(suggestion, dict):
+            if entry.get("scope") == "library":
+                lines.append("     说明：第三方库只读分析，不改库文件；详见报告")
+            elif isinstance(suggestion, dict):
                 gain = suggestion.get("est_gain")
                 lines.append(f"     预计收益：{gain}；改法见报告（含改前/改后代码）")
             else:
@@ -789,10 +806,15 @@ def render_build_summary(
     else:
         lines.append("  （无）")
     if not_accelerated:
-        script_path = _pretty_path(record, record.get("entry"))
-        lines.append(
-            f"下一步：按报告里的改前/改后修改，或运行 keel optimize {script_path} 接入 Agent（配置 KEEL_AGENT_CMD 或 .keel/optimize.json）"
-        )
+        if any(entry.get("scope") != "library" for entry in not_accelerated):
+            script_path = _pretty_path(record, record.get("entry"))
+            lines.append(
+                f"下一步：按报告里的改前/改后修改，或运行 keel optimize {script_path} 接入 Agent（配置 KEEL_AGENT_CMD 或 .keel/optimize.json）"
+            )
+        else:
+            lines.append(
+                "下一步：第三方库热点不会被直接改写；可用 --observe-lib 只读观察，或把热点逻辑移到入口脚本"
+            )
     lines.append(f"报告：{report_path}")
     lines.append(f"记录：{record_path}")
     return "\n".join(lines)

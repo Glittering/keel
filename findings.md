@@ -667,3 +667,12 @@
 - **瓶颈链**：① `_bootstrap._inject_observe` 只遍历入口脚本顶层 `ast.FunctionDef`，库函数/类方法不 observe；② `optimizer._is_user_source`/`advice.select_hotspots` 排除 `.venv/venv/site-packages/dist-packages`，库热点连“没加速”也不展示；③ `bytecode_trace.SUPPORTED_OPS` 缺真实库高频操作：`_cycled` 报 `BUILD_LIST/LOAD_ATTR/STORE_SUBSCR`（truncated），`get_DAG` 报 `LOAD_ATTR/BUILD_MAP/BUILD_LIST/CONTAINS_OP/BINARY_SLICE/STORE_SUBSCR`，`calc` 报 `LOAD_DEREF/STORE_SUBSCR/LOAD_ATTR/STORE_DEREF/MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE`；④ 无缓存冷跑 cProfile 剖析显著放大脚本内耗时。
 - **cProfile 热点**：textdistance `_cycled` self 822.7ms/42.8%、`base._ident` 671.5ms/35.0%、`min`/`len` 约 20%；jieba 冷启动 `gen_pfdict` 609.9ms，但稳定态热点是 `get_DAG` 317.6ms、`<genexpr>` 309.1ms、`finalseg.viterbi` 224.2ms、`max` 222.1ms。
 - **复现物**：`bench/oss_m11/run_real_lib_bench.py`、`tests/test_m11_real_lib_bench.py`（4/4）、`docs/OSS_BENCHMARK_M11.md`、`docs/PLAN_M11.md`（S1 完成，S2 可见性/opt-in 观测 → S3 IR 扩展与 textdistance ≥10x → S4 闭包/生成器与 jieba ≥2x）。
+
+
+## F059：M11-S2 第三方库热点可见性与只读观测闭环
+
+- **实现事实**：`keel build/run` 对 site-packages 热点不再静默过滤：报告列出库函数、路径、静态反汇编的 unsupported ops、原因，并按 `trace_truncated` 标注“只采集到部分事件（truncated=true）/已完整采集（truncated=false）”；`--observe-lib`（可重复，默认关闭）通过窄 import hook 只读包裹目标模块/文件内 function/method/staticmethod/classmethod，写 `library_observation` 与库 trace，不改库文件。
+- **真实库证据**：textdistance 无 opt-in 输出“没加速 2 个”：`_cycled`（`LOAD_ATTR、PUSH_NULL、BUILD_LIST、STORE_SUBSCR`）与 `_ident`（异常/切片类 ops）；`--observe-lib textdistance` 包裹 147 个函数/方法、errors=[]、7 个 trace 作业、`_cycled` truncated=true；`--observe-lib jieba` 列出 `gen_pfdict`（truncated=true）、`get_DAG`（truncated=false）、`viterbi`（truncated=false）及各自 ops，退出码 0。库源文件 SHA256 不变。
+- **性能事实**：仍为 0 个自动加速；opt-in 观测会带来开销（textdistance 脚本内由 ~0.85s 级别升至约 1.49s，build 阶段；属于显式 opt-in）；wrapper 对已追踪/不可追踪函数跳过后续逐次记账以控制开销。
+- **测试**：`tests/test_m11_lib_observe.py` 5/5（先红后绿），覆盖合成帧过滤、库热点可见性、truncated 标记、opt-in 端到端与默认不包装；库文件哈希校验；全量回归 472 tests 仅既有计时敏感用例 `test_m7_coverage.unpack_rows_sum` 高负载 0.90x，冷却后定向重跑通过。
+- **复现物**：`python/src/keel/_lib_observe.py`、`tests/test_m11_lib_observe.py`、`docs/PLAN_M11.md`（S2 完成）。

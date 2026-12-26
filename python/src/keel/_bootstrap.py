@@ -134,6 +134,32 @@ def _inject_instrument(tree, config: dict):
     return tree, changed
 
 
+def _inject_lib_observe(tree, targets: list[str]):
+    """Install the opt-in read-only library observer before user imports run."""
+    import ast
+
+    if not targets:
+        return tree, False
+    call = (
+        '__import__("keel._lib_observe", fromlist=["install"])'
+        f".install({list(targets)!r})"
+    )
+    injected = ast.parse(call).body[0]
+    doc_end = 0
+    doc_line = 1
+    if (
+        tree.body
+        and isinstance(tree.body[0], ast.Expr)
+        and isinstance(tree.body[0].value, ast.Constant)
+        and isinstance(tree.body[0].value.value, str)
+    ):
+        doc_end = 1
+        doc_line = int(getattr(tree.body[0], "end_lineno", 1) or 1)
+    ast.increment_lineno(injected, doc_line - 1)
+    tree.body.insert(doc_end, injected)
+    return tree, True
+
+
 def _exec_tree(script: str, tree) -> None:
     code = compile(tree, script, "exec")
     module_globals = {
@@ -168,6 +194,17 @@ def main(argv: list[str] | None = None) -> int:
 
     config_path = os.environ.get("KEEL_OPT_CONFIG")
     warm_mode = bool(config_path)
+    observe_targets: list[str] = []
+    raw_observe = os.environ.get("KEEL_OBSERVE_LIBS")
+    if raw_observe:
+        try:
+            parsed_observe = json.loads(raw_observe)
+            if isinstance(parsed_observe, list):
+                observe_targets = [
+                    str(item) for item in parsed_observe if isinstance(item, str) and item.strip()
+                ]
+        except (TypeError, ValueError):
+            observe_targets = []
     tree = None
     changed = False
     try:
@@ -188,6 +225,9 @@ def main(argv: list[str] | None = None) -> int:
             tree, changed = _inject_instrument(tree, config)
         else:
             tree, changed = _inject_observe(tree, source, script)
+        if observe_targets:
+            tree, lib_changed = _inject_lib_observe(tree, observe_targets)
+            changed = changed or lib_changed
     except Exception:
         tree = None
         changed = False
@@ -266,6 +306,21 @@ def main(argv: list[str] | None = None) -> int:
             "profile_skipped": skip_profile,
         },
     }
+    if observe_targets:
+        lib_observe = sys.modules.get("keel._lib_observe")
+        if lib_observe is not None:
+            try:
+                payload["library_observation"] = lib_observe.get_state()
+            except Exception:
+                pass
+        if "library_observation" not in payload:
+            payload["library_observation"] = {
+                "enabled": True,
+                "installed": False,
+                "targets": list(observe_targets),
+                "wrapped": [],
+                "errors": ["library observer hook was not installed"],
+            }
     runtime_module = sys.modules.get("keel.runtime_opt")
     if runtime_module is not None:
         try:

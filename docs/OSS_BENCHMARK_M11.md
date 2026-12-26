@@ -109,7 +109,16 @@ PYTHONPATH=python/src /tmp/keel_real_venv/bin/python bench/oss_m11/run_real_lib_
 - M11 的 textdistance/jieba 是真实库的类方法/闭包/容器操作：当前自动路径 **0 加速**、冷跑更慢。
 - 结论：Keel 的能力边界不是“Python 都一样快”，而是“落在当前观测范围 + IR 子集内的纯函数可获大幅加速”；真实主流库需要按 M11-S2（可见性与 opt-in 观测）→ S3（容器/属性/字符串 IR）→ S4（闭包/生成器与 jieba 热路径）逐步补齐。详细验收标准见 `docs/PLAN_M11.md`。
 
-## 6. 相关文件
+## 6. M11-S2 后续：报告可见性与只读观测实测（2026-12-26）
+
+S2 不改变自动加速结果（仍 0 加速），只补齐“为什么没加速”的可见性与显式只读观测：
+
+- `textdistance`（不加 `--observe-lib`）：`keel build` 现在“没加速 2 个”：`_cycled`（`LOAD_ATTR、PUSH_NULL、BUILD_LIST、STORE_SUBSCR`，占比 40.6%）、`_ident`（`PUSH_EXC_INFO、CHECK_EXC_MATCH、BINARY_SLICE、POP_EXCEPT、RERAISE、COPY`，占比 35.4%），均标注第三方库/site-packages 原因；不再出现“没加速 0 个”。
+- `textdistance --observe-lib textdistance`：只读包裹 147 个库函数/方法（`errors=[]`），`bytecode_traces.json` 7 个作业；`_cycled` 的 trace `truncated=true`，报告写“只采集到部分事件（truncated=true）”；库源文件 SHA256 前后不变。
+- `jieba --observe-lib jieba`：报告列出 `gen_pfdict`（`truncated=true`，`BUILD_MAP、LOAD_ATTR、BINARY_SLICE、STORE_SUBSCR、CONTAINS_OP…`）、`get_DAG`（`truncated=false`，`LOAD_ATTR、BUILD_MAP、BUILD_LIST、CONTAINS_OP、BINARY_SLICE、STORE_SUBSCR`）、`viterbi`（`truncated=false`，`BUILD_MAP、BUILD_LIST、STORE_DEREF、LOAD_ATTR、LOAD_DEREF、STORE_SUBSCR、MAKE_FUNCTION、SET_FUNCTION_ATTRIBUTE…`）。
+- `--observe-lib` 是显式 opt-in（默认关闭），会带来观测开销；第三步 S3 才会开始补齐这些 IR 操作并追求 textdistance ≥10x 的真实加速。
+
+## 7. 相关文件
 
 - 基准脚本：`bench/oss_m11/run_real_lib_bench.py`
 - 测试：`tests/test_m11_real_lib_bench.py`

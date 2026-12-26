@@ -63,6 +63,17 @@ Agent 契约：每轮读环境变量 `KEEL_OPTIMIZE_CONTEXT`（context JSON）�
 自动补全热点 `evaluation`，走测试保护 + 差分/fuzz + 基准证据管线；失败时报告中文原因且不破坏工作区。
 `keel build`/`keel run` 的没加速摘要与报告也会给出“下一步”（手动按改前/改后改，或接入 Agent 自动改写）。
 
+## 第三方库热点可见性与只读观测（M11-S2）
+
+`keel build`/`keel run` 遇到 `site-packages` 里的热点时，会在“没加速”列表和 `report.md` 中列出库函数、路径、unsupported ops 与原因（只读分析，不改库文件），并在 `truncated=true` 时标注“只采集到部分事件”。需要显式观测库函数时：
+
+```sh
+keel build path/to/script.py --out .keel-out --observe-lib textdistance
+keel run path/to/script.py --out .keel-out --observe-lib jieba --observe-lib /path/to/lib.py
+```
+
+`--observe-lib MODULE_OR_FILE` 可重复、默认关闭；只在显式传入时包装目标模块/函数/类方法并记录 `library_observation` 与库函数字节码 trace。当前只做原因可见性与只读观测，不承诺第三方库自动加速。
+
 ## 平台自诊断（M7-S8 `keel doctor`）
 
 ```sh

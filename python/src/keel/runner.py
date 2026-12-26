@@ -653,8 +653,14 @@ def run_script(
     aot_dir: str | Path | None = None,
     no_aot: bool = False,
     profile_startup: bool = False,
+    observe_libs: list[str] | tuple[str, ...] | None = None,
 ) -> RunResult:
     policy = policy or Policy()
+    observe_targets = [
+        str(item).strip()
+        for item in (observe_libs or [])
+        if isinstance(item, str) and str(item).strip()
+    ]
     entry_arg = str(entry)
     workspace = Path.cwd().resolve()
     entry_path = Path(entry_arg)
@@ -748,6 +754,10 @@ def run_script(
         env["KEEL_PROFILE_OUT"] = str(profile_path)
         env["KEEL_TOP_N"] = str(policy.top_n)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if observe_targets:
+            env["KEEL_OBSERVE_LIBS"] = json.dumps(observe_targets, ensure_ascii=False)
+            env["KEEL_BC_TRACE"] = "1"
+            env["KEEL_BC_TRACE_MAX"] = "32"
         env["TMPDIR"] = str(tmp_dir)
         env["TEMP"] = str(tmp_dir)
         env["TMP"] = str(tmp_dir)
@@ -917,6 +927,9 @@ def run_script(
         "warnings": [sandbox_plan.warn] if sandbox_plan.warn else [],
     }
 
+    if isinstance(payload_data, dict) and isinstance(payload_data.get("library_observation"), dict):
+        rec["library_observation"] = payload_data["library_observation"]
+
     bytecode_traces_for_advice: list[dict[str, Any]] | None = None
     compile_ms = 0.0
     if warm_plans and status == "ok":
@@ -964,6 +977,10 @@ def run_script(
                 bytecode_traces_for_advice = bytecode_traces
         except Exception as exc:  # optimization must never crash the run
             optimization = optflow.error_optimization(exc)
+    if bytecode_traces_for_advice is None and isinstance(payload_data, dict):
+        payload_traces = payload_data.get("bytecode_traces")
+        if isinstance(payload_traces, list) and payload_traces:
+            bytecode_traces_for_advice = payload_traces
     rec["optimization"] = optimization
 
     # M5: human-readable advice (accelerated list + why not + how to fix).

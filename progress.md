@@ -425,3 +425,13 @@
 - 文档：D068、F058、PLAN_M11、OSS_BENCHMARK_M11、progress、task_plan。
 - 验证：全量回归 467 tests 中 3 条既有计时/编译缓存用例在整轮高负载下失败（`test_m6_ai.test_c_kernel_candidate_compiles_verifies_and_is_adopted` 未找到 kernel.c、`test_m7_coverage.test_new_forms_reach_5x_speedup` unpack_rows_sum 0.85x、`test_m7_optimize.test_multi_round...` ir-slow 噪声）；冷却后定向重跑 3/3 通过（未改阈值/用例），日志 `/tmp/keel_m11_s1_full.log`、`/tmp/keel_m11_s1_rerun.log`。
 - 下一步：M11-S2 报告可见性与第三方库热点 opt-in 观测（先写红测：报告列出库热点/unsupported ops、显式 opt-in 只观测不改库、默认行为不变）。
+
+
+### M11-S2 第三方库热点可见性与 `--observe-lib` 只读观测（完成）
+
+- 红测：新增 `tests/test_m11_lib_observe.py`（5 tests）先失败（库热点被过滤/CLI 不识别 `--observe-lib`），实现后 5/5 通过；连带 `test_m11_real_lib_bench`/`test_m5_build`/`test_optimizer_analysis` 21/21 通过。
+- 实现：`optimizer.py` 库热点识别 + `analyze_record` not_supported；`advice.py` 保留库热点、静态 `dis` unsupported ops、trace 匹配与 truncated；`report.py` “字节码阻塞/追踪完整性”与只读说明；`_lib_observe.py` import hook 只读包装；`_bootstrap.py` 注入与 `library_observation`；`runtime_opt.py` `KEEL_BC_TRACE_MAX` 与包装器快路径；`runner.py`/`cli.py` `--observe-lib`（build/run，可重复）。
+- 真实库复跑：textdistance 无 opt-in 列出 `_cycled`/`_ident` + ops；`--observe-lib textdistance` 包裹 147 个函数/方法、7 个 trace、`_cycled` truncated=true、库文件 SHA256 不变；`--observe-lib jieba` 列出 `gen_pfdict`/`get_DAG`/`viterbi`，退出码 0。
+- 边界：仍 0 自动加速；opt-in 观测有开销且默认关闭；S3 进入 IR 扩展并追求 textdistance ≥10x。
+- 验证：全量回归 472 tests，仅既有计时敏感用例 `test_m7_coverage.test_new_forms_reach_5x_speedup` 在整轮高负载下 `unpack_rows_sum 0.90x` 失败；冷却后定向重跑通过（未改阈值/用例），日志 `/tmp/keel_m11_s2_full.log`。
+- 文档：D069、F059、PLAN_M11（S2 完成）、OSS_BENCHMARK_M11、README、skills/keel/SKILL.md、progress、task_plan。

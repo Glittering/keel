@@ -129,9 +129,13 @@ def select_hotspots(
     for row in top:
         if not isinstance(row, dict):
             continue
-        from .optimizer import row_is_function_def
+        from .optimizer import row_is_function_def, row_is_library_function_def
 
-        if not row_is_function_def(row, ws):
+        if row_is_function_def(row, ws):
+            scope = "user"
+        elif row_is_library_function_def(row, ws):
+            scope = "library"
+        else:
             continue
         resolved = _resolve(row.get("file"), ws)
         if resolved is None:
@@ -154,6 +158,7 @@ def select_hotspots(
                 "self_ms": round(self_ms, 3),
                 "cum_ms": round(float(row.get("cum_ms") or 0.0), 3),
                 "share": round(float(share), 4),
+                "scope": scope,
             }
         )
         if len(picked) >= top_n:
@@ -594,6 +599,140 @@ def _generic_advice(reason_zh: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Third-party library hotspot inspection (read-only)
+# ---------------------------------------------------------------------------
+
+
+def _iter_code_objects(code):
+    import types
+
+    yield code
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            yield from _iter_code_objects(const)
+
+
+def _static_unsupported_ops(path: Path, function: str, line: int) -> list[str]:
+    """Statically disassemble a def and list opnames outside the current IR whitelist."""
+    try:
+        import warnings
+
+        source = path.read_text(encoding="utf-8")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            module_code = compile(source, str(path), "exec")
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return []
+    candidates = [code for code in _iter_code_objects(module_code) if code.co_name == function]
+    if not candidates:
+        return []
+    exact = [code for code in candidates if code.co_firstlineno == line]
+    code = exact[0] if exact else candidates[0]
+    try:
+        import dis
+
+        from .bytecode_trace import SUPPORTED_OPS
+    except Exception:
+        return []
+    ops: list[str] = []
+    try:
+        for instruction in dis.get_instructions(code):
+            opname = instruction.opname
+            if opname not in SUPPORTED_OPS and opname not in ops:
+                ops.append(opname)
+    except Exception:
+        return []
+    return ops
+
+
+def _library_trace_for(
+    bytecode_traces: list[dict[str, Any]] | None,
+    path: Path,
+    function: str,
+    line: int,
+    ws: Path,
+) -> dict[str, Any] | None:
+    if not isinstance(bytecode_traces, list):
+        return None
+    try:
+        target = path.resolve()
+    except OSError:
+        target = path
+    best: dict[str, Any] | None = None
+    for job in bytecode_traces:
+        if not isinstance(job, dict) or job.get("function") != function:
+            continue
+        trace = job.get("trace")
+        if not isinstance(trace, dict):
+            continue
+        trace_file = _resolve(trace.get("file"), ws)
+        if trace_file is None:
+            continue
+        try:
+            trace_resolved = trace_file.resolve()
+        except OSError:
+            trace_resolved = trace_file
+        if trace_resolved != target:
+            continue
+        lines = {job.get("line"), trace.get("firstlineno")}
+        if line in lines:
+            return trace
+        if best is None:
+            best = trace
+    return best
+
+
+def _explain_library_hotspot(
+    base: dict[str, Any],
+    *,
+    path: Path,
+    function: str,
+    line: int,
+    ws: Path,
+    bytecode_traces: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    base["scope"] = "library"
+    base["category"] = "third_party_library"
+    static_ops = _static_unsupported_ops(path, function, line)
+    trace = _library_trace_for(bytecode_traces, path, function, line, ws)
+    ops: list[str] = []
+    if trace is not None:
+        raw_ops = trace.get("unsupported_ops")
+        if isinstance(raw_ops, list):
+            ops.extend(str(op) for op in raw_ops if isinstance(op, str) and op)
+    for op in static_ops:
+        if op not in ops:
+            ops.append(op)
+    base["unsupported_ops"] = ops
+    truncated = bool(trace.get("truncated")) if trace is not None else None
+    base["trace_truncated"] = truncated
+    reason = (
+        f"热点在第三方库（{path.parent.name}/{path.name}，site-packages）里，"
+        "当前自动编译只支持入口脚本内的函数，不会改写或编译库代码"
+    )
+    if ops:
+        reason += "；该函数字节码包含当前后端不支持的操作：" + "、".join(ops)
+    if truncated is True:
+        reason += (
+            "；本次字节码追踪只采集到部分事件（truncated=true），未覆盖完整执行路径"
+        )
+    elif truncated is False:
+        reason += "；本次字节码追踪已覆盖完整执行（truncated=false）"
+    base["reason"] = reason
+    base["suggestion"] = {
+        "summary": (
+            "这是第三方库代码，Keel 只读分析、不会修改库文件；"
+            "可用 `--observe-lib <模块或文件>` 显式只读追踪库函数热点，"
+            "或把需要加速的热点逻辑移到入口脚本内，等后续 IR 覆盖这些字节码操作后再自动编译。"
+        ),
+        "before": "",
+        "after": "",
+        "est_gain": "—",
+    }
+    return base
+
+
+# ---------------------------------------------------------------------------
 # Per-hotspot explanation
 # ---------------------------------------------------------------------------
 
@@ -604,6 +743,7 @@ def _explain_hotspot(
     *,
     ws: Path,
     opt: dict[str, Any] | None,
+    bytecode_traces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     function = str(hotspot["function"])
     file_text = str(hotspot["file"])
@@ -615,17 +755,32 @@ def _explain_hotspot(
         "self_ms": hotspot.get("self_ms", 0.0),
         "share": hotspot.get("share", 0.0),
         "calls": hotspot.get("calls", 0),
+        "scope": hotspot.get("scope", "user"),
         "category": "unknown",
         "reason": "",
         "internal_reason": None,
         "suggestion": None,
+        "unsupported_ops": [],
+        "trace_truncated": None,
     }
+
+    from .optimizer import _is_library_source
+
+    path = Path(file_text)
+    if _is_library_source(path, ws):
+        return _explain_library_hotspot(
+            base,
+            path=path,
+            function=function,
+            line=line,
+            ws=ws,
+            bytecode_traces=bytecode_traces,
+        )
 
     internal = (opt or {}).get("reason")
     base["internal_reason"] = internal
 
     entry_resolved = _resolve(record.get("entry"), ws)
-    path = Path(file_text)
     if entry_resolved is not None and path.resolve() != entry_resolved:
         base["category"] = "other_module"
         base["reason"] = f"热点在另一个文件（{path.name}）里，目前只支持编译入口脚本内的顶级函数"
@@ -1057,7 +1212,9 @@ def build_advice(
             and (opt_hotspot["line"] in (0, h["line"]) or opt_hotspot.get("line") in (None, h["line"]))
         )
         if is_opt_target:
-            entry = _explain_against_optimization(h, record, opt, ws=ws)
+            entry = _explain_against_optimization(
+                h, record, opt, ws=ws, bytecode_traces=bytecode_traces
+            )
         else:
             trace_reason = _trace_not_compilable_reason(
                 bytecode_traces, record, ws, h["function"], h["line"]
@@ -1074,9 +1231,12 @@ def build_advice(
                         "reason": trace_reason,
                     },
                     ws=ws,
+                    bytecode_traces=bytecode_traces,
                 )
             else:
-                entry = _explain_hotspot(h, record, ws=ws, opt=None)
+                entry = _explain_hotspot(
+                    h, record, ws=ws, opt=None, bytecode_traces=bytecode_traces
+                )
         advice["not_accelerated"].append(entry)
 
     # Optimization outcome whose function is not among the hotspots (e.g. the
@@ -1087,7 +1247,9 @@ def build_advice(
     ) and not any(
         a["function"] == opt_hotspot["function"] for a in advice["accelerated"]
     ):
-        entry = _explain_against_optimization(opt_hotspot, record, opt, ws=ws)
+        entry = _explain_against_optimization(
+            opt_hotspot, record, opt, ws=ws, bytecode_traces=bytecode_traces
+        )
         if entry is not None:
             advice["not_accelerated"].append(entry)
 
@@ -1101,15 +1263,20 @@ def _explain_against_optimization(
     opt: dict[str, Any],
     *,
     ws: Path,
+    bytecode_traces: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     status = opt.get("status")
     internal = opt.get("reason")
     if status in ("prepared", "applied"):
         # Should not be called for these; return a safe placeholder.
-        return _explain_hotspot(hotspot, record, ws=ws, opt=None)
+        return _explain_hotspot(
+            hotspot, record, ws=ws, opt=None, bytecode_traces=bytecode_traces
+        )
 
     if status == "fallback":
-        entry = _explain_hotspot(hotspot, record, ws=ws, opt=None)
+        entry = _explain_hotspot(
+            hotspot, record, ws=ws, opt=None, bytecode_traces=bytecode_traces
+        )
         entry["category"] = "guard_fallback"
         runtime = opt.get("runtime") if isinstance(opt.get("runtime"), dict) else {}
         reasons = runtime.get("reasons") or {}
@@ -1139,7 +1306,9 @@ def _explain_against_optimization(
         return entry
 
     if status == "discarded":
-        entry = _explain_hotspot(hotspot, record, ws=ws, opt=None)
+        entry = _explain_hotspot(
+            hotspot, record, ws=ws, opt=None, bytecode_traces=bytecode_traces
+        )
         verification = opt.get("verification") if isinstance(opt.get("verification"), dict) else {}
         if verification.get("kind") == "below_threshold" and verification.get("outputs_equal"):
             entry["category"] = "below_threshold"
@@ -1153,6 +1322,10 @@ def _explain_against_optimization(
         return entry
 
     if status in ("not_supported", "skipped", "error", None):
-        return _explain_hotspot(hotspot, record, ws=ws, opt=opt)
+        return _explain_hotspot(
+            hotspot, record, ws=ws, opt=opt, bytecode_traces=bytecode_traces
+        )
 
-    return _explain_hotspot(hotspot, record, ws=ws, opt=opt)
+    return _explain_hotspot(
+        hotspot, record, ws=ws, opt=opt, bytecode_traces=bytecode_traces
+    )

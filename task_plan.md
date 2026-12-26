@@ -140,4 +140,4 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 ## M11 计划（2026-12-26 起，见 `docs/PLAN_M11.md`）
 
 - 目标：真实主流库 `textdistance`/`jieba` 差距评估与自动优化能力补齐；每步测试先行、全量回归、真实数据/文档后再进入下一步。
-- 步骤状态：**S1 完成**（红测 `tests/test_m11_real_lib_bench.py` 4/4；基准脚本 `bench/oss_m11/run_real_lib_bench.py`；报告 `docs/OSS_BENCHMARK_M11.md`；实测 textdistance 0.338x、jieba 0.372x，均 0 加速且输出一致；D068/F058）。下一步：S2 报告可见性与第三方库热点 opt-in 观测（`keel build/run` 如实列出库热点/unsupported ops；默认行为不变）。
+- 步骤状态：**S1 完成**（红测 `tests/test_m11_real_lib_bench.py` 4/4；基准脚本 `bench/oss_m11/run_real_lib_bench.py`；报告 `docs/OSS_BENCHMARK_M11.md`；实测 textdistance 0.338x、jieba 0.372x，均 0 加速且输出一致；D068/F058）。**S2 完成**（红测 `tests/test_m11_lib_observe.py` 5/5；库热点可见性 + 静态 ops + truncated 标注；`--observe-lib` 可重复只读观测；textdistance 列 `_cycled`/`_ident`，opt-in 147 wrapped/7 traces；jieba 列 `gen_pfdict`/`get_DAG`/`viterbi`；仍 0 加速；D069/F059）。下一步：S3 字节码 IR 扩展（容器写入/属性调用/字符串/dict）与 textdistance ≥10x 硬门槛（先写红测）。

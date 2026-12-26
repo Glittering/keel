@@ -622,6 +622,30 @@ def _resolve(path_text: str | None, workspace: Path) -> Path | None:
 
 
 _VENDORED_SOURCE_PARTS = {".venv", "venv", "site-packages", "dist-packages"}
+_LIBRARY_SOURCE_PARTS = {"site-packages", "dist-packages"}
+
+
+def _row_matches_def(row: dict[str, Any], workspace: Path) -> tuple[Path | None, Path | None]:
+    func = row.get("func")
+    if not isinstance(func, str) or not func or func.startswith("<"):
+        return None, None
+    path = _resolve(row.get("file"), workspace)
+    if path is None:
+        return None, None
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    try:
+        tree = ast.parse(resolved.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return resolved, None
+    matched = any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == func
+        for node in ast.walk(tree)
+    )
+    return resolved, resolved if matched else None
 
 
 def row_is_function_def(row: dict[str, Any], workspace: Path) -> bool:
@@ -630,27 +654,30 @@ def row_is_function_def(row: dict[str, Any], workspace: Path) -> bool:
     Filters `<module>`, `<built-in ...>`, `<listcomp>` and other synthetic
     frames that cannot be optimized as functions.
     """
-    func = row.get("func")
-    if not isinstance(func, str) or not func or func.startswith("<"):
+    resolved, matched = _row_matches_def(row, workspace)
+    if resolved is None or matched is None:
         return False
-    path = _resolve(row.get("file"), workspace)
-    if path is None:
-        return False
+    return _is_user_source(resolved, workspace)
+
+
+def _is_library_source(path: Path, workspace: Path | None = None) -> bool:
+    """True for an installed third-party source file under site-packages."""
+    del workspace  # library files may live inside or outside the workspace
     try:
         resolved = path.resolve()
     except OSError:
         resolved = path
-    if not _is_user_source(resolved, workspace):
+    if not resolved.is_file():
         return False
-    try:
-        tree = ast.parse(resolved.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, UnicodeDecodeError):
+    return any(part in _LIBRARY_SOURCE_PARTS for part in resolved.parts)
+
+
+def row_is_library_function_def(row: dict[str, Any], workspace: Path) -> bool:
+    """True when a profile row points at a real `def` in third-party library source."""
+    resolved, matched = _row_matches_def(row, workspace)
+    if resolved is None or matched is None:
         return False
-    return any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == func
-        for node in ast.walk(tree)
-    )
+    return _is_library_source(resolved)
 
 
 def _is_user_source(path: Path, workspace: Path) -> bool:
@@ -697,7 +724,10 @@ def analyze_record(record: dict[str, Any], *, workspace: str | Path | None = Non
     - the first profile row that belongs to the entry script is analyzed;
     - a real user source file outside the entry script (an imported module)
       yields `not_supported` with an explicit reason;
-    - builtin/stdlib/site-packages/venv noise rows are skipped;
+    - a real third-party `def` under site-packages/dist-packages yields
+      `not_supported` (read-only, library code is never modified) when no
+      entry-script hotspot takes precedence;
+    - builtin/stdlib/venv noise rows and synthetic frames are skipped;
     - if the profile has only noise rows (e.g. a tiny loop dominated by import
       time), a single matching numeric reduction in the entry script is used
       as a candidate so the benchmark can still accept or discard it.
@@ -736,6 +766,8 @@ def analyze_record(record: dict[str, Any], *, workspace: str | Path | None = Non
 
     selected_row: dict[str, Any] | None = None
     selected_file: Path | None = None
+    library_row: dict[str, Any] | None = None
+    library_file: Path | None = None
     for candidate in top:
         if not isinstance(candidate, dict):
             continue
@@ -746,6 +778,11 @@ def analyze_record(record: dict[str, Any], *, workspace: str | Path | None = Non
             resolved = hotspot_file.resolve()
         except OSError:
             resolved = hotspot_file
+        if row_is_library_function_def(candidate, ws):
+            if library_row is None:
+                library_row = candidate
+                library_file = resolved
+            continue
         if not row_is_function_def(candidate, ws):
             # `<module>`, builtins and other synthetic frames are never a
             # meaningful optimization target; keep looking at real hotspots.
@@ -763,6 +800,19 @@ def analyze_record(record: dict[str, Any], *, workspace: str | Path | None = Non
                 pattern=None,
                 reason="hotspot is defined outside the entry script (imported modules are not supported yet)",
             )
+
+    if selected_row is None and library_row is not None:
+        return _base_result(
+            "not_supported",
+            function=library_row.get("func"),
+            line=library_row.get("line"),
+            file=str(library_file) if library_file is not None else str(library_row.get("file")),
+            pattern=None,
+            reason=(
+                "hotspot is in a third-party library (site-packages); "
+                "automatic compilation only supports entry-script functions, library code is not modified"
+            ),
+        )
 
     if selected_row is None:
         # The profile only contains builtin/stdlib/venv noise. Try the entry

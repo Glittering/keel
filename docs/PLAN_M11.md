@@ -1,6 +1,6 @@
 # Keel M11 计划：真实主流库差距评估与自动优化能力补齐
 
-> 状态：**S1 完成**（可复现的 textdistance/jieba 差距基准脚本 + 红测转绿 + 差距报告）；S2–S4 待实施。
+> 状态：**S1、S2 完成**（S1：可复现的 textdistance/jieba 差距基准脚本 + 红测转绿 + 差距报告；S2：第三方库热点可见性 + `--observe-lib` 只读观测）；S3–S4 待实施。
 > 背景：M10-S2 在 `TheAlgorithms/Python::is_prime` 上验证了“入口脚本顶层纯函数可获约 45–52x 核心计算加速”，但同一套 `keel build/run` 对真实主流库 `textdistance`、`jieba` 的自动优化结果是 **0 个加速**，且报告只显示 `no_hotspot` / “已加速 0 个、没加速 0 个”，用户看不到真实阻塞原因。M11 先用可复现数据把差距钉死，再按“观测 → IR → 报告/验证”分层补齐，不允许把当前 0 加速包装成已有能力。
 
 ## 背景与现状证据（S1 探针结论）
@@ -33,17 +33,33 @@
 - 在固定隔离环境跑通基准，两个用例 `all_outputs_match=True` 且返回码 0；
 - 报告如实记录“当前 0 个加速、冷跑变慢、具体 unsupported ops”，并给出 M11-S2+ 的分层计划。
 
-### M11-S2 报告可见性与第三方库观测 opt-in（待实施）
+### M11-S2 报告可见性与第三方库观测 opt-in（完成，2026-12-26）
 
 **目标**：让用户在 `keel build/run` 输出里看到“为什么没加速”，包括第三方库热点；提供显式 opt-in 的库函数/类方法观测，不改变默认安全/性能策略。
 
-**测试先行**：
-- 新红测覆盖：①第三方库热点出现在报告中（文件/函数/unsupported ops/原因，而不是“没加速 0 个”）；②`keel build --observe-lib <module-or-file>`（名称/参数在实现时定稿并写入测试）可显式纳入观测；③默认不开启时行为与 M10 一致（现有测试回归）；④库文件不得被写入/修改，仅观测；⑤报告对 `truncated=True` 明确标注“只采集到部分事件”。
+**测试先行（`tests/test_m11_lib_observe.py`，5 tests，先红后绿）**：
+1. `select_hotspots` 保留 site-packages 里真实 `def`（类方法/函数）并标 `scope=library`，仍过滤 `<module>` 等合成帧；
+2. `build_advice` + `report.md` 暴露第三方库热点的文件/函数/unsupported ops/原因，`not_accelerated` 不再为 0；
+3. `truncated=true` 的字节码追踪在建议与报告中明确写“只采集到部分事件（truncated=true）/ 追踪完整性”；
+4. `keel build app.py --out OUT --observe-lib fakelib` 在临时 site-packages 假库上端到端：`library_observation.enabled=true`、列出 wrapped 的 `run`/`run_lib`、`bytecode_traces.json` 含库文件 trace 作业、报告含第三方库说明；库文件 SHA256 前后不变；
+5. 不传 `--observe-lib` 时仍展示第三方库热点（静态反汇编 unsupported ops），但 `library_observation` 不启用、不产生库 trace。
 
-**验收标准**：
-- 对 textdistance/jieba 复跑 M11 基准：报告/JSON 中能稳定列出 `_cycled`、`get_DAG`、`calc` 等热点及对应 unsupported ops；
-- 未传 opt-in 参数时既有测试全绿；开启 opt-in 仅观测不自动改写库源码；
-- 本步不承诺加速，只需原因可解释、可定位。
+**实现**：
+- `optimizer.py`：新增 `_is_library_source` / `row_is_library_function_def`；`analyze_record` 捕获首个库热点并返回 `not_supported`（原因：热点在 site-packages，当前只支持入口脚本函数，不改库代码），保留原有用户代码选择优先级。
+- `advice.py`：`select_hotspots` 同时接受用户函数与第三方库函数并写 `scope`；对库热点静态反汇编（`compile` + `dis`，不执行库代码）列出不在 `SUPPORTED_OPS` 的操作；匹配 `bytecode_traces` 后补 `trace_truncated` 与精确 ops；原因包含“第三方库/site-packages/不支持操作/truncated”说明，建议只读分析、不改库文件。
+- `report.py`：未加速条目输出“字节码阻塞”与“追踪完整性（只采集到部分事件 truncated=true / 已完整采集 truncated=false）”；终端摘要对仅库热点给“只读分析、不改库文件”说明与对应下一步。
+- `_lib_observe.py`（新，仅显式 opt-in 时由 bootstrap 导入）：窄范围 `sys.meta_path` import hook，模块导入完成后只读包裹目标模块/文件内函数、普通方法、staticmethod/classmethod 为 `runtime_opt.observe` 包装器；不写库文件；记录 `library_observation` 状态（targets/wrapped/errors）。
+- `_bootstrap.py`：读取 `KEEL_OBSERVE_LIBS`（JSON 列表），在脚本导入之前注入 `keel._lib_observe.install(targets)`；运行结束把 `library_observation` 写入结果 payload；支持模块名、包/目录、`.py` 文件路径，可重复传 `--observe-lib`。
+- `runtime_opt.py`：trace 上限支持 `KEEL_BC_TRACE_MAX`（opt-in 时 32，默认仍 6）；已追踪或不可追踪（如 `*args`）的包装函数跳过后续逐次记账，避免库内高频小助手被包装后明显拖慢。
+- `runner.py` / `cli.py`：`keel build`/`keel run` 新增可重复参数 `--observe-lib MODULE_OR_FILE`；opt-in 且编译/剖析路径下开启 `KEEL_BC_TRACE=1`、trace 上限 32；`runs.jsonl` 记录 `library_observation`；`bytecode_traces` 传给建议引擎（含 warm 路径）。
+
+**验收结果**：
+- `tests.test_m11_lib_observe` 5/5；连带 `tests.test_m11_real_lib_bench`、`tests.test_m5_build`、`tests.test_optimizer_analysis` 21/21 通过。
+- 真实库复跑（隔离 `/tmp/keel_real_venv`）：
+  - `textdistance` 不加 opt-in：`keel build` 从“没加速 0 个”变为列出 `_cycled`（`LOAD_ATTR、PUSH_NULL、BUILD_LIST、STORE_SUBSCR`）和 `_ident`（异常/切片等 ops）及原因；
+  - `textdistance --observe-lib textdistance`：只读包裹 147 个库函数/方法（errors=[]），`bytecode_traces.json` 含 7 个库 trace 作业；`_cycled` 报告 `truncated=true` 并明确标注“只采集到部分事件”；库文件未被修改；
+  - `jieba --observe-lib jieba`：列出 `gen_pfdict`（truncated=true）、`get_DAG`（truncated=false）、`viterbi`（truncated=false）及各自 unsupported ops；退出码 0。
+- 边界：本步仍为 **0 个加速**，只解决“看得见原因 + 可显式只读观测”；`--observe-lib` 会带来观测开销（显式 opt-in，默认关闭）；真实加速仍归 S3/S4。
 
 ### M11-S3 字节码 IR 扩展（容器写入/属性调用/基础字符串）与 textdistance 真实加速（待实施）
 
