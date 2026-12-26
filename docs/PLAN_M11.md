@@ -1,6 +1,6 @@
 # Keel M11 计划：真实主流库差距评估与自动优化能力补齐
 
-> 状态：**S1、S2 完成**（S1：可复现的 textdistance/jieba 差距基准脚本 + 红测转绿 + 差距报告；S2：第三方库热点可见性 + `--observe-lib` 只读观测）；S3–S4 待实施。
+> 状态：**S1、S2 完成；S3a 完成并记录偏离（数值列表 IR 子集 + 入口 Levenshtein DP 验证），S3b 待实施（真实库类方法编译路径，textdistance ≥10x 硬门槛保留）；S4 待实施**。
 > 背景：M10-S2 在 `TheAlgorithms/Python::is_prime` 上验证了“入口脚本顶层纯函数可获约 45–52x 核心计算加速”，但同一套 `keel build/run` 对真实主流库 `textdistance`、`jieba` 的自动优化结果是 **0 个加速**，且报告只显示 `no_hotspot` / “已加速 0 个、没加速 0 个”，用户看不到真实阻塞原因。M11 先用可复现数据把差距钉死，再按“观测 → IR → 报告/验证”分层补齐，不允许把当前 0 加速包装成已有能力。
 
 ## 背景与现状证据（S1 探针结论）
@@ -61,17 +61,33 @@
   - `jieba --observe-lib jieba`：列出 `gen_pfdict`（truncated=true）、`get_DAG`（truncated=false）、`viterbi`（truncated=false）及各自 unsupported ops；退出码 0。
 - 边界：本步仍为 **0 个加速**，只解决“看得见原因 + 可显式只读观测”；`--observe-lib` 会带来观测开销（显式 opt-in，默认关闭）；真实加速仍归 S3/S4。
 
-### M11-S3 字节码 IR 扩展（容器写入/属性调用/基础字符串）与 textdistance 真实加速（待实施）
+### M11-S3a 数值列表 IR 子集与入口 Levenshtein DP 验证（完成，2026-12-27；偏离记录见下）
 
-**目标**：补齐真实库最常见阻塞：`BUILD_LIST`/`LIST_APPEND`/`STORE_SUBSCR`、受限 `LOAD_ATTR`/方法调用（至少 `list.append`）、`BINARY_SLICE`/`CONTAINS_OP`、`BUILD_MAP` 及简单字符串操作；保持类型守卫与失败回退。
+**目标（本次实际完成范围）**：扩展字节码 trace/IR/passes/codegen，支持入口脚本里的数值局部列表、受限属性方法调用、`min`/`int`、多参 `range`，并在入口脚本忠实移植的 Levenshtein DP 上验证编译与差分一致性；不修改第三方库源码。
 
-**测试先行**：
-- 红测覆盖每个新 op 的类型化 IR 构建与运行时差分（含越界、类型不匹配回退、负下标、切片边界、`dict` 键类型错误等负例）；
-- 红测以 textdistance `Levenshtein._cycled` 为端到端用例：先断言 trace 不再因上述 ops 报 unsupported；实现后断言编译成功且输出与原版完全一致。
+**测试先行**：新增 `tests/test_m11_ir_list_ops.py`（6 tests）先红后绿：
+1. `levenshtein_dp` IR 使用 `vec_lit`/`vec_repeat`/`vec_concat`/`vec_get`/`vec_set`/`min`，`prev`/`cur` 为 `intvec`；
+2. 内核与 Python 在空串/相同/不同/Unicode/长串等 9 组输入一致，非字符串参数安全 deopt；
+3. 局部 `[0]*n`、`out[0]=7`、空列表 `append`、`len` 组合正确，bool 参数按 exact-int guard 回退；
+4. 小输入（`"a","b"`，trace 只观察到 `prev` 为 range）也能编译，负下标/越界安全回退；
+5. trace 不再把 `BUILD_LIST`/`STORE_SUBSCR`/`LOAD_ATTR` 等列表操作标为 unsupported；
+6. 字符串列表本地变量仍被拒绝（不错误编译）。
 
-**验收标准**：
-- textdistance 基准中 `keel build` 能生成并通过验证；热 `keel run` 脚本内中位相对原版**明显加速**（最低验收阈值：≥10x，且输出一致；若未达到，必须按偏离规则记录真实数据与原因，不得放宽阈值）；
-- jieba `get_DAG` 的缺 op 数量显著下降（记录前后清单），但本步不承诺 jieba 全量加速。
+**实现**：
+- `bytecode_trace.py`：`SUPPORTED_OPS` 增加 `STORE_SUBSCR/BUILD_LIST/LIST_APPEND/LOAD_ATTR/LOAD_METHOD`。
+- `bytecode_ir.py`：`none` 常量类型；`_var_types_from_trace` 将非参数局部 `range`/`list`（`NoneType` 初始化，布局为 int/bool/空）稳定映射为 `intvec`；`ALLOWED_GLOBALS` 增加 `min`/`int`；`CALL` 支持 2–4 参 `min`、`int`、1/2 参 `range`、`len(intvec)`；`BUILD_LIST`（0–8 个 int/bool）、`STORE_SUBSCR`、`LOAD_ATTR append`+`CALL`、`BINARY_SUBSCR`、`BINARY_OP` 列表重复/拼接；`STORE_FAST_STORE_FAST` 对 intvec 交换/覆盖先复制旧值，避免别名写错；拒绝把 Python 输入 list 别名写进 `intvec`。
+- `bytecode_passes.py`：补充新指令的操作数字段与 liveness uses；copy-prop 不追踪 intvec move（避免可变容器别名替换）。
+- `bytecode_codegen.py`：`KeelIntVec` 及 `from_items/from_range/repeat/concat/get/set/append/assign/clear` C 辅助（负下标归一、越界/分配失败安全返回 deopt、返回前清理）；`range_init` 支持 `start`；`min`/`int_cast`（float 范围/NaN 检查）。
+
+**实测结果（真实结果，不虚报）**：
+- 入口脚本验证 `/tmp/keel_m11_run/levenshtein_entry.py`：`keel build` 识别并加速 `levenshtein_dp` **12.41x**（内核微基准 1.1795 ms → 0.095042 ms/次，5 个差分用例一致）；热 `keel run` 脚本内 0.155 s → 0.0203 s（约 **7.6x**，整脚本含 Python 循环/字符串构造开销）。证明新增 IR 子集足以让 Levenshtein DP 核心达到 ≥10x。
+- 真实库复跑（隔离 `/tmp/keel_real_venv`，1 预热 1 次重复）：textdistance 原版脚本内 0.289647 s、热 Keel 0.849256 s（plain/keel 0.341x），`opt=not_supported accel=0 not_accel=2`，输出一致；jieba 原版 0.194902 s、热 Keel 0.515920 s（0.378x），`opt=not_supported accel=0 not_accel=3`，输出一致。
+- trace 探针：`textdistance.Levenshtein._cycled` 的 `unsupported_ops` 从 `['BUILD_LIST','LOAD_ATTR','STORE_SUBSCR']` 降为 `[]`（`truncated=true`）；`jieba.Tokenizer.get_DAG` 从 6 项降为 `['BUILD_MAP','CONTAINS_OP','BINARY_SLICE']`（`truncated=false`）；`calc` 从 6 项降为 `['LOAD_DEREF','STORE_DEREF','MAKE_FUNCTION','SET_FUNCTION_ATTRIBUTE']`。
+- 静态 build 摘要：textdistance 仍 0 加速，`_cycled` 静态 unsupported 仅剩 `PUSH_NULL`；jieba `get_DAG` 缺 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE`。输出与返回码均正常。
+
+**偏离记录（按偏离规则留档，见 D070/F060）**：
+- 原 S3 计划要求“真实 textdistance 热 `keel run` ≥10x”。本次未达到：真实 textdistance 仍是库类方法（`self` 对象参数 + `self.test_func` 动态 callable 属性 + 跨模块代码加载/验证/warm 库方法 dispatch 均未实现），因此真实库自动加速仍为 0。**阈值不降低、不改写**；将其保留为 **M11-S3b 硬门槛**，S3 拆为 S3a（已完成 IR 子集）与 S3b（真实库类方法编译链路）。
+- S3b 需补齐：库方法 `self`/对象参数与 guard、库 code object 的 IR 构建、`self.test_func` 默认 `_ident` 的纯谓词特化/缓存与严格守卫、库方法 warm 注入与跨模块差分验证；完成后重新以 textdistance 真实库跑 ≥10x 验收。在 S3b 完成前不宣称 textdistance 已加速。
 
 ### M11-S4 jieba 热路径补齐与真实库综合验收（待实施）
 

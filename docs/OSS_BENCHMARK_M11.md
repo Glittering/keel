@@ -94,7 +94,7 @@ PYTHONPATH=python/src /tmp/keel_real_venv/bin/python bench/oss_m11/run_real_lib_
 | `jieba.Tokenizer.get_DAG` | `LOAD_ATTR`, `BUILD_MAP`, `BUILD_LIST`, `CONTAINS_OP`, `BINARY_SLICE`, `STORE_SUBSCR` | false | 35 |
 | `jieba.Tokenizer.calc` | `LOAD_DEREF`, `STORE_SUBSCR`, `LOAD_ATTR`, `STORE_DEREF`, `MAKE_FUNCTION`, `SET_FUNCTION_ATTRIBUTE` | false | 25 |
 
-即使手工把 `Levenshtein` 等价 DP 循环复制到入口脚本顶层，当前字节码路径仍因局部变量类型不稳定（`range` vs `list`）或 `CALL list` 不支持而保持解释执行，说明缺口同时在观测层和 IR 层。
+（M11-S1 时结论）当时即使手工把 `Levenshtein` 等价 DP 循环复制到入口脚本顶层，字节码路径仍因局部变量类型不稳定（`range` vs `list`）或 `CALL list` 不支持而保持解释执行；M11-S3a 已补齐 `intvec` 局部数值列表 IR，入口脚本 DP 实测内核 12.41x，见第 7 节。
 
 ## 4. 为什么是 0 加速（按源码定位）
 
@@ -107,7 +107,7 @@ PYTHONPATH=python/src /tmp/keel_real_venv/bin/python bench/oss_m11/run_real_lib_
 
 - M10-S2 的 `TheAlgorithms/Python::is_prime` 是入口脚本顶层纯函数、仅整数算术/循环，当前后端可完整编译：脚本内 48.52x、整进程墙钟 10.48x。
 - M11 的 textdistance/jieba 是真实库的类方法/闭包/容器操作：当前自动路径 **0 加速**、冷跑更慢。
-- 结论：Keel 的能力边界不是“Python 都一样快”，而是“落在当前观测范围 + IR 子集内的纯函数可获大幅加速”；真实主流库需要按 M11-S2（可见性与 opt-in 观测）→ S3（容器/属性/字符串 IR）→ S4（闭包/生成器与 jieba 热路径）逐步补齐。详细验收标准见 `docs/PLAN_M11.md`。
+- 结论：Keel 的能力边界不是“Python 都一样快”，而是“落在当前观测范围 + IR 子集内的纯函数可获大幅加速”；真实主流库需要按 M11-S2（可见性与 opt-in 观测）→ S3a（数值列表 IR，已完成）→ S3b（真实库类方法/跨模块验证与 textdistance ≥10x）→ S4（字典/切片/闭包与 jieba 热路径）逐步补齐。详细验收标准见 `docs/PLAN_M11.md`。
 
 ## 6. M11-S2 后续：报告可见性与只读观测实测（2026-12-26）
 
@@ -118,10 +118,20 @@ S2 不改变自动加速结果（仍 0 加速），只补齐“为什么没加�
 - `jieba --observe-lib jieba`：报告列出 `gen_pfdict`（`truncated=true`，`BUILD_MAP、LOAD_ATTR、BINARY_SLICE、STORE_SUBSCR、CONTAINS_OP…`）、`get_DAG`（`truncated=false`，`LOAD_ATTR、BUILD_MAP、BUILD_LIST、CONTAINS_OP、BINARY_SLICE、STORE_SUBSCR`）、`viterbi`（`truncated=false`，`BUILD_MAP、BUILD_LIST、STORE_DEREF、LOAD_ATTR、LOAD_DEREF、STORE_SUBSCR、MAKE_FUNCTION、SET_FUNCTION_ATTRIBUTE…`）。
 - `--observe-lib` 是显式 opt-in（默认关闭），会带来观测开销；第三步 S3 才会开始补齐这些 IR 操作并追求 textdistance ≥10x 的真实加速。
 
+## 7. M11-S3a 数值列表 IR 子集实测（2026-12-27）
+
+- 新增 IR：`intvec` 局部数值列表（`BUILD_LIST`/重复/拼接/下标读写/`append`/`len`）、`min`/`int`、双参 `range`；trace 将列表操作从 unsupported 清单移除。
+- 入口脚本 Levenshtein DP 移植（`/tmp/keel_m11_run/levenshtein_entry.py`）：`keel build` 内核微基准 **12.41x**（1.1795 ms → 0.095042 ms/次，5 个差分用例一致）；热 `keel run` 脚本内 0.155 s → 0.0203 s（约 7.6x）。
+- 真实库复跑（1 预热 1 次重复）：textdistance 原版 0.289647 s vs 热 Keel 0.849256 s（plain/keel 0.341x），输出 3600/一致；jieba 原版 0.194902 s vs 热 Keel 0.515920 s（0.378x），输出 115954/一致；两者仍 `accel=0`、`opt=not_supported`。
+- trace 探针变化：`_cycled` unsupported `[]`（原 `BUILD_LIST/LOAD_ATTR/STORE_SUBSCR`，仍 `truncated=true`）；`get_DAG` 仅剩 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE`（原 6 项）；`calc` 仅剩 `LOAD_DEREF/STORE_DEREF/MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE`（原 6 项）。
+- 真实 textdistance 尚未加速的剩余阻塞：库类方法 `self` 对象参数与 guard、`self.test_func` 动态 callable 属性、库 code object IR 构建、库方法 warm dispatch 与跨模块验证；按偏离规则保留 ≥10x 硬门槛到 S3b（D070/F060）。
+
 ## 7. 相关文件
 
 - 基准脚本：`bench/oss_m11/run_real_lib_bench.py`
 - 测试：`tests/test_m11_real_lib_bench.py`
 - 原始采样 JSON（本次运行临时产物）：`/tmp/keel_m11_result.json`
 - 计划：`docs/PLAN_M11.md`
-- 决策/发现：`docs/DECISIONS.md`（D068）、`findings.md`（F058）
+- 决策/发现：`docs/DECISIONS.md`（D068/D069/D070）、`findings.md`（F058/F059/F060）
+- S3a 测试：`tests/test_m11_ir_list_ops.py`（6 tests）
+- S3a 采样 JSON：`/tmp/keel_m11_s3_result.json`

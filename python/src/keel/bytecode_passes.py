@@ -59,7 +59,14 @@ _OPERAND_FIELDS = {
     "field_get": ("src",),
     "enum_init": ("src",),
     "zip_init": ("src_a", "src_b"),
-    "range_init": ("stop",),
+    "range_init": ("start", "stop"),
+    "vec_repeat": ("src", "times"),
+    "vec_concat": ("left", "right"),
+    "vec_get": ("container", "index"),
+    "vec_set": ("container", "index", "value"),
+    "vec_append": ("container", "value"),
+    "vec_len": ("src",),
+    "int_cast": ("src",),
 }
 
 
@@ -145,6 +152,14 @@ def _instr_uses(instr: Mapping[str, Any]) -> set[str]:
         value = instr.get(field)
         if isinstance(value, str):
             uses.add(value)
+    if instr.get("op") == "vec_lit":
+        for value in instr.get("items") or []:
+            if isinstance(value, str):
+                uses.add(value)
+    if instr.get("op") == "min":
+        for value in instr.get("args") or []:
+            if isinstance(value, str):
+                uses.add(value)
     return uses
 
 
@@ -296,6 +311,8 @@ def _copy_step(
             if (
                 src_type is not None
                 and dst_type == src_type
+                and dst_type != "intvec"
+                and src_type != "intvec"
                 and not (isinstance(src, str) and src == dst)
             ):
                 state[dst] = _copy_operand(src)

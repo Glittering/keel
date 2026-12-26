@@ -242,6 +242,12 @@ typedef struct {
     int64_t stop;
 } KeelRange;
 
+typedef struct {
+    int64_t* data;
+    int64_t len;
+    int64_t cap;
+} KeelIntVec;
+
 static void keel_num_free(KeelNumCache* c);
 
 static void keel_shadow_free(KeelShadow* s) {
@@ -1257,6 +1263,97 @@ static int keel_fmod_py_op(double a, double b, double* out) {
 }
 
 
+static void keel_intvec_clear(KeelIntVec* v) {
+    free(v->data);
+    v->data = NULL;
+    v->len = 0;
+    v->cap = 0;
+}
+static int keel_intvec_reserve(KeelIntVec* v, int64_t need) {
+    if (need < 0) return 0;
+    if (need <= v->cap) return 1;
+    int64_t cap = v->cap > 0 ? v->cap : 4;
+    while (cap < need) {
+        if (cap > INT64_MAX / 2) return 0;
+        cap *= 2;
+    }
+    if (cap > (int64_t)(SIZE_MAX / sizeof(int64_t))) return 0;
+    int64_t* data = (int64_t*)realloc(v->data, (size_t)cap * sizeof(int64_t));
+    if (!data) return 0;
+    v->data = data;
+    v->cap = cap;
+    return 1;
+}
+static int keel_intvec_assign(KeelIntVec* dst, const KeelIntVec* src) {
+    if (dst == src) return 1;
+    if (!keel_intvec_reserve(dst, src->len)) return 0;
+    if (src->len > 0) memcpy(dst->data, src->data, (size_t)src->len * sizeof(int64_t));
+    dst->len = src->len;
+    return 1;
+}
+static int keel_intvec_from_items(KeelIntVec* dst, int64_t n, const int64_t* items) {
+    if (n < 0) return 0;
+    if (!keel_intvec_reserve(dst, n)) return 0;
+    if (n > 0) memcpy(dst->data, items, (size_t)n * sizeof(int64_t));
+    dst->len = n;
+    return 1;
+}
+static int keel_intvec_from_range(KeelIntVec* dst, const KeelRange* r) {
+    int64_t n = r->stop > r->cur ? r->stop - r->cur : 0;
+    if (!keel_intvec_reserve(dst, n)) return 0;
+    for (int64_t i = 0; i < n; i++) dst->data[i] = r->cur + i;
+    dst->len = n;
+    return 1;
+}
+static int keel_intvec_repeat(KeelIntVec* dst, const KeelIntVec* src, int64_t times) {
+    if (times <= 0 || src->len == 0) { dst->len = 0; return 1; }
+    if (src->len > INT64_MAX / times) return 0;
+    int64_t total = src->len * times;
+    if (!keel_intvec_reserve(dst, total)) return 0;
+    for (int64_t k = 0; k < times; k++) {
+        memcpy(dst->data + k * src->len, src->data, (size_t)src->len * sizeof(int64_t));
+    }
+    dst->len = total;
+    return 1;
+}
+static int keel_intvec_concat(KeelIntVec* dst, const KeelIntVec* a, const KeelIntVec* b) {
+    if (a->len > INT64_MAX - b->len) return 0;
+    int64_t total = a->len + b->len;
+    if (!keel_intvec_reserve(dst, total)) return 0;
+    if (a->len > 0) memcpy(dst->data, a->data, (size_t)a->len * sizeof(int64_t));
+    if (b->len > 0) memcpy(dst->data + a->len, b->data, (size_t)b->len * sizeof(int64_t));
+    dst->len = total;
+    return 1;
+}
+static int keel_intvec_get(const KeelIntVec* v, int64_t idx, int64_t* out) {
+    if (idx < 0) idx += v->len;
+    if (idx < 0 || idx >= v->len) return 0;
+    *out = v->data[idx];
+    return 1;
+}
+static int keel_intvec_set(KeelIntVec* v, int64_t idx, int64_t value) {
+    if (idx < 0) idx += v->len;
+    if (idx < 0 || idx >= v->len) return 0;
+    v->data[idx] = value;
+    return 1;
+}
+static int keel_intvec_append(KeelIntVec* v, int64_t value) {
+    if (v->len == INT64_MAX) return 0;
+    if (!keel_intvec_reserve(v, v->len + 1)) return 0;
+    v->data[v->len++] = value;
+    return 1;
+}
+static int keel_float_to_int(double x, int64_t* out) {
+    if (!isfinite(x)) return 0;
+    if (x < -9223372036854775808.0 || x >= 9223372036854775808.0) return 0;
+    *out = (int64_t)x;
+    return 1;
+}
+static void keel_range_init_from(KeelRange* r, int64_t start, int64_t stop) {
+    r->cur = start;
+    r->stop = stop;
+}
+
 static void keel_range_init(KeelRange* r, int64_t stop) {
     r->cur = 0;
     r->stop = stop;
@@ -1416,6 +1513,8 @@ def _const_type(value: Any) -> str:
         return "int"
     if isinstance(value, float):
         return "float"
+    if value is None:
+        return "none"
     raise BCCompileError(f"unsupported constant {value!r}")
 
 
@@ -1439,6 +1538,8 @@ def _ctype(type_name: str) -> str:
         return "int32_t"
     if type_name in ("list", "tuple", "str"):
         return "PyObject*"
+    if type_name == "intvec":
+        return "KeelIntVec"
     if type_name == "str_iter":
         return "KeelIter"
     if type_name.startswith("record<"):
@@ -3107,6 +3208,11 @@ def generate_c(
             lines.append(f"    int32_t {_cname(name)} = 0;")
         elif tname in ("list", "tuple", "str"):
             lines.append(f"    PyObject* {_cname(name)} = NULL;")
+        elif tname == "intvec":
+            lines.append(
+                f"    KeelIntVec {_cname(name)}; memset(&{_cname(name)}, 0, "
+                f"sizeof({_cname(name)}));"
+            )
         elif tname.startswith("record<"):
             lines.append(
                 f"    KeelRecord {_cname(name)}; memset(&{_cname(name)}, 0, "
@@ -3171,7 +3277,19 @@ def generate_c(
             continue
         for instr in block.get("instrs") or []:
             lines.extend(_gen_instr(instr, vars_table))
-        lines.extend(_gen_term(block, vars_table, index, block_list, abi))
+        term_lines = _gen_term(block, vars_table, index, block_list, abi)
+        intvec_vars = [n for n, t in vars_table.items() if t == "intvec"]
+        if intvec_vars:
+            cleanup = " ".join(f"keel_intvec_clear(&{_cname(n)});" for n in intvec_vars)
+            adjusted: list[str] = []
+            for line in term_lines:
+                stripped = line.lstrip()
+                if "KEEL_RET(0)" in line and not stripped.startswith("if"):
+                    adjusted.append(f"    {cleanup} {stripped}")
+                else:
+                    adjusted.append(line)
+            term_lines = adjusted
+        lines.extend(term_lines)
 
     lines.append("    KEEL_RET(1);")
     lines.append("}")
@@ -3185,9 +3303,95 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
         dst = instr["dst"]
         dst_type = instr.get("type") or vars_table.get(dst)
         src = instr["src"]
-        src_expr = _expr(src)
         src_type = _operand_type(src, vars_table)
+        if dst_type == "intvec":
+            if src_type == "none":
+                return [f"    keel_intvec_clear(&{_cname(dst)});"]
+            src_expr = _expr(src)
+            if src_type == "range":
+                return [
+                    f"    if (!keel_intvec_from_range(&{_cname(dst)}, &{src_expr})) KEEL_RET(1);"
+                ]
+            if src_type == "intvec":
+                return [
+                    f"    if (!keel_intvec_assign(&{_cname(dst)}, &{src_expr})) KEEL_RET(1);"
+                ]
+            raise BCCompileError(
+                f"cannot move {src_type!r} into intvec local {dst!r}"
+            )
+        src_expr = _expr(src)
         return [_assign(dst, src_expr, dst_type, src_type)]
+    if op == "vec_lit":
+        dst = _cname(instr["dst"])
+        items = instr.get("items") or []
+        if not items:
+            return [f"    {dst}.len = 0;"]
+        vals = ", ".join(f"(int64_t)({_expr(item)})" for item in items)
+        return [
+            f"    {{ const int64_t _items[{len(items)}] = {{{vals}}};",
+            f"      if (!keel_intvec_from_items(&{dst}, {len(items)}, _items)) KEEL_RET(1); }}",
+        ]
+    if op == "vec_repeat":
+        dst = _cname(instr["dst"])
+        src = _cname(instr["src"])
+        times = _expr(instr["times"])
+        return [
+            f"    if (!keel_intvec_repeat(&{dst}, &{src}, (int64_t)({times}))) KEEL_RET(1);"
+        ]
+    if op == "vec_concat":
+        dst = _cname(instr["dst"])
+        left = _cname(instr["left"])
+        right = _cname(instr["right"])
+        return [
+            f"    if (!keel_intvec_concat(&{dst}, &{left}, &{right})) KEEL_RET(1);"
+        ]
+    if op == "vec_get":
+        dst = _cname(instr["dst"])
+        container = _cname(instr["container"])
+        index = _expr(instr["index"])
+        return [
+            f"    if (!keel_intvec_get(&{container}, (int64_t)({index}), &{dst})) KEEL_RET(1);"
+        ]
+    if op == "vec_set":
+        container = _cname(instr["container"])
+        index = _expr(instr["index"])
+        value = _expr(instr["value"])
+        return [
+            f"    if (!keel_intvec_set(&{container}, (int64_t)({index}), (int64_t)({value}))) KEEL_RET(1);"
+        ]
+    if op == "vec_append":
+        container = _cname(instr["container"])
+        value = _expr(instr["value"])
+        return [
+            f"    if (!keel_intvec_append(&{container}, (int64_t)({value}))) KEEL_RET(1);"
+        ]
+    if op == "vec_len":
+        dst = _cname(instr["dst"])
+        src = _cname(instr["src"])
+        return [f"    {dst} = {src}.len;"]
+    if op == "min":
+        dst = _cname(instr["dst"])
+        args = instr.get("args") or []
+        rtype = instr.get("type")
+        if not args:
+            raise BCCompileError("min instruction needs arguments")
+        if rtype == "float":
+            cmpop = "double"
+            exprs = [_as_double(a, vars_table) for a in args]
+        else:
+            cmpop = "int64_t"
+            exprs = [f"(int64_t)({_expr(a)})" for a in args]
+        out = [f"    {dst} = ({cmpop})({exprs[0]});"]
+        for expr in exprs[1:]:
+            out.append(f"    {{ {cmpop} _m = ({cmpop})({expr}); if (_m < {dst}) {dst} = _m; }}")
+        return out
+    if op == "int_cast":
+        dst = _cname(instr["dst"])
+        src_type = instr.get("src_type")
+        src = _expr(instr["src"])
+        if src_type == "float":
+            return [f"    if (!keel_float_to_int({src}, &{dst})) KEEL_RET(1);"]
+        return [f"    {dst} = (int64_t)({src});"]
     if op == "str_iter_init":
         dst = _cname(instr["dst"])
         src = _expr(instr["src"])
@@ -3282,6 +3486,9 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
     if op == "range_init":
         dst = _cname(instr["dst"])
         stop = _expr(instr["stop"])
+        if "start" in instr:
+            start = _expr(instr["start"])
+            return [f"    keel_range_init_from(&{dst}, {start}, {stop});"]
         return [f"    keel_range_init(&{dst}, {stop});"]
     if op == "subscr":
         dst = _cname(instr["dst"])

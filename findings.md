@@ -676,3 +676,14 @@
 - **性能事实**：仍为 0 个自动加速；opt-in 观测会带来开销（textdistance 脚本内由 ~0.85s 级别升至约 1.49s，build 阶段；属于显式 opt-in）；wrapper 对已追踪/不可追踪函数跳过后续逐次记账以控制开销。
 - **测试**：`tests/test_m11_lib_observe.py` 5/5（先红后绿），覆盖合成帧过滤、库热点可见性、truncated 标记、opt-in 端到端与默认不包装；库文件哈希校验；全量回归 472 tests 仅既有计时敏感用例 `test_m7_coverage.unpack_rows_sum` 高负载 0.90x，冷却后定向重跑通过。
 - **复现物**：`python/src/keel/_lib_observe.py`、`tests/test_m11_lib_observe.py`、`docs/PLAN_M11.md`（S2 完成）。
+
+
+
+## F060：M11-S3a 数值列表 IR 实现与入口 Levenshtein DP 实测
+
+- **实现要点**：`bytecode_trace.SUPPORTED_OPS` 增 `STORE_SUBSCR/BUILD_LIST/LIST_APPEND/LOAD_ATTR/LOAD_METHOD`；`bytecode_ir` 将非参数局部 `range`/`list`（含 `NoneType` 初始化，布局 int/bool/空）识别为 `intvec`；新增 `vec_lit/vec_repeat/vec_concat/vec_get/vec_set/vec_append/vec_len/min/int_cast` 与 `range_init(start)`；`STORE_FAST_STORE_FAST` 对 intvec 同名旧值先复制临时变量；拒绝把输入 list 别名写入 intvec；`bytecode_passes` 补新指令操作数/liveness 且对 intvec move 禁用 copy-prop（防止容器别名被错误替换）；`bytecode_codegen` 新增 `KeelIntVec` C 辅助（负下标、越界、分配失败 deopt、返回清理）。
+- **实测数据（macOS arm64 / Python 3.13.15，真实结果）**：入口脚本 `levenshtein_dp`：`keel build` 加速 **12.41x**（1.1795 ms → 0.095042 ms/次，5 差分用例一致）；热 `keel run` 脚本内 0.155186 s → 0.020272 s（约 7.6x，输出 `RESULT 13200` 一致）。真实库（1 预热 1 次重复）：textdistance 原版 0.289647 s vs 热 Keel 0.849256 s（0.341x，0 加速，输出 3600 一致）；jieba 原版 0.194902 s vs 热 Keel 0.515920 s（0.378x，0 加速，输出 115954 一致）。
+- **trace 变化**：`textdistance.Levenshtein._cycled` unsupported_ops `[]`（原 3 项，truncated=true）；`jieba.Tokenizer.get_DAG` `['BUILD_MAP','CONTAINS_OP','BINARY_SLICE']`（原 6 项）；`calc` `['LOAD_DEREF','STORE_DEREF','MAKE_FUNCTION','SET_FUNCTION_ATTRIBUTE']`（原 6 项）。静态 build 摘要 textdistance `_cycled` 仅剩 `PUSH_NULL`。
+- **剩余真实库阻塞**：文本距离热点是库类方法，需处理 `self` 对象参数/guard、库 code object IR 构建、`self.test_func` 动态 callable 属性（默认 `Base._ident` 为 varargs+set/len+try/except）特化与严格守卫、warm 库方法 dispatch 与跨模块差分验证；`jieba` 还需 `BUILD_MAP`/`BINARY_SLICE`/`CONTAINS_OP` 与闭包/生成器表达式。故按偏离规则保留 ≥10x 硬门槛到 S3b（D070）。
+- **测试同步**：`tests/test_m6_trace.py` 的 unsupported 样本从 `with_method`（`LOAD_ATTR`，现已 trace 支持）换成 `with_slice`（`BINARY_SLICE` 仍不支持）；`tests/test_m11_lib_observe.py` 假库 `Worker.run` 增加 `{0: 1}` + `0 in mapping` 并断言 `BUILD_MAP`，保持“第三方库热点阻塞可见”的原测试意图；未降低任何阈值。
+- **复现物**：`tests/test_m11_ir_list_ops.py`、`/tmp/keel_m11_s3_result.json`、`docs/PLAN_M11.md`、`docs/OSS_BENCHMARK_M11.md` 第 7 节。

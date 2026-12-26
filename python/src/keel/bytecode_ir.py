@@ -30,7 +30,7 @@ from typing import Any, Callable, Mapping
 SCHEMA = "keel.m6.ir.v1"
 
 NUMERIC_TYPES = frozenset({"int", "float", "bool"})
-ALLOWED_GLOBALS = frozenset({"len", "range", "enumerate", "zip"})
+ALLOWED_GLOBALS = frozenset({"len", "range", "enumerate", "zip", "min", "int"})
 MAX_TUPLE = 4
 MAX_INLINE_DEPTH = 3
 MAX_HELPER_INSTRS = 64
@@ -87,6 +87,8 @@ def _type_of_const(value: Any, offset: int) -> str:
         return "float"
     if isinstance(value, str):
         return "str"
+    if value is None:
+        return "none"
     if isinstance(value, types.CodeType):
         raise NotCompilable(
             f"unsupported generator expression (code object constant) at offset {offset}"
@@ -160,6 +162,8 @@ def _item_key(item: Mapping[str, Any]) -> tuple:
         return ("tuple", tuple(operands))
     if "builtin" in item:
         return ("builtin", item["builtin"])
+    if "method" in item:
+        return ("method", item["method"], item.get("container"))
     if "const" in item:
         return ("const", item["const"], item["type"])
     return ("var", item["name"], item["type"])
@@ -177,16 +181,38 @@ def _clean_stack(stack: list[dict[str, Any]], offset: int) -> None:
             )
 
 
-def _var_types_from_trace(trace: Mapping[str, Any] | None) -> dict[str, str]:
+def _var_types_from_trace(
+    trace: Mapping[str, Any] | None,
+    arg_names: tuple[str, ...] | list[str] = (),
+    container_layouts: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
     if not isinstance(trace, Mapping):
         raise NotCompilable("missing type trace (pass trace=trace_function(...))")
+    args = set(arg_names)
+    layouts = container_layouts or {}
     var_types: dict[str, str] = {}
     for name, types in (trace.get("locals_types") or {}).items():
         unique = list(dict.fromkeys(types or []))
         if not unique:
             continue
+        layout = layouts.get(name)
+        elem = layout.get("elem") if isinstance(layout, Mapping) else None
         if len(unique) > 1:
+            if (
+                name not in args
+                and set(unique) <= {"range", "list", "NoneType"}
+                and ("range" in unique or "list" in unique)
+                and elem in (None, "empty", "int", "bool")
+            ):
+                var_types[name] = "intvec"
+                continue
             raise NotCompilable(f"unstable type for local {name!r}: {unique}")
+        if unique[0] == "range" and name not in args:
+            var_types[name] = "intvec"
+            continue
+        if unique[0] == "list" and name not in args and elem in (None, "empty", "int", "bool"):
+            var_types[name] = "intvec"
+            continue
         var_types[name] = unique[0]
     return var_types
 
@@ -816,14 +842,14 @@ def build_ir(
                 return candidate
         return None
 
-    var_types = _var_types_from_trace(trace)
     arg_names = list(code.co_varnames[: code.co_argcount])
+    container_layouts = _container_layouts_from_trace(trace)
+    var_types = _var_types_from_trace(trace, arg_names, container_layouts)
     for name in arg_names:
         if name not in var_types:
             raise NotCompilable(f"missing type feedback for arg {name!r}")
     arg_types = [var_types[name] for name in arg_names]
     container_elems = _container_elems_from_trace(trace)
-    container_layouts = _container_layouts_from_trace(trace)
 
     instructions = list(dis.get_instructions(code))
     if not instructions:
@@ -1099,12 +1125,22 @@ def build_ir(
                 tname = vtype
             elif vtype == "char":
                 tname = "char"
+            elif vtype == "none":
+                tname = var_types.get(name)
+                if tname != "intvec":
+                    raise NotCompilable(
+                        f"unsupported local type {vtype!r} for {name!r} at offset {offset}"
+                    )
             else:
                 if vtype == "str" or vtype == "dict":
                     raise NotCompilable(
                         f"unsupported local type {vtype!r} for {name!r} at offset {offset}"
                     )
                 tname = var_types.get(name) or vtype
+                if tname == "intvec" and vtype == "list":
+                    raise NotCompilable(
+                        f"aliasing a Python list into numeric local {name!r} is not supported at offset {offset}"
+                    )
             var_types[name] = tname
             vars_table[name] = tname
             instrs_out.append(
@@ -1190,6 +1226,33 @@ def build_ir(
                     )
                 args = [pop(offset) for _ in range(nargs)][::-1]
                 target = pop(offset)
+                if target.get("type") == "vec_method":
+                    if target.get("method") == "append":
+                        if nargs != 1:
+                            raise NotCompilable(
+                                f"list.append() expects 1 argument at offset {offset}"
+                            )
+                        arg = args[0]
+                        if arg.get("type") not in ("int", "bool"):
+                            raise NotCompilable(
+                                f"list.append() value must be int/bool at offset {offset}: {arg.get('type')!r}"
+                            )
+                        name = target.get("container")
+                        instrs_out.append(
+                            {
+                                "op": "vec_append",
+                                "dst": name,
+                                "container": name,
+                                "value": operand(arg, offset),
+                                "type": "none",
+                            }
+                        )
+                        stack.append({"const": None, "type": "none"})
+                        idx += 1
+                        continue
+                    raise NotCompilable(
+                        f"unsupported list method {target.get('method')!r} at offset {offset}"
+                    )
                 if target.get("type") == "helper":
                     helper_name = target.get("helper")
                     helper_code = _resolve_helper_code(helper_name)
@@ -1202,7 +1265,7 @@ def build_ir(
                     )
                     idx += 1
                     continue
-                if nargs not in (1, 2):
+                if nargs < 1 or nargs > 4:
                     raise NotCompilable(
                         f"unsupported CALL with {nargs} args at offset {offset}"
                     )
@@ -1211,6 +1274,63 @@ def build_ir(
                     raise NotCompilable(
                         f"unsupported CALL to {builtin!r} at offset {offset}"
                     )
+                if builtin == "min":
+                    if nargs < 2:
+                        raise NotCompilable(
+                            f"min() expects at least 2 arguments at offset {offset}"
+                        )
+                    arg_types_min = [arg.get("type") for arg in args]
+                    if all(t in ("int", "bool") for t in arg_types_min):
+                        min_type = "int"
+                    elif all(t == "float" for t in arg_types_min):
+                        min_type = "float"
+                    else:
+                        raise NotCompilable(
+                            f"min() arguments must share numeric type at offset {offset}: {arg_types_min}"
+                        )
+                    operands: list[Any] = []
+                    for arg in args:
+                        if "values" in arg or "builtin" in arg:
+                            raise NotCompilable(
+                                f"unsupported min() argument at offset {offset}"
+                            )
+                        operands.append(operand(arg, offset))
+                    dst = new_temp("t", min_type)
+                    instrs_out.append(
+                        {
+                            "op": "min",
+                            "dst": dst,
+                            "args": operands,
+                            "types": arg_types_min,
+                            "type": min_type,
+                        }
+                    )
+                    stack.append({"name": dst, "type": min_type})
+                    idx += 1
+                    continue
+                if builtin == "int":
+                    if nargs != 1:
+                        raise NotCompilable(f"int() expects 1 argument at offset {offset}")
+                    arg = args[0]
+                    if arg.get("type") not in ("int", "bool", "float"):
+                        raise NotCompilable(
+                            f"int() expects numeric argument at offset {offset}: {arg.get('type')!r}"
+                        )
+                    if "values" in arg or "builtin" in arg:
+                        raise NotCompilable(f"unsupported int() argument at offset {offset}")
+                    dst = new_temp("t", "int")
+                    instrs_out.append(
+                        {
+                            "op": "int_cast",
+                            "dst": dst,
+                            "src": operand(arg, offset),
+                            "src_type": arg.get("type"),
+                            "type": "int",
+                        }
+                    )
+                    stack.append({"name": dst, "type": "int"})
+                    idx += 1
+                    continue
                 if builtin == "zip":
                     if nargs != 2:
                         raise NotCompilable(
@@ -1250,6 +1370,24 @@ def build_ir(
                         }
                     )
                     stack.append({"name": dst, "type": ztype})
+                elif builtin == "range" and nargs == 2:
+                    range_start, range_stop = args
+                    for arg in (range_start, range_stop):
+                        if arg.get("type") not in ("int", "bool") or "values" in arg or "builtin" in arg:
+                            raise NotCompilable(
+                                f"range() expects int arguments at offset {offset}: {arg.get('type')!r}"
+                            )
+                    dst = new_temp("rg", "range")
+                    instrs_out.append(
+                        {
+                            "op": "range_init",
+                            "dst": dst,
+                            "start": operand(range_start, offset),
+                            "stop": operand(range_stop, offset),
+                            "type": "range",
+                        }
+                    )
+                    stack.append({"name": dst, "type": "range"})
                 elif nargs != 1:
                     raise NotCompilable(
                         f"unsupported CALL with {nargs} args at offset {offset}"
@@ -1257,7 +1395,22 @@ def build_ir(
                 else:
                     arg = args[0]
                     if builtin == "len":
-                        if arg.get("type") == "str":
+                        if arg.get("type") == "intvec":
+                            if "values" in arg or "builtin" in arg:
+                                raise NotCompilable(
+                                    f"len() expects a list variable at offset {offset}"
+                                )
+                            dst = new_temp("t", "int")
+                            instrs_out.append(
+                                {
+                                    "op": "vec_len",
+                                    "dst": dst,
+                                    "src": operand(arg, offset),
+                                    "type": "int",
+                                }
+                            )
+                            stack.append({"name": dst, "type": "int"})
+                        elif arg.get("type") == "str":
                             if "values" in arg or "builtin" in arg:
                                 raise NotCompilable(
                                     f"len() expects a string variable at offset {offset}"
@@ -1339,6 +1492,26 @@ def build_ir(
                     raise NotCompilable(f"unexpected STORE_FAST_STORE_FAST at {offset}")
                 first = pop(offset)
                 second = pop(offset)
+                for slot, item in enumerate((first, second)):
+                    if (
+                        isinstance(item, Mapping)
+                        and item.get("name") in names
+                        and item.get("type") == "intvec"
+                    ):
+                        tmp = new_temp("t", "intvec")
+                        instrs_out.append(
+                            {
+                                "op": "move",
+                                "dst": tmp,
+                                "src": item["name"],
+                                "type": "intvec",
+                            }
+                        )
+                        item = {"name": tmp, "type": "intvec"}
+                        if slot == 0:
+                            first = item
+                        else:
+                            second = item
                 store_local(names[0], first, offset)
                 store_local(names[1], second, offset)
             elif op == "BINARY_OP" and ins.argrepr == "[]":
@@ -1358,21 +1531,57 @@ def build_ir(
                     )
                 right = pop(offset)
                 left = pop(offset)
-                left_op = operand(left, offset)
-                right_op = operand(right, offset)
-                rtype = _result_type(kind, left["type"], right["type"], offset)
-                dst = new_temp("t", rtype)
-                instrs_out.append(
-                    {
-                        "op": "binop",
-                        "dst": dst,
-                        "kind": kind,
-                        "left": left_op,
-                        "right": right_op,
-                        "type": rtype,
-                    }
-                )
-                stack.append({"name": dst, "type": rtype})
+                lt, rt = left.get("type"), right.get("type")
+                if lt == "intvec" or rt == "intvec":
+                    if kind == "mul" and lt == "intvec" and rt in ("int", "bool"):
+                        src_item, times_item = left, right
+                    elif kind == "mul" and rt == "intvec" and lt in ("int", "bool"):
+                        src_item, times_item = right, left
+                    elif kind == "add" and lt == "intvec" and rt == "intvec":
+                        src_item, times_item = None, None
+                    else:
+                        raise NotCompilable(
+                            f"unsupported numeric list binary op {kind!r} at offset {offset}"
+                        )
+                    dst = new_temp("t", "intvec")
+                    if kind == "add":
+                        instrs_out.append(
+                            {
+                                "op": "vec_concat",
+                                "dst": dst,
+                                "left": operand(left, offset),
+                                "right": operand(right, offset),
+                                "type": "intvec",
+                            }
+                        )
+                    else:
+                        assert src_item is not None and times_item is not None
+                        instrs_out.append(
+                            {
+                                "op": "vec_repeat",
+                                "dst": dst,
+                                "src": operand(src_item, offset),
+                                "times": operand(times_item, offset),
+                                "type": "intvec",
+                            }
+                        )
+                    stack.append({"name": dst, "type": "intvec"})
+                else:
+                    left_op = operand(left, offset)
+                    right_op = operand(right, offset)
+                    rtype = _result_type(kind, lt, rt, offset)
+                    dst = new_temp("t", rtype)
+                    instrs_out.append(
+                        {
+                            "op": "binop",
+                            "dst": dst,
+                            "kind": kind,
+                            "left": left_op,
+                            "right": right_op,
+                            "type": rtype,
+                        }
+                    )
+                    stack.append({"name": dst, "type": rtype})
             elif op == "COMPARE_OP":
                 kind = ins.argval if isinstance(ins.argval, str) else ins.argrepr
                 if kind.startswith("bool(") and kind.endswith(")"):
@@ -1654,6 +1863,55 @@ def build_ir(
                 else:
                     raise NotCompilable(f"FOR_ITER on non-iterator at offset {offset}")
                 break
+            elif op == "BUILD_LIST":
+                count = ins.arg if isinstance(ins.arg, int) else ins.argval
+                if not isinstance(count, int) or count < 0 or count > 8:
+                    raise NotCompilable(f"unsupported BUILD_LIST size {count!r} at {offset}")
+                items = [pop(offset) for _ in range(count)][::-1]
+                operands: list[Any] = []
+                for item in items:
+                    if item.get("type") not in ("int", "bool") or "values" in item or "builtin" in item:
+                        raise NotCompilable(
+                            f"numeric list item must be int/bool, got {item.get('type')!r} at offset {offset}"
+                        )
+                    operands.append(operand(item, offset))
+                dst = new_temp("t", "intvec")
+                instrs_out.append(
+                    {
+                        "op": "vec_lit",
+                        "dst": dst,
+                        "items": operands,
+                        "type": "intvec",
+                    }
+                )
+                stack.append({"name": dst, "type": "intvec"})
+            elif op == "STORE_SUBSCR":
+                index = pop(offset)
+                container = pop(offset)
+                value = pop(offset)
+                if container.get("type") != "intvec" or "name" not in container:
+                    raise NotCompilable(
+                        f"STORE_SUBSCR requires numeric local list at offset {offset}: {container.get('type')!r}"
+                    )
+                if index.get("type") not in ("int", "bool"):
+                    raise NotCompilable(
+                        f"STORE_SUBSCR index must be int at offset {offset}: {index.get('type')!r}"
+                    )
+                if value.get("type") not in ("int", "bool"):
+                    raise NotCompilable(
+                        f"STORE_SUBSCR value must be int/bool at offset {offset}: {value.get('type')!r}"
+                    )
+                name = container["name"]
+                instrs_out.append(
+                    {
+                        "op": "vec_set",
+                        "dst": name,
+                        "container": name,
+                        "index": operand(index, offset),
+                        "value": operand(value, offset),
+                        "type": "none",
+                    }
+                )
             elif op == "BUILD_TUPLE":
                 count = ins.arg if isinstance(ins.arg, int) else ins.argval
                 if not isinstance(count, int) or count < 1 or count > MAX_TUPLE:
@@ -1787,6 +2045,21 @@ def build_ir(
                         f"unsupported string method {attr_name}() "
                         f"({op}) at offset {offset}"
                     )
+                if stack and stack[-1].get("type") == "intvec" and attr_name == "append":
+                    container = pop(offset)
+                    if "name" not in container:
+                        raise NotCompilable(
+                            f"list.append requires a local list at offset {offset}"
+                        )
+                    stack.append(
+                        {
+                            "type": "vec_method",
+                            "method": "append",
+                            "container": container["name"],
+                        }
+                    )
+                    idx += 1
+                    continue
                 raise NotCompilable(f"unsupported opcode {op} at offset {offset}")
             else:
                 raise NotCompilable(f"unsupported opcode {op} at offset {offset}")
@@ -1878,6 +2151,23 @@ def _lower_subscr(
 
     if "values" in container or "builtin" in container or "name" not in container:
         raise NotCompilable(f"subscript requires a list/tuple/str variable at offset {offset}")
+    if container.get("type") == "intvec":
+        if "values" in index or "builtin" in index or index.get("type") not in ("int", "bool"):
+            raise NotCompilable(
+                f"numeric list subscript index must be int at offset {offset}: {index.get('type')!r}"
+            )
+        dst = new_temp("t", "int")
+        instrs_out.append(
+            {
+                "op": "vec_get",
+                "dst": dst,
+                "container": container["name"],
+                "index": _operand(index),
+                "type": "int",
+            }
+        )
+        stack.append({"name": dst, "type": "int"})
+        return
     if container.get("type") == "str":
         if "values" in index or "builtin" in index or index.get("type") not in ("int", "bool"):
             raise NotCompilable(

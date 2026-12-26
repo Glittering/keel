@@ -435,3 +435,14 @@
 - 边界：仍 0 自动加速；opt-in 观测有开销且默认关闭；S3 进入 IR 扩展并追求 textdistance ≥10x。
 - 验证：全量回归 472 tests，仅既有计时敏感用例 `test_m7_coverage.test_new_forms_reach_5x_speedup` 在整轮高负载下 `unpack_rows_sum 0.90x` 失败；冷却后定向重跑通过（未改阈值/用例），日志 `/tmp/keel_m11_s2_full.log`。
 - 文档：D069、F059、PLAN_M11（S2 完成）、OSS_BENCHMARK_M11、README、skills/keel/SKILL.md、progress、task_plan。
+
+
+
+### M11-S3a 数值列表 IR 子集与入口 Levenshtein DP 验证（完成，存在偏离转入 S3b）
+
+- 红测：新增 `tests/test_m11_ir_list_ops.py`（6 tests），实现前 4 errors + 1 failure，实现后 6/6 通过。
+- 实现：trace 支持列表/属性 ops；IR/passes/codegen 新增 `intvec` 数值局部列表（`BUILD_LIST`/重复/拼接/下标读写/append/len）、`min`/`int`/双参 `range`、None 初始化与别名防护；`KeelIntVec` C 辅助含越界/deopt/清理。
+- 实测：入口脚本 `levenshtein_dp` `keel build` **12.41x**（1.1795 ms→0.095042 ms，5 差分用例一致），热 `keel run` 整脚本 0.155186 s→0.020272 s（约 7.6x）；真实库 textdistance 0.289647 s vs 热 Keel 0.849256 s（0.341x，0 加速），jieba 0.194902 s vs 0.515920 s（0.378x，0 加速），输出均一致；`_cycled` trace unsupported 降为 `[]`，`get_DAG` 仅剩 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE`。
+- 验证：`tests.test_m11_ir_list_ops` 6/6；关联回归 73/73；首轮全量 478 tests 失败 5 项：3 项为 trace 支持 `LOAD_ATTR` 后的旧用例预期（已按新能力更新测试并保持断言强度，`test_m6_trace` 改用 `BINARY_SLICE`、`test_m11_lib_observe` 假库增加 dict 操作断言 `BUILD_MAP`），2 项为高负载计时噪声（`test_m7_coverage.comp_square_sum` 2.82x<5x、`test_m7_strings.text_clean` e2e 1.90x<2x），冷却定向复跑 2/2 通过；复跑全量结果见 `/tmp/keel_m11_s3_full2.log`（478 tests 仅 2 项高负载计时噪声失败：`test_m7_optimize.test_multi_round...` 选到 ir-slow、`test_m7_strings.text_clean` e2e 1.94x<2x；冷却后定向复跑 2/2 通过，未改阈值/用例）。
+- 偏离：真实 textdistance 仍为库类方法 `self` + 动态 callable 属性 + 跨模块验证未实现，按 D070/F060 不降低 ≥10x 阈值，保留为 S3b 硬门槛；S3 不得记为全部完成。
+- 文档：D070、F060、PLAN_M11（S3a 完成/S3b 待实施）、OSS_BENCHMARK_M11 第 7 节、README、skills/keel/SKILL.md、task_plan。

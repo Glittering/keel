@@ -41,6 +41,10 @@ def with_method(text):
     return text.upper()
 
 
+def with_slice(text):
+    return text[1:]
+
+
 def helper(v):
     return v * 2
 
@@ -192,9 +196,9 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(trace["function"], "with_len")
 
     def test_unsupported_ops_are_reported(self):
-        trace = trace_function(with_method, ("abc",))
-        self.assertIn("LOAD_ATTR", trace["unsupported_ops"])
-        self.assertEqual(trace["function"], "with_method")
+        trace = trace_function(with_slice, ("abc",))
+        self.assertIn("BINARY_SLICE", trace["unsupported_ops"])
+        self.assertEqual(trace["function"], "with_slice")
 
     def test_only_target_code_events_are_recorded(self):
         trace = trace_function(outer, ([1.0, 2.0],))

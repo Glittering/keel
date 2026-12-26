@@ -74,6 +74,11 @@ keel run path/to/script.py --out .keel-out --observe-lib jieba --observe-lib /pa
 
 `--observe-lib MODULE_OR_FILE` 可重复、默认关闭；只在显式传入时包装目标模块/函数/类方法并记录 `library_observation` 与库函数字节码 trace。当前只做原因可见性与只读观测，不承诺第三方库自动加速。
 
+## 数值列表字节码 IR（M11-S3a）
+
+- 入口脚本局部数值列表（`BUILD_LIST`、重复/拼接、下标读写、`append`、`len`）、`min`/`int`、双参 `range` 可编译为 `intvec` 内核；Levenshtein DP 入口脚本实测内核 12.41x。
+- 真实库 `textdistance`/`jieba` 仍未自动加速；现有 trace 已不再把这些列表操作列为 unsupported，剩余阻塞为库类方法/动态 callable 与字典/切片/闭包操作。
+
 ## 平台自诊断（M7-S8 `keel doctor`）
 
 ```sh

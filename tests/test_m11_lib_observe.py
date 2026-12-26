@@ -18,10 +18,13 @@ class Worker:
     def run(self, values):
         total = 0.0
         acc = []
+        mapping = {0: 1}
         for value in values:
             total += value * 1.5
             acc.append(value)
             acc[0] = total
+            if 0 in mapping:
+                total += mapping[0]
         return total + len(acc)
 
 
@@ -117,16 +120,16 @@ class ThirdPartyVisibilityTests(unittest.TestCase):
         self.assertEqual(entry["category"], "third_party_library")
         self.assertEqual(entry["scope"], "library")
         self.assertTrue(entry["unsupported_ops"])
-        self.assertIn("LOAD_ATTR", entry["unsupported_ops"])
+        self.assertIn("BUILD_MAP", entry["unsupported_ops"])
         self.assertIn("第三方库", entry["reason"])
-        self.assertIn("LOAD_ATTR", entry["reason"])
+        self.assertIn("BUILD_MAP", entry["reason"])
         self.assertIsNone(entry["trace_truncated"])
 
         rec["advice"] = result
         md = report.render_markdown(rec)
         self.assertIn("run", md)
         self.assertIn("第三方库", md)
-        self.assertIn("LOAD_ATTR", md)
+        self.assertIn("BUILD_MAP", md)
         self.assertIn("字节码阻塞", md)
 
     def test_truncated_library_trace_is_marked_as_partial_events(self):
@@ -139,7 +142,7 @@ class ThirdPartyVisibilityTests(unittest.TestCase):
                 "trace": {
                     "file": str(self.libfile),
                     "firstlineno": line,
-                    "unsupported_ops": ["LOAD_ATTR", "STORE_SUBSCR"],
+                    "unsupported_ops": ["BUILD_MAP", "CONTAINS_OP"],
                     "truncated": True,
                     "loop": {"ops": ["FOR_ITER", "STORE_SUBSCR"], "iterations": 5},
                 },
@@ -148,7 +151,7 @@ class ThirdPartyVisibilityTests(unittest.TestCase):
         result = advice.build_advice(rec, workspace=self.ws, bytecode_traces=traces)
         entry = result["not_accelerated"][0]
         self.assertTrue(entry["trace_truncated"])
-        self.assertIn("LOAD_ATTR", entry["unsupported_ops"])
+        self.assertIn("BUILD_MAP", entry["unsupported_ops"])
         self.assertIn("只采集到部分事件", entry["reason"])
         self.assertIn("truncated=true", entry["reason"])
 
@@ -197,7 +200,7 @@ class ThirdPartyVisibilityTests(unittest.TestCase):
         md = (out / "report.md").read_text(encoding="utf-8")
         self.assertIn("第三方库", md)
         self.assertIn("run_lib", md + result.stdout)
-        self.assertIn("LOAD_ATTR", md)
+        self.assertIn("BUILD_MAP", md)
 
     def test_build_without_observe_lib_still_reports_library_hotspot_but_does_not_wrap(self):
         out = self.tmp / "out-default"

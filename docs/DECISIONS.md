@@ -698,3 +698,15 @@
   4. `keel build`/`keel run` 新增可重复 `--observe-lib MODULE_OR_FILE`（默认关闭，opt-in 才开启 `KEEL_BC_TRACE=1` 与 32 上限）；`runs.jsonl` 写 `library_observation`，`bytecode_traces` 传入建议引擎（含 warm 路径）。
 - **验证**：`tests.test_m11_lib_observe` 5/5；连带 `test_m11_real_lib_bench`/`test_m5_build`/`test_optimizer_analysis` 21/21；全量回归 472 tests 仅既有计时敏感用例 `test_m7_coverage.test_new_forms_reach_5x_speedup`（unpack_rows_sum 0.90x 高负载噪声）失败，冷却后定向重跑通过，未改阈值；真实库复跑：textdistance 无 opt-in 列出 `_cycled`/`_ident` + ops；`--observe-lib textdistance` 包裹 147 个函数/方法、7 个 trace 作业、`_cycled` truncated=true；`--observe-lib jieba` 列出 `gen_pfdict`/`get_DAG`/`viterbi`，退出码 0；无 opt-in 不包装库；库文件 SHA256 不变。
 - **边界**：S2 仍为 0 自动加速；`--observe-lib` 有观测开销且默认关闭；S3 才扩展 IR 追求 textdistance ≥10x。
+
+
+
+## D070：M11-S3a —— 数值列表 IR 子集完成；真实库类方法链路按偏离规则转入 S3b
+
+- **背景/证据**：S3 计划原要求扩展容器写入/属性调用/字符串/dict 等 IR，并让真实 `textdistance` 热运行达到 ≥10x。S3 先写红测 `tests/test_m11_ir_list_ops.py`（6 tests）后实现：`bytecode_trace.py` 增加 `STORE_SUBSCR/BUILD_LIST/LIST_APPEND/LOAD_ATTR/LOAD_METHOD`；`bytecode_ir.py` 新增 `intvec` 局部数值列表（`BUILD_LIST` 0–8 项、`vec_lit/vec_repeat/vec_concat/vec_get/vec_set/vec_append/vec_len`）、`min`、`int`、双参 `range`、`None` 初始化、`STORE_FAST_STORE_FAST` 旧值模板复制与输入 list 别名拒绝；`bytecode_passes.py` 补操作数字段/liveness 且不对 intvec move 做 copy-prop；`bytecode_codegen.py` 新增 `KeelIntVec` C 辅助、越界/分配失败安全 deopt、返回清理。
+- **决定**：
+  1. 判定 S3a 完成：入口脚本忠实移植的 `levenshtein_dp` 通过 `keel build` 自动编译，差分验证 5 个用例一致，内核微基准 **12.41x**（1.1795 ms → 0.095042 ms/次），热 `keel run` 整脚本 0.155 s → 0.0203 s（约 7.6x）；这证明新 IR 子集足以让算法核心超过 10x。
+  2. **按偏离规则不降低、不改写原 ≥10x 硬门槛**：真实 `textdistance` 仍需编译库类方法（`self` 对象参数与 guard、库 code object IR 构建、`self.test_func` 动态 callable 属性特化、库方法 warm 注入与跨模块差分验证），当前真实库自动加速仍为 0。因此将原 S3 拆为 S3a（已完成）与 **S3b（待实施，硬门槛保留：真实 textdistance 热 `keel run` ≥10x）**，不能宣称 S3 全部完成。
+  3. 真实库复跑（隔离 `/tmp/keel_real_venv`，1 预热 1 次重复）：textdistance 原版 0.289647 s vs 热 Keel 0.849256 s（plain/keel 0.341x），jieba 原版 0.194902 s vs 热 Keel 0.515920 s（0.378x），输出一致、返回码 0；`opt=not_supported accel=0`。trace 探针中 `_cycled` unsupported_ops 降为 `[]`（truncated=true），`get_DAG` 从 6 项降为 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE`，`calc` 从 6 项降为 `LOAD_DEREF/STORE_DEREF/MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE`。
+- **验证**：`tests.test_m11_ir_list_ops` 6/6；关联回归 `test_m6_ir/controlflow/layout/codegen/passes` + `test_m7_coverage` 73/73；同步更新受影响旧用例（非阈值）：`test_m6_trace.test_unsupported_ops_are_reported` 改用仍不支持的 `BINARY_SLICE`（`LOAD_ATTR` 已进入 trace 支持集）；`test_m11_lib_observe` 假库 `Worker.run` 增加 dict 操作并断言 `BUILD_MAP`（保留库热点 unsupported ops 可见性，不降低断言强度）。全量回归结果见 progress。文档同步 PLAN_M11（S3a 完成/偏离与 S3b）、OSS_BENCHMARK_M11 第 7 节、README、skills/keel/SKILL.md、findings F060、progress/task_plan。
+- **边界**：`intvec` 仅支持局部 int/bool 数值列表（0–8 项构造、重复/拼接/下标/append/len），不支持 float 列表、切片、字典/字符串列表、输入 list 别名写入；真实库类方法/跨模块验证仍归 S3b。
