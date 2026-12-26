@@ -221,3 +221,12 @@ keel core check FILE [--json]
 
 - 诊断项字段：`code`、`line`、`col`（1 起始）、`reason`（中文）、`hint`（改法）。
 - `keel core check` 执行语法门禁（S1）+ 类型/形状/别名/效应语义检查（S2），不执行用户代码、不写缓存、不修改工作区。
+
+### 5.2 CLI 接入与原生缓存（M9-S5）
+
+- `keel build FILE` / `keel run FILE` 会先自动执行 `core check`（语法+语义，纯静态、不执行用户代码）：
+  - 通过时自动走 Core-1 原生路径（`execution_backend=core1-native`、`core_version=1`），记录并报告编译/缓存/编译器/执行信息；`run` 保持程序自身 stdout 行为，并将原生运行时错误映射为 `CoreRuntimeError`。
+  - 未通过时保留现有 Python 字节码热点路径，记录 `core_check` 未通过诊断，并在 `report.md` 的 `## Core-1 检查` 给出首条 code/reason/hint，不静默按 Core-1 执行。
+- 原生可执行缓存位于 `<workspace>/.keel/core-cache/<base_key>/<entry_key>/`（设置 `KEEL_CACHE_DIR` 时为 `<dir>/core-cache/`）；缓存 key 覆盖 Core-1 源码哈希、编译参数、平台/硬件指纹以及编译器路径+版本。命中缓存时无需编译器即可运行；源码/硬件/编译器变化自动重建；缓存 exe/C 文件哈希校验失败会被拒绝并安全重建（无编译器时报中文错误）。
+- Core-1 原生可执行文件仍在 keel 沙箱（macOS `sandbox-exec` / Linux `bwrap`）与 wall/CPU/内存配额下运行；超时、超内存、非零退出和 `core.runtime.*` 错误码分别归因，不绕过既有安全策略。
+- `keel doctor` 增加 `core1_compiler` 检查项，报告 Core-1 后端 C 编译器路径/版本或中文修复建议。

@@ -359,3 +359,12 @@
 - 验证：`tests.test_m9_core_native` 11/11；全量 `/tmp/keel_m9_s4_full.log` 407 tests OK (skipped=2)；基准 `/tmp/keel_m9_s4_bench.json`：vs C 几何 0.9687x、vs CPython 几何 13.87x（门槛 0.85x/10x 未改）。
 - 文档：PLAN_M9 状态/执行记录、CORE1_SPEC §5.1、D061、F051、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。
 - 下一步：S5 `keel build/run` Core-1 原生接入、缓存、沙箱与报告（先写 `tests/test_m9_core_cli.py` 红测）。
+
+
+### M9-S5 `keel build/run` Core-1 原生接入、缓存、沙箱与报告（完成）
+
+- 红测：提交 `3ada691`，`tests/test_m9_core_cli.py` 10 tests（自动识别/回退原因/缓存 key 与命中和篡改/沙箱配额/报告与 doctor/诊断一致），首跑 9 failures + 1 error。
+- 实现：`corelang/detect.py`（自动判定）、`corelang/native_cache.py`（内容寻址缓存、manifest 校验、无编译器命中、篡改拒绝重建/报错）、`runner.py`（`run_script` 自动分发 + `_run_core1_script` 沙箱/配额/错误归因 + 非 Core-1 记录 `core_check`）、`report.py`（Core-1 中文报告/摘要 + 非 Core-1 Core-1 检查段落）、`doctor.py`（`core1_compiler`）、`native.py`（`KEEL_CC`/`CC` 探测）。
+- 验证：`tests.test_m9_core_cli` 10/10；`tests.test_m7_platform` + `tests.test_m9_core_native` 19/19（1 skip）；全量 `/tmp/keel_m9_s5_full.log` 417 tests，唯一失败为既有高负载计时用例 `test_m8_callchain...`（1.9306x < 2.0x），冷却后定向重跑通过（未改阈值/门禁）。
+- 文档：PLAN_M9 状态/执行记录、CORE1_SPEC §5.2、D062、F052、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。
+- 下一步：S6 Core-1 v0 数据扩展与基础外部边界（先写 `tests/test_m9_core_data.py` 红测）。

@@ -595,3 +595,17 @@
   4. 测试夹具修正（测试代码本身的问题，不降低功能/性能门槛）：参考 C 的 `%`/`printf` 格式转义补齐；ASan/UBSan 用例期望输出/值修正为参考解释器真实结果（`["21"]`/741）；编译器失败源码断言改为生成符号 `core_fn_main`；generated C 对照使用优化后 IR（`generate_c(optimize_ir(module))`）；新增 2 条范围分析回归测试（有界过滤累加器证明不溢出；`INT64_MAX` 累加循环仍保留 checked add 并触发 `core.runtime.overflow`）。
 - **验证**：`tests.test_m9_core_native` 11/11（含真实 clang 编译、三方差分、ASan+UBSan、编译器不可用中文报错、五基准）；五基准最新全量运行 `/tmp/keel_m9_s4_bench.json`：vs C 几何 `0.9687x`（算术 0.995、数组 1.053、矩阵 1.166、过滤 0.682、递归 1.023），vs CPython 几何 `13.87x`（门槛 0.85x/10x 未改动）；全量 `/tmp/keel_m9_s4_full.log` 407 tests OK (skipped=2)。
 - **代价/边界**：分析是保守的，只覆盖可证明的模式；未证明时仍走 checked helper（性能退让但不牺牲语义）；C 后端目前仅覆盖 S4 最小 Core-1 类型/语句，S5 才接入 `keel build/run` 主入口/缓存/沙箱；没有新增 Core-1 语法或数据扩展（record/enum/Result 留 S6）。
+
+
+## D062：M9-S5 —— `keel build/run` 自动分发 Core-1 原生、内容寻址缓存与统一沙箱/报告
+
+- **背景/证据**：S4 已能生成原生可执行文件，但用户入口仍只有 `keel core check` 与内部 API；`keel build/run` 对 Core-1 文件仍走 Python/字节码热点路径，无法体现“同一份 Core-1 源码直接编译执行、热启动免编译”。S5 红测 `3ada691` 覆盖自动识别、缓存 key/命中/篡改、沙箱配额、报告与 doctor。
+- **决定**：
+  1. **统一分发**：`runner.run_script` 在读取工作区/policy 后先调用 `corelang.detect.detect_file`（等价 `core check` 语法+语义，纯静态、不执行用户代码）；通过且拿到源码时走 `_run_core1_script`，记录 `execution_backend="core1-native"`、`core_version=1`、`core1.{cache,compile,compiler,run,sandbox}`，`profile=None`（全程无 Python 执行路径）。未通过则保持原 Python/字节码热点路径，并写入 `core_check={schema,ok:false,diagnostics,reason}`，`report.md` 增加 `## Core-1 检查` 展示首条 code/reason/hint；不静默当 Core-1 处理。
+  2. **缓存布局与 key**：缓存根 `<workspace>/.keel/core-cache/`，设置 `KEEL_CACHE_DIR` 时用 `<KEEL_CACHE_DIR>/core-cache`（测试可隔离且不污染工作区）。目录 `<base_key>/<entry_key>/`：`base_key = sha256(schema, core_version, 源码哈希, 编译参数, 平台信息, 硬件指纹)`；`entry_key = sha256(base_key, 编译器路径, 编译器 --version 首行)`。manifest 记录 schema/core_version/source_hash/base_key/entry_key/compile_flags/platform/hardware/compiler/ret_type/exe_sha256/c_sha256；每次命中先校验 manifest 字段与 exe/C 哈希。
+  3. **无编译器命中与安全失败**：有编译器时只认精确 `entry_key`，源码/硬件/编译器变化自然 miss 并重新编译；无编译器时扫描 `base_key` 下条目并逐个完整校验，校验通过即可运行（不调用编译器），无有效条目且存在被篡改条目时报中文 `Core-1 缓存校验失败...且找不到可用的 C 编译器`，无缓存时报“找不到可用的 C 编译器（缓存中也无可用...）”，不降级到 Python、不执行被篡改产物；有编译器但缓存被篡改时删除该条目并重新编译，`compile.status="rebuilt"` 且 `reason` 记录“缓存校验失败，已拒绝并安全重建”。
+  4. **沙箱/配额**：原生可执行文件同样经 `sandbox.build_sandbox` 包裹运行（macOS `sandbox-exec` 只允许写本次 tmp；Linux `bwrap` 只读根 + 可写 tmp + 无网络），复用 `_wait_with_limits`、CPU `RLIMIT_CPU`、RSS 采样和 `_kill_group`；结果文件 `KEEL_CORE1_RESULT_FILE` 放在沙箱可写 tmp，stderr 落 tmp 文件解析 `core.runtime.*` 错误码并按现有规则归因 timeout/cpu_limit/memory_limit/error/ok；不修改默认配额或沙箱逻辑。
+  5. **UX/报告**：`keel build` 摘要对 Core-1 输出“Core-1 原生：已编译（...ms）/已缓存（命中缓存，无需重新编译）/已重建（...）/编译失败 + 原因”；`keel run` 保留程序 stdout，摘要同样标注 Core-1 原生与异常；`report.md` 记录 backend/core_version/编译/缓存/编译器/执行结果，编译失败保留 C 源码路径；`keel doctor` 增加非 critical `core1_compiler` 检查（`compiler_info` 探测 `KEEL_CC/CC` 或 clang/cc/gcc，不破坏原 schema 与既有字段）。
+  6. 编译器探测 `corelang.native._locate_compiler` 支持 `KEEL_CC`/`CC` 环境变量优先，便于测试缓存命中无编译器场景和用户指定工具链；`codegen.find_compiler`/旧字节码路径不变。
+- **验证**：红测 `3ada691` 首跑 9 failures + 1 error（依赖新字段/行为）；实现后 `tests.test_m9_core_cli` 10/10，`tests.test_m7_platform` + `tests.test_m9_core_native` 19/19（1 skip）；全量 `/tmp/keel_m9_s5_full.log` 417 tests，唯一失败为既有高负载计时用例 `test_m8_callchain...`（1.9306x < 2.0x），冷却后定向重跑通过（未改阈值）。
+- **代价/边界**：自动分发以“文件整体通过 Core-1 检查”为界，部分可迁移的普通 Python 仍走旧路径（S7 迁移原型再补）；缓存按 compiler path/version 分条目，不自动清理旧条目（后续可在 S8 加清理策略）；`--aot` 仍按旧路径导出（Core-1 记录无旧内核可导出，按现有提示处理）；不改变 PyPI 版本（保持 0.18.0，S8 升 0.19.0）。

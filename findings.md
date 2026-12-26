@@ -603,3 +603,14 @@
 - **性能实测**（本机 Apple M4 arm64，`/usr/bin/clang`，Python 3.13.15；最新全量运行 `/tmp/keel_m9_s4_bench.json`）：五基准 vs C 几何 **0.9687x**（arithmetic_loop 0.995、array_reduction 1.053、matrix_2d 1.166、filter_aggregate 0.682、recursive_function 1.023），vs CPython 几何 **13.87x**；门槛 0.85x/10x 未改动。过滤基准 clang 自动向量化后仍有小算时噪声（短耗时约 4–6ms、启动约 3–4ms 需扣除），多次运行几何约 0.87–1.06x，均 ≥0.85；额外范围分析回归测试 2/2 通过。
 - **回归**：`tests.test_m9_core_native` 11/11；全量 `/tmp/keel_m9_s4_full.log` 407 tests in 294.497s，OK (skipped=2)。
 - **结论**：S4 验收项满足，进入 S5 `keel build/run` Core-1 原生接入、缓存、沙箱与报告。
+
+
+## F052：M9-S5 CLI 原生接入、缓存与沙箱实现要点
+
+- **检测前置成本与兼容**：`run_script` 先 `detect_file`（读一次 UTF-8 文本 + 纯 AST 检查）再分派；非法 UTF-8/读失败合成 `core.check.read_error` 诊断并继续旧 Python 路径，不因 Core-1 检测影响普通脚本。旧记录新增 `core_check` 字段但未改既有 `optimization`/`advice` 结构；旧测试全部通过。
+- **缓存 key 的两段式设计**：`base_key` 不包含编译器（只含源码/参数/平台/硬件），`entry_key` 再叠加编译器 path+version。这样无编译器时仍能按 `base_key` 找到并校验已有二进制（“命中不重新编译、无编译器也可运行”），有编译器且版本变化时精确 key miss 自动重建；源码/硬件变化则 base_key 变化。
+- **篡改校验与路径安全**：每次从磁盘取缓存都重新校验 manifest schema/base_key/source_hash/compile_flags/platform/hardware/exe_sha256/c_sha256/返回类型/文件名无路径分量；删除篡改条目前确认路径在 cache 根内。exe 被改写后：有编译器走“拒绝+重建”（`compile.status=rebuilt`），无编译器返回中文缓存校验失败错误并写 `status=compile_error` 记录，不执行被篡改文件。
+- **沙箱内结果文件**：不能沿用 `run_native()` 的系统 `/tmp` 结果文件（macOS sandbox 只允许写本次 tmp、Linux bwrap 只读根）。`_run_core1_script` 在沙箱 `writable_dir` 内放 `result.txt`/`stderr.txt` 并传 `KEEL_CORE1_RESULT_FILE`，继承 stdout 让脚本输出与 Python 一致；stderr 读回解析 `core.runtime.*` 并原样转发到 `sys.stderr`。
+- **配额归因复用**：直接用 `runner._wait_with_limits` + `_make_cpu_limit` + `_exit_info`，因此 timeout/memory_limit/cpu_limit 语义与普通 Python 完全一致；原生运行时错误返回码 1 且 stderr 含 `core.runtime.*` → 记录 `exception={type:"CoreRuntimeError",message:code,traceback:...}`、`core1.run.error_code` 并输出中文异常摘要。
+- **测试口径**：缓存测试通过 `CC=/nonexistent/keel-cc` 构造无编译器环境，验证命中无需编译器；通过 `KEEL_HW_FINGERPRINT` 验证硬件变化重建；通过包装 `mock-cc`（`--version` 输出 `stub-clang 9.9`，其余转真实 clang）验证编译器变化重建；内存配额用 1MB 上限+无限循环稳定触发 `memory_limit`；篡改测试直接覆写缓存 exe 并验证重建/无编译器失败两条路径。
+- **实测**：`tests.test_m9_core_cli` 10/10 约 4.2s；`tests.test_m7_platform`+`tests.test_m9_core_native` 19/19（1 skip）；全量 `/tmp/keel_m9_s5_full.log` 417 tests，唯一失败为既有高负载计时用例 `test_m8_callchain` 1.9306x < 2.0x，冷却定向重跑 OK（未改阈值）。

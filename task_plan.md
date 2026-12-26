@@ -122,4 +122,4 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 ## M9 计划（2026-12-26 起，见 `docs/PLAN_M9.md`）
 
 - 目标：Core-1 有限核心语言与原生编译纵向（S1–S8，v0.19.0）；每步测试先行、全量回归、真实基线/文档后提交。
-- 进度：S1 完成（语法门禁与规范，D058/F048）；S2 完成（类型/形状/别名/效应语义，D059/F049）；S3 完成（类型化 IR + 参考解释器 + IR 优化，D060/F050）；**S4 完成（最小 C11 后端与原生可执行 + 范围分析去检查，D061/F051，`tests/test_m9_core_native.py` 11/11，全量 407 tests OK skipped=2，基准 vs C 0.9687x / vs Python 13.87x）**。下一步：S5 `keel build/run` Core-1 原生接入、缓存、沙箱与报告（`tests/test_m9_core_cli.py` 先写红测）。
+- 进度：S1 完成（语法门禁与规范，D058/F048）；S2 完成（类型/形状/别名/效应语义，D059/F049）；S3 完成（类型化 IR + 参考解释器 + IR 优化，D060/F050）；**S4 完成（最小 C11 后端与原生可执行 + 范围分析去检查，D061/F051，`tests/test_m9_core_native.py` 11/11，全量 407 tests OK skipped=2，基准 vs C 0.9687x / vs Python 13.87x）**；**S5 完成（`keel build/run` 自动分发 Core-1 原生 + 内容寻址缓存/无编译器命中/篡改拒绝 + 沙箱配额 + 中文报告/doctor，D062/F052，`tests/test_m9_core_cli.py` 10/10，全量 417 tests 中仅既有高负载计时用例抖动失败、定向重跑通过）**。下一步：S6 Core-1 v0 数据扩展与基础外部边界（`tests/test_m9_core_data.py` 先写红测）。
