@@ -1,6 +1,6 @@
 # Keel M11 计划：真实主流库差距评估与自动优化能力补齐
 
-> 状态：**S1、S2 完成；S3a 完成并记录偏离（数值列表 IR 子集 + 入口 Levenshtein DP 验证），S3b 待实施（真实库类方法编译路径，textdistance ≥10x 硬门槛保留）；S4 待实施**。
+> 状态：**S1、S2 完成；S3a 完成并记录偏离（数值列表 IR 子集 + 入口 Levenshtein DP 验证），S3b 完成（真实库类方法编译路径，textdistance 热 `keel run` 22.76x）；S4 待实施**。
 > 背景：M10-S2 在 `TheAlgorithms/Python::is_prime` 上验证了“入口脚本顶层纯函数可获约 45–52x 核心计算加速”，但同一套 `keel build/run` 对真实主流库 `textdistance`、`jieba` 的自动优化结果是 **0 个加速**，且报告只显示 `no_hotspot` / “已加速 0 个、没加速 0 个”，用户看不到真实阻塞原因。M11 先用可复现数据把差距钉死，再按“观测 → IR → 报告/验证”分层补齐，不允许把当前 0 加速包装成已有能力。
 
 ## 背景与现状证据（S1 探针结论）
@@ -88,6 +88,36 @@
 **偏离记录（按偏离规则留档，见 D070/F060）**：
 - 原 S3 计划要求“真实 textdistance 热 `keel run` ≥10x”。本次未达到：真实 textdistance 仍是库类方法（`self` 对象参数 + `self.test_func` 动态 callable 属性 + 跨模块代码加载/验证/warm 库方法 dispatch 均未实现），因此真实库自动加速仍为 0。**阈值不降低、不改写**；将其保留为 **M11-S3b 硬门槛**，S3 拆为 S3a（已完成 IR 子集）与 S3b（真实库类方法编译链路）。
 - S3b 需补齐：库方法 `self`/对象参数与 guard、库 code object 的 IR 构建、`self.test_func` 默认 `_ident` 的纯谓词特化/缓存与严格守卫、库方法 warm 注入与跨模块差分验证；完成后重新以 textdistance 真实库跑 ≥10x 验收。在 S3b 完成前不宣称 textdistance 已加速。
+
+### M11-S3b 真实库类方法编译链路（完成，2026-12-27；过程偏离记录见 D071）
+
+**目标**：在“不修改第三方库源码、只读验证”前提下，补齐库类方法编译链路，使真实 `textdistance` 热 `keel run` 达到 ≥10x（S3 原硬门槛，不降低）。
+
+**测试先行（过程偏离如实记录）**：S3b 的底层 IR/codegen/opt 原型已在此前推进；在验收前补齐回归测试 `tests/test_m11_lib_method_compile.py`（3 tests）并全部通过，但不是严格“先红后绿”。按偏离规则记录 D071，不修改/不放宽任何阈值或验收标准：
+1. 合成 site-packages 假库端到端：`keel build app.py --out OUT --observe-lib fakelib` 自动编译 `Worker._cycled`（`status=prepared`、`backend=bytecode-c`、`pattern.scope=library`、`benchmark.speedup≥10`、库文件 SHA256 不变、trace 含 `scope=library`）；随后热 `keel run app.py` 不带 `--observe-lib` 时由缓存 plan 自动派生库观测目标并命中内核（50 次调用，kernel_calls=50、fallback=0、guard_failed=0、kernel_errors=0，输出一致）。
+2. 运行守卫拒绝：错误 `self` 类型、`test_func` 被替换、库全局 `numpy` 不再为 `None`、方法 code fingerprint 不匹配均回退解释执行并给出原因。
+3. `self_spec` 构造对 `test_func` 的 `runtime_opt.observe` 包装器递归 unwrap `__wrapped__`，按原始 `_ident` 代码指纹建模。
+
+**实现**：
+- `bytecode_trace.py`：记录 `global_feedback`（`LOAD_GLOBAL` 偏移 → 名称/类型，`NoneType`/`missing` 等），只用于只读类型反馈。
+- `bytecode_opt.py`：`trace_call(..., scope="library")` 记录 `self_spec`（类/模块/`test_func` 原始代码指纹，自动剥离 observe 包装）；库方法任务按 profile 文件匹配、校验 arg0 self spec 与库代码 SHA；`optimize`/verify 配置携带 `scope/library_file/library_module/library_target/method_code_sha/self_spec/global_guards/workspace`。
+- `bytecode_ir.py`：`self` 参数类型、`self.test_func` 特化为 `bound_callable`（两字符参数比较）、受限 `LOAD_GLOBAL` 仅当反馈为 `NoneType` 时常量化为 `None` 并记录 `global_guards`、对常量条件分支裁剪（跳过未执行 `numpy.arange` 分支）；拒绝未验证全局与不匹配 self。
+- `bytecode_codegen.py`：`self` 变量不生成 C 形参/声明，守卫为 no-op（运行时 guard 负责校验）。
+- `cache.py`：允许 `self` arg_spec 校验，缓存 plan 保留库方法元数据与 `global_guards`。
+- `_bc_verify.py`：验证器支持库类方法：按 `library_file` 推导 site-packages 根并导入 `library_module`、无参实例化类、校验 `self` 属性原始代码指纹与 `global_guards`、对非 self 参数做 5 组差分与交替微基准，内核以 `(instance, *args)` 调用。
+- `runtime_opt.py`：`observe(..., scope="library")`；`_bytecode_guard` 校验库方法代码指纹、`self` 类/模块、`test_func` 原始指纹（缓存）与 `global_guards`。
+- `_lib_observe.py`：冷跑用 `observe(scope="library")`；warm 模式（`KEEL_OPT_CONFIG`）改用 `runtime_opt.instrument`，仅包装命中缓存 plan 的方法，其他库函数不包装。
+- `runner.py`：warm plans 自动从 `scope=library` 的 `library_target` 派生 `observe_targets`（无需用户重复传 `--observe-lib`）；warm 时不再强制 `KEEL_BC_TRACE=1`。
+- `bench/oss_m11/run_real_lib_bench.py`：textdistance 的 `keel build` 显式传 `--observe-lib textdistance`（opt-in 只读观测，不改库）；warm `keel run` 验证自动派生。
+
+**实测结果（真实结果，不虚报）**：
+- 真实基准（macOS arm64 / Python 3.13.15 / 隔离 `/tmp/keel_real_venv`，1 预热 + 1 次重复，JSON `/tmp/keel_m11_s3b_result.json`）：
+  - `textdistance`：原版脚本内 0.283996 s，`keel build` 1.492125 s，热 `keel run` 0.012478 s → **plain/keel 22.76x**；`opt=applied accel=1 not_accel=0 outputs_match=True`；build 摘要 `_cycled` 内核 **24.2x**；剩余未加速 `_ident`（异常/切片 ops）。**S3 原 ≥10x 硬门槛达成**。
+  - `jieba`：原版 0.192976 s，热 `keel run` 0.516765 s（0.373x），`opt=not_supported accel=0 not_accel=3 outputs_match=True`；热点 `gen_pfdict`（17.9%）、`get_DAG`（9.9%）、`viterbi`（7.3%）仍缺 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE/LOAD_DEREF/MAKE_FUNCTION` 等，归 S4。
+- 合成端到端：`keel build` `_cycled` 22.9x（1.994 ms → 0.087 ms/次），warm `keel run` 50 次全部命中内核（fallback 0），库文件不变。
+- 新回归 `tests/test_m11_lib_method_compile.py` 3/3；相关回归 85/85。
+
+**验证补充（全量回归）**：全量 `481 tests OK (skipped=2)`（315s 首轮发现入口 `LOAD_GLOBAL` 诊断回退后修复，次轮 310.8s 全绿，日志 `/tmp/keel_m11_s3b_full2.log`）。首轮 3 项失败：2 项为入口路径对非白名单全局过早报 `unsupported global` 导致 `test_m6_controlflow`/`test_m7_coverage` 期望 `CALL` 诊断失败——已恢复入口路径沿用 builtin 占位，仅库方法启用 `NoneType` 全局折叠与 `global_guards` 拒绝；1 项为既有计时敏感用例 `test_m7_strings.text_clean`（1.82x/1.90x；同机 HEAD 工作树复跑也仅 1.37x，受高负载影响），次轮全量通过，未改阈值或用例。
 
 ### M11-S4 jieba 热路径补齐与真实库综合验收（待实施）
 

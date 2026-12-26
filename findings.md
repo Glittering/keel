@@ -687,3 +687,12 @@
 - **剩余真实库阻塞**：文本距离热点是库类方法，需处理 `self` 对象参数/guard、库 code object IR 构建、`self.test_func` 动态 callable 属性（默认 `Base._ident` 为 varargs+set/len+try/except）特化与严格守卫、warm 库方法 dispatch 与跨模块差分验证；`jieba` 还需 `BUILD_MAP`/`BINARY_SLICE`/`CONTAINS_OP` 与闭包/生成器表达式。故按偏离规则保留 ≥10x 硬门槛到 S3b（D070）。
 - **测试同步**：`tests/test_m6_trace.py` 的 unsupported 样本从 `with_method`（`LOAD_ATTR`，现已 trace 支持）换成 `with_slice`（`BINARY_SLICE` 仍不支持）；`tests/test_m11_lib_observe.py` 假库 `Worker.run` 增加 `{0: 1}` + `0 in mapping` 并断言 `BUILD_MAP`，保持“第三方库热点阻塞可见”的原测试意图；未降低任何阈值。
 - **复现物**：`tests/test_m11_ir_list_ops.py`、`/tmp/keel_m11_s3_result.json`、`docs/PLAN_M11.md`、`docs/OSS_BENCHMARK_M11.md` 第 7 节。
+
+
+## F061：M11-S3b 真实库类方法编译链路与实测
+
+- **实现坑（observe 包装器污染 self.test_func 指纹）**：`--observe-lib` 在导入时包裹库类方法，实例 `__init__` 里的 `self.test_func = self._ident` 在 trace 进程中拿到的是 observe 包装器，其 `__code__` 指纹与未包装的原函数不同，导致差分验证阶段报 `self.test_func code fingerprint mismatch`。修复：`_library_self_spec`/运行时守卫/验证器统一递归剥离 `__wrapped__` 后按原始代码计算指纹；验证器仍对未包装实例做差分与基准。未修改库文件。
+- **warm 自动派生**：`runner.py` 从缓存 plan 的 `library_target` 自动派生 `observe_targets`；warm 时 `_lib_observe` 用 `runtime_opt.instrument` 仅包装有 plan 的方法，避免冷观测路径的 trace/记录开销；冷模式仍用 `observe(scope="library")`。
+- **实测（macOS arm64 / Python 3.13.15，隔离 `/tmp/keel_real_venv`，1 预热 + 1 次重复）**：textdistance 原版 0.283996 s、`keel build` 1.492125 s、热 `keel run` 0.012478 s（**22.76x**），输出 3600 一致；build 摘要 `_cycled` 24.2x（1.994 ms→0.087 ms/次），`_ident` 仍因异常/切片 ops 未加速。jieba 原版 0.192976 s、热 `keel run` 0.516765 s（0.373x），输出 115954 一致，`gen_pfdict/get_DAG/viterbi` 仍缺 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE/LOAD_DEREF/MAKE_FUNCTION` 等。
+- **合成端到端**：`fakelib.Worker._cycled` `keel build` 22.9x（1.994 ms→0.087 ms/次），warm `keel run` 50/50 次命中内核（fallback=0、guard_failed=0、kernel_errors=0），库文件 SHA256 不变，warm 自动派生 `library_observation.targets=[.../fakelib/__init__.py]`。
+- **测试与过程**：`tests/test_m11_lib_method_compile.py` 3 tests（先由实现与合成探针推进，验收前补齐回归，非严格先红后绿，偏离记 D071）；相关回归 85/85；全量 **481 tests OK (skipped=2)**。全量首轮暴露一处回归：IR 对非白名单 `LOAD_GLOBAL` 的拒绝误作用到入口函数，使 `test_m6_controlflow`/`test_m7_coverage` 的 `CALL` 诊断断言失败；已改为入口路径保持原 builtin 占位、仅库方法启用 `NoneType` 全局折叠与 `global_guards` 拒绝。未改任何阈值或用例。

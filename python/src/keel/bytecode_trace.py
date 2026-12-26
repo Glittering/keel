@@ -266,6 +266,9 @@ def trace_function(
     return trace
 
 
+_MISSING_GLOBAL = object()
+
+
 def trace_call(
     fn: Callable,
     args: tuple = (),
@@ -296,6 +299,7 @@ def trace_call(
     locals_types: dict[str, list[str]] = {}
     container_elem_types: dict[str, list[str]] = {}
     container_layouts: dict[str, dict[str, Any]] = {}
+    global_feedback: dict[str, dict[str, Any]] = {}
     unsupported: list[str] = []
     state = {"truncated": False, "budget_reached": False}
 
@@ -413,6 +417,17 @@ def trace_call(
                 elif opname == "STORE_FAST":
                     # Record on next read; value is still on the stack here.
                     pass
+                elif opname == "LOAD_GLOBAL":
+                    name = ins.argval
+                    if isinstance(name, str):
+                        value = frame.f_globals.get(name, _MISSING_GLOBAL)
+                        if value is _MISSING_GLOBAL:
+                            entry = {"name": name, "type": "missing"}
+                        elif value is None:
+                            entry = {"name": name, "type": "NoneType"}
+                        else:
+                            entry = {"name": name, "type": _type_name(value)}
+                        global_feedback[str(offset)] = entry
             except Exception:
                 # Type feedback is best-effort and must never alter execution.
                 pass
@@ -456,6 +471,7 @@ def trace_call(
         "locals_types": locals_types,
         "container_elem_types": container_elem_types,
         "container_layouts": container_layouts,
+        "global_feedback": global_feedback,
         "unsupported_ops": unsupported,
         "truncated": bool(state["truncated"]),
     }

@@ -138,6 +138,18 @@ def _valid_arg_spec(value: Any) -> bool:
         if not isinstance(spec, dict):
             return False
         kind = spec.get("type")
+        if kind == "self":
+            if not isinstance(spec.get("class"), str) or not spec.get("class"):
+                return False
+            if not isinstance(spec.get("module"), str) or not spec.get("module"):
+                return False
+            attrs = spec.get("attrs")
+            if not isinstance(attrs, dict):
+                return False
+            test_func = attrs.get("test_func")
+            if not isinstance(test_func, dict) or not isinstance(test_func.get("code_sha"), str):
+                return False
+            continue
         if kind == "str":
             length = spec.get("len")
             if isinstance(length, bool) or not isinstance(length, int) or length < 0:
@@ -285,6 +297,13 @@ def _plan_from_entry(entry: Path) -> dict[str, Any] | None:
         "trace_signature": trace_signature,
         "inlined_helpers": inlined_helpers,
         "nargs": len(arg_spec),
+        "scope": meta.get("scope") if isinstance(meta.get("scope"), str) else "entry",
+        "library_file": meta.get("library_file"),
+        "library_module": meta.get("library_module"),
+        "library_target": meta.get("library_target"),
+        "method_code_sha": meta.get("method_code_sha"),
+        "self_spec": meta.get("self_spec"),
+        "global_guards": meta.get("global_guards") or [],
         "hardware": hardware,
         "platform": platform,
         "kernel_path": str(kernel_path),

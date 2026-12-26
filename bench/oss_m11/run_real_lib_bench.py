@@ -324,6 +324,8 @@ def main(argv: list[str] | None = None) -> int:
                 shutil.rmtree(stale)
         plain_cmd = [python, str(script)]
         build_cmd = [python, "-m", "keel", "build", str(script), "--out", str(build_out)]
+        if name == "textdistance":
+            build_cmd += ["--observe-lib", "textdistance"]
         run_cmd = [python, "-m", "keel", "run", str(script), "--out", str(run_out)]
 
         def collect(cmd: list[str], env: dict[str, str], label: str):

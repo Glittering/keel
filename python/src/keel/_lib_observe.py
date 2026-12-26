@@ -135,9 +135,21 @@ def _should_wrap_object(obj, *, target: dict, module_name: str) -> bool:
     return obj_module == module_name
 
 
-def _patch_module(module, target: dict) -> None:
-    from .runtime_opt import observe
+def _wrap_for_mode(fn):
+    """Cold runs observe with scope=library; warm runs dispatch cached kernels."""
+    from . import runtime_opt
 
+    line = int(getattr(getattr(fn, "__code__", None), "co_firstlineno", 0) or 0)
+    name = getattr(fn, "__name__", "<unknown>")
+    if os.environ.get("KEEL_OPT_CONFIG"):
+        wrapper = runtime_opt.instrument(fn, name, line)
+        if wrapper is fn:
+            return None
+        return wrapper
+    return runtime_opt.observe(fn, name, line, scope="library")
+
+
+def _patch_module(module, target: dict) -> None:
     module_name = getattr(module, "__name__", "")
     for name, obj in list(vars(module).items()):
         if isinstance(obj, types.FunctionType):
@@ -148,7 +160,9 @@ def _patch_module(module, target: dict) -> None:
             if not _should_wrap_object(obj, target=target, module_name=module_name):
                 continue
             try:
-                wrapper = observe(obj, obj.__name__, obj.__code__.co_firstlineno)
+                wrapper = _wrap_for_mode(obj)
+                if wrapper is None:
+                    continue
                 wrapper.__keel_lib_wrapped__ = True
                 setattr(module, name, wrapper)
                 _WRAPPED_IDS.add(id(obj))
@@ -184,7 +198,9 @@ def _patch_module(module, target: dict) -> None:
             if not _should_wrap_object(fn, target=target, module_name=module_name):
                 continue
             try:
-                wrapper = observe(fn, fn.__name__, fn.__code__.co_firstlineno)
+                wrapper = _wrap_for_mode(fn)
+                if wrapper is None:
+                    continue
                 wrapper.__keel_lib_wrapped__ = True
                 setattr(obj, attr, factory(wrapper) if factory is not None else wrapper)
                 _WRAPPED_IDS.add(id(fn))

@@ -117,12 +117,46 @@ def describe_args(args: tuple) -> list[dict[str, Any]]:
     return specs
 
 
+def _library_self_spec(instance: Any) -> dict[str, Any] | None:
+    if instance is None:
+        return None
+    cls = type(instance)
+    attrs: dict[str, dict[str, Any]] = {}
+    for attr in ("test_func",):
+        value = getattr(instance, attr, None)
+        original = value
+        seen: set[int] = set()
+        while (
+            original is not None
+            and id(original) not in seen
+            and getattr(original, "__wrapped__", None) is not None
+        ):
+            seen.add(id(original))
+            original = getattr(original, "__wrapped__", None)
+        code = getattr(original, "__code__", None)
+        if code is not None:
+            from . import bytecode_trace
+
+            attrs[attr] = {
+                "code_sha": bytecode_trace.code_fingerprint(code),
+                "name": getattr(original, "__name__", None),
+            }
+    return {
+        "type": "self",
+        "class": cls.__name__,
+        "module": cls.__module__,
+        "attrs": attrs,
+    }
+
+
 def trace_call(
     fn,
     name: str,
     line: int,
     args: tuple,
     kwargs: dict[str, Any] | None = None,
+    *,
+    scope: str = "entry",
 ):
     """Run `fn(*args, **kwargs)` once under the bounded bytecode tracer.
 
@@ -148,17 +182,26 @@ def trace_call(
             "locals_types",
             "container_elem_types",
             "container_layouts",
+            "global_feedback",
             "unsupported_ops",
             "truncated",
         )
     }
+    specs = describe_args(tuple(args))
     job = {
         "function": name,
         "line": int(line),
+        "scope": scope,
         "code_sha": trace.get("code_sha"),
         "trace": compact_trace,
-        "arg_spec": describe_args(tuple(args)),
+        "arg_spec": specs,
     }
+    if scope == "library" and args:
+        self_spec = _library_self_spec(args[0])
+        if self_spec is not None:
+            job["self_spec"] = self_spec
+            if specs:
+                specs[0] = self_spec
     return result, job
 
 
@@ -205,6 +248,8 @@ def _ir_signature(ir: dict[str, Any]) -> str:
         "entry": ir.get("entry"),
         "blocks": ir.get("blocks"),
         "inlined_helpers": ir.get("inlined_helpers") or [],
+        "global_guards": ir.get("global_guards") or [],
+        "library_method": ir.get("library_method"),
     }
     return hashlib.sha256(_canonical(payload)).hexdigest()[:16]
 
@@ -305,13 +350,22 @@ def _select_job(
     for row in top:
         if not isinstance(row, dict):
             continue
-        if _resolve(row.get("file"), workspace) != entry_resolved:
+        row_file = _resolve(row.get("file"), workspace)
+        if row_file is None:
             continue
         row_line = row.get("line")
         if isinstance(row_line, bool) or not isinstance(row_line, int):
             continue
+        is_entry_row = row_file == entry_resolved
         for job in jobs:
             trace = job["trace"]
+            job_file = _resolve(trace.get("file"), workspace)
+            is_library = job.get("scope") == "library"
+            if is_library:
+                if job_file is None or job_file != row_file:
+                    continue
+            elif not is_entry_row:
+                continue
             lines = {int(job.get("line", -1)), int(trace.get("firstlineno", -2))}
             if job["function"] == row.get("func") and row_line in lines:
                 return job
@@ -334,6 +388,20 @@ def _arg_spec_issue(arg_spec: list[dict[str, Any]]) -> str | None:
         if not isinstance(spec, dict):
             return f"arg{index}: malformed argument spec"
         kind = spec.get("type")
+        if kind == "self":
+            if index != 0:
+                return f"arg{index}: self is only allowed as arg0"
+            cls = spec.get("class")
+            module = spec.get("module")
+            attrs = spec.get("attrs")
+            if not isinstance(cls, str) or not cls or not isinstance(module, str) or not module:
+                return f"arg{index}: malformed self spec"
+            if not isinstance(attrs, dict) or "test_func" not in attrs:
+                return f"arg{index}: self spec missing test_func"
+            test_func = attrs.get("test_func")
+            if not isinstance(test_func, dict) or not isinstance(test_func.get("code_sha"), str):
+                return f"arg{index}: malformed self.test_func spec"
+            continue
         if kind in ("list", "tuple"):
             elem = spec.get("elem")
             if elem in _SCALAR_KINDS or elem == "str":
@@ -420,8 +488,11 @@ def cold_optimization(
     # products with an int accumulator) keep their numeric advice. Nested
     # list/tuple element issues are still reported by IR construction (e.g.
     # "unstable type" for a mixed list).
+    scope = job.get("scope") if isinstance(job.get("scope"), str) else "entry"
     for index, spec in enumerate(arg_spec):
         kind = spec.get("type") if isinstance(spec, dict) else None
+        if kind == "self" and index == 0 and scope == "library":
+            continue
         if kind not in ("list", "tuple", "str") and kind not in _SCALAR_KINDS:
             return {
                 "attempted": True,
@@ -437,14 +508,56 @@ def cold_optimization(
                 ),
             }
 
+    workspace = Path(record.get("workspace") or ".")
+    library_file: Path | None = None
+    library_method = job.get("self_spec") if scope == "library" else None
+    if scope == "library":
+        if not isinstance(library_method, dict) or library_method.get("type") != "self":
+            return {
+                "attempted": True,
+                "optimization": _opt(
+                    function,
+                    line,
+                    status="not_supported",
+                    reason="library method job is missing self specialization metadata; stays interpreted",
+                ),
+            }
+        if not arg_spec or not isinstance(arg_spec[0], dict) or arg_spec[0].get("type") != "self":
+            return {
+                "attempted": True,
+                "optimization": _opt(
+                    function,
+                    line,
+                    status="not_supported",
+                    reason="library method arg_spec must start with self metadata; stays interpreted",
+                    pattern={"kind": "bytecode", "scope": "library", "arg_spec": arg_spec},
+                ),
+            }
+        library_file = _resolve(trace.get("file"), workspace)
+        if library_file is None or not library_file.is_file():
+            return {
+                "attempted": True,
+                "optimization": _opt(
+                    function,
+                    line,
+                    status="not_supported",
+                    reason=f"library source file not found ({trace.get('file')!r}); stays interpreted",
+                    pattern={"kind": "bytecode", "scope": "library", "arg_spec": arg_spec},
+                ),
+            }
     try:
-        pipeline_ir = bytecode_ir.build_pipeline_ir(entry_abs, function, line)
-        if pipeline_ir is not None:
-            ir = pipeline_ir
+        if scope == "library":
+            assert library_file is not None
+            code = _function_code(library_file, function, line)
+            ir = bytecode_ir.build_ir(code, trace, library_method=library_method)
         else:
-            code = _function_code(entry_abs, function, line)
-            helpers = _module_helpers(entry_abs)
-            ir = bytecode_ir.build_ir(code, trace, helpers=helpers)
+            pipeline_ir = bytecode_ir.build_pipeline_ir(entry_abs, function, line)
+            if pipeline_ir is not None:
+                ir = pipeline_ir
+            else:
+                code = _function_code(entry_abs, function, line)
+                helpers = _module_helpers(entry_abs)
+                ir = bytecode_ir.build_ir(code, trace, helpers=helpers)
         ir = bytecode_passes.optimize_ir(ir)
     except bytecode_ir.NotCompilable as exc:
         return {
@@ -479,6 +592,18 @@ def cold_optimization(
     }
     if inlined_helpers:
         pattern["inlined_helpers"] = [h["name"] for h in inlined_helpers]
+    if scope == "library":
+        pattern.update(
+            {
+                "scope": "library",
+                "library_file": str(library_file),
+                "library_module": trace.get("module"),
+                "library_target": str(library_file),
+                "method_code_sha": trace.get("code_sha"),
+                "self_spec": library_method,
+                "global_guards": ir.get("global_guards") or [],
+            }
+        )
 
     issue = _arg_spec_issue(arg_spec)
     if issue is not None:
@@ -544,6 +669,13 @@ def cold_optimization(
             "trace_signature": signature,
             "arg_spec": arg_spec,
             "inlined_helpers": inlined_helpers,
+            "scope": scope,
+            "library_file": str(library_file) if library_file is not None else None,
+            "library_module": trace.get("module") if scope == "library" else None,
+            "library_target": str(library_file) if library_file is not None else None,
+            "method_code_sha": trace.get("code_sha") if scope == "library" else None,
+            "self_spec": library_method,
+            "global_guards": ir.get("global_guards") or [],
             "hardware": hardware,
             "platform": platform_info,
             "created_at": _utc_now(),
@@ -572,6 +704,13 @@ def cold_optimization(
                 "threshold": _threshold(),
                 "reps": _reps(),
                 "seed": _seed(),
+                "scope": scope,
+                "workspace": str(record.get("workspace") or ""),
+                "library_file": str(library_file) if library_file is not None else None,
+                "library_module": trace.get("module") if scope == "library" else None,
+                "self_spec": library_method,
+                "global_guards": ir.get("global_guards") or [],
+                "method_code_sha": trace.get("code_sha") if scope == "library" else None,
             }
             from . import _bc_verify
 

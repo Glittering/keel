@@ -723,6 +723,16 @@ def run_script(
         warm_plans = aot_plans
     else:
         warm_plans = optflow.load_plans(cache_dir, code_hash, hardware, platform_info)
+    if not observe_targets and warm_plans:
+        derived_targets: list[str] = []
+        for plan in warm_plans:
+            if not isinstance(plan, dict) or plan.get("scope") != "library":
+                continue
+            target = plan.get("library_target") or plan.get("library_file")
+            if isinstance(target, str) and target and target not in derived_targets:
+                derived_targets.append(target)
+        if derived_targets:
+            observe_targets = derived_targets
     plans_lookup_ms = (time.monotonic() - t_plans0) * 1000.0
 
     out_path = Path(out_dir) if out_dir is not None else _record.default_out_dir()
@@ -756,8 +766,9 @@ def run_script(
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         if observe_targets:
             env["KEEL_OBSERVE_LIBS"] = json.dumps(observe_targets, ensure_ascii=False)
-            env["KEEL_BC_TRACE"] = "1"
-            env["KEEL_BC_TRACE_MAX"] = "32"
+            if not warm_plans:
+                env["KEEL_BC_TRACE"] = "1"
+                env["KEEL_BC_TRACE_MAX"] = "32"
         env["TMPDIR"] = str(tmp_dir)
         env["TEMP"] = str(tmp_dir)
         env["TMP"] = str(tmp_dir)

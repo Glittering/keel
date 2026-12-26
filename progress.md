@@ -446,3 +446,12 @@
 - 验证：`tests.test_m11_ir_list_ops` 6/6；关联回归 73/73；首轮全量 478 tests 失败 5 项：3 项为 trace 支持 `LOAD_ATTR` 后的旧用例预期（已按新能力更新测试并保持断言强度，`test_m6_trace` 改用 `BINARY_SLICE`、`test_m11_lib_observe` 假库增加 dict 操作断言 `BUILD_MAP`），2 项为高负载计时噪声（`test_m7_coverage.comp_square_sum` 2.82x<5x、`test_m7_strings.text_clean` e2e 1.90x<2x），冷却定向复跑 2/2 通过；复跑全量结果见 `/tmp/keel_m11_s3_full2.log`（478 tests 仅 2 项高负载计时噪声失败：`test_m7_optimize.test_multi_round...` 选到 ir-slow、`test_m7_strings.text_clean` e2e 1.94x<2x；冷却后定向复跑 2/2 通过，未改阈值/用例）。
 - 偏离：真实 textdistance 仍为库类方法 `self` + 动态 callable 属性 + 跨模块验证未实现，按 D070/F060 不降低 ≥10x 阈值，保留为 S3b 硬门槛；S3 不得记为全部完成。
 - 文档：D070、F060、PLAN_M11（S3a 完成/S3b 待实施）、OSS_BENCHMARK_M11 第 7 节、README、skills/keel/SKILL.md、task_plan。
+
+
+### M11-S3b 真实库类方法编译链路（完成，textdistance 热运行 22.76x；过程偏离见 D071）
+
+- 实现：trace `global_feedback`；opt `self_spec`/`scope=library`/库任务匹配/observe 包装 `__wrapped__` 剥离；IR `self` 参数、`self.test_func`→`bound_callable` 两字符比较、`LOAD_GLOBAL` 仅 `NoneType` 常量折叠+`global_guards`、常量分支裁剪；codegen 跳过 `self` 形参；cache 保留库元数据；`_bc_verify` 支持库模块导入/实例化/属性与全局守卫/差分微基准；`runtime_opt` 库守卫；`_lib_observe` 冷 observe(scope=library) / warm instrument；`runner` warm 自动派生库目标且不强制 trace。
+- 测试：`tests/test_m11_lib_method_compile.py` 3/3（合成假库 build+warm e2e、守卫拒绝错误 self/test_func/global/method_sha、observe 包装 unwrap）；相关回归（M11 全部 + M6 + M5_build）85/85。
+- 真实基准（1 预热 + 1 次重复，JSON `/tmp/keel_m11_s3b_result.json`）：textdistance 原版 0.283996 s、build 1.492125 s、热 `keel run` 0.012478 s（**22.76x**，输出一致；build 摘要 `_cycled` 24.2x，1.994 ms→0.087 ms/次）；jieba 原版 0.192976 s、热 `keel run` 0.516765 s（0.373x，输出一致，仍 0 加速，归 S4）。
+- 全量回归：首轮 481 tests 中 3 项失败：2 项入口 `LOAD_GLOBAL` 诊断回退（`test_m6_controlflow`/`test_m7_coverage` 期望 `CALL`，因库路径的全局拒绝误作用到入口函数），修复为仅库方法启用 `NoneType` 全局折叠/拒绝后相关 33/33 通过；1 项既有高负载计时敏感 `test_m7_strings.text_clean`（1.82x/1.90x，同机 HEAD 工作树也仅 1.37x），未改阈值或用例。次轮全量 **481 tests OK (skipped=2)**，310.808s，日志 `/tmp/keel_m11_s3b_full2.log`。
+- 文档：PLAN_M11（S3b 完成）、OSS_BENCHMARK_M11 第 8 节、D071、F061、progress、task_plan、README、skills/keel/SKILL.md。

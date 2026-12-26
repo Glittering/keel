@@ -1587,6 +1587,10 @@ def _assign(dst: str, src: str, dst_type: str, src_type: str) -> str:
 
 def _gen_guard(index: int, arg_obj: str, name: str, type_name: str) -> list[str]:
     var = _cname(name)
+    if type_name == "self":
+        # Library-method self is validated by the Python runtime guard; the
+        # native kernel only needs the scalar/sequence arguments.
+        return ["    (void)" + arg_obj + ";"]
     if type_name in ("list", "tuple"):
         # `for x in xs` is container-agnostic: accept exact list or exact tuple.
         return [
@@ -3236,6 +3240,8 @@ def generate_c(
                 f"    KeelRange {_cname(name)}; {_cname(name)}.cur = 0; "
                 f"{_cname(name)}.stop = 0;"
             )
+        elif tname == "self":
+            continue
         else:
             raise BCCompileError(f"unsupported variable type {tname!r} for {name!r}")
 

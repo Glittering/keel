@@ -163,6 +163,8 @@ def _item_key(item: Mapping[str, Any]) -> tuple:
     if "builtin" in item:
         return ("builtin", item["builtin"])
     if "method" in item:
+        if item.get("type") == "bound_callable":
+            return ("bound_callable", item.get("receiver"), item.get("attr"))
         return ("method", item["method"], item.get("container"))
     if "const" in item:
         return ("const", item["const"], item["type"])
@@ -795,6 +797,7 @@ def build_ir(
     *,
     helpers: Mapping[str, Any] | None = None,
     module_globals: Mapping[str, Any] | None = None,
+    library_method: Mapping[str, Any] | None = None,
     _active_helpers: set[str] | None = None,
     _inline_depth: int = 0,
 ) -> dict[str, Any]:
@@ -848,8 +851,26 @@ def build_ir(
     for name in arg_names:
         if name not in var_types:
             raise NotCompilable(f"missing type feedback for arg {name!r}")
+    if library_method is not None:
+        if not arg_names:
+            raise NotCompilable("library method has no self argument")
+        self_name = arg_names[0]
+        observed = var_types.get(self_name)
+        expected_class = library_method.get("class")
+        if not isinstance(expected_class, str) or observed != expected_class:
+            raise NotCompilable(
+                f"library method self type mismatch: observed {observed!r}, expected {expected_class!r}"
+            )
+        attrs = library_method.get("attrs")
+        if not isinstance(attrs, Mapping) or "test_func" not in attrs:
+            raise NotCompilable("library method self specialization requires test_func metadata")
+        var_types[self_name] = "self"
     arg_types = [var_types[name] for name in arg_names]
     container_elems = _container_elems_from_trace(trace)
+    global_feedback = trace.get("global_feedback") if isinstance(trace, Mapping) else None
+    if not isinstance(global_feedback, Mapping):
+        global_feedback = {}
+    global_guards: list[dict[str, Any]] = []
 
     instructions = list(dis.get_instructions(code))
     if not instructions:
@@ -1216,8 +1237,23 @@ def build_ir(
                 name = ins.argval
                 if _resolve_helper_code(name) is not None:
                     stack.append({"helper": name, "name": name, "type": "helper"})
-                else:
+                elif name in ALLOWED_GLOBALS or library_method is None:
                     stack.append({"builtin": name, "type": "builtin"})
+                else:
+                    feedback = global_feedback.get(str(offset))
+                    if (
+                        isinstance(feedback, Mapping)
+                        and feedback.get("name") == name
+                        and feedback.get("type") == "NoneType"
+                    ):
+                        guard = {"name": name, "kind": "none"}
+                        if guard not in global_guards:
+                            global_guards.append(guard)
+                        stack.append({"const": None, "type": "none"})
+                    else:
+                        raise NotCompilable(
+                            f"unsupported global {name!r} at offset {offset}"
+                        )
             elif op == "CALL":
                 nargs = ins.arg if isinstance(ins.arg, int) else ins.argval
                 if not isinstance(nargs, int) or nargs < 0 or nargs > 4:
@@ -1226,6 +1262,34 @@ def build_ir(
                     )
                 args = [pop(offset) for _ in range(nargs)][::-1]
                 target = pop(offset)
+                if target.get("type") == "bound_callable":
+                    if target.get("attr") != "test_func" or nargs != 2:
+                        raise NotCompilable(
+                            f"unsupported self.test_func call shape at offset {offset}"
+                        )
+                    left_arg, right_arg = args
+                    if (
+                        left_arg.get("type") != "char"
+                        or right_arg.get("type") != "char"
+                    ):
+                        raise NotCompilable(
+                            f"self.test_func specialization expects char args at offset {offset}: "
+                            f"{left_arg.get('type')!r}, {right_arg.get('type')!r}"
+                        )
+                    dst = new_temp("t", "bool")
+                    instrs_out.append(
+                        {
+                            "op": "cmp",
+                            "dst": dst,
+                            "kind": "==",
+                            "left": operand(left_arg, offset),
+                            "right": operand(right_arg, offset),
+                            "type": "bool",
+                        }
+                    )
+                    stack.append({"name": dst, "type": "bool"})
+                    idx += 1
+                    continue
                 if target.get("type") == "vec_method":
                     if target.get("method") == "append":
                         if nargs != 1:
@@ -1639,6 +1703,17 @@ def build_ir(
                 kind = UNARY_OPS[op]
                 if "values" in value or "builtin" in value:
                     raise NotCompilable(f"unsupported unary operand at offset {offset}")
+                if (
+                    kind in ("bool", "not")
+                    and "const" in value
+                    and "name" not in value
+                    and value.get("type") in ("none", "bool", "int", "float")
+                ):
+                    truth = bool(value["const"])
+                    result_bool = truth if kind == "bool" else (not truth)
+                    stack.append({"const": result_bool, "type": "bool"})
+                    idx += 1
+                    continue
                 if kind == "neg":
                     if value["type"] not in NUMERIC_TYPES:
                         raise NotCompilable(
@@ -1985,6 +2060,14 @@ def build_ir(
                     if_true, if_false = target, next_offset
                 else:
                     if_true, if_false = next_offset, target
+                if (
+                    "const" in cond
+                    and "name" not in cond
+                    and cond.get("type") in ("none", "bool", "int", "float")
+                ):
+                    chosen = if_true if bool(cond["const"]) else if_false
+                    finish_jump(chosen)
+                    break
                 finish_branch(cond, if_true, if_false)
                 enqueue(if_true, list(stack))
                 enqueue(if_false, list(stack))
@@ -2060,6 +2143,26 @@ def build_ir(
                     )
                     idx += 1
                     continue
+                if stack and stack[-1].get("type") == "self":
+                    receiver = pop(offset)
+                    if (
+                        library_method is None
+                        or attr_name != "test_func"
+                        or receiver.get("name") != arg_names[0]
+                    ):
+                        raise NotCompilable(
+                            f"unsupported self attribute {attr_name!r} at offset {offset}"
+                        )
+                    stack.append(
+                        {
+                            "type": "bound_callable",
+                            "receiver": receiver.get("name"),
+                            "attr": attr_name,
+                            "method": attr_name,
+                        }
+                    )
+                    idx += 1
+                    continue
                 raise NotCompilable(f"unsupported opcode {op} at offset {offset}")
             else:
                 raise NotCompilable(f"unsupported opcode {op} at offset {offset}")
@@ -2087,6 +2190,12 @@ def build_ir(
         "entry": label(instructions[0].offset),
         "blocks": ordered_blocks,
         "inlined_helpers": inlined_meta,
+        "global_guards": global_guards,
+        "library_method": (
+            {"self_name": arg_names[0], "self_spec": dict(library_method)}
+            if library_method is not None
+            else None
+        ),
     }
 
 

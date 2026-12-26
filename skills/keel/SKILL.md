@@ -72,12 +72,12 @@ keel build path/to/script.py --out .keel-out --observe-lib textdistance
 keel run path/to/script.py --out .keel-out --observe-lib jieba --observe-lib /path/to/lib.py
 ```
 
-`--observe-lib MODULE_OR_FILE` 可重复、默认关闭；只在显式传入时包装目标模块/函数/类方法并记录 `library_observation` 与库函数字节码 trace。当前只做原因可见性与只读观测，不承诺第三方库自动加速。
+`--observe-lib MODULE_OR_FILE` 可重复、默认关闭；只在显式传入时包装目标模块/函数/类方法并记录 `library_observation` 与库函数字节码 trace。M11-S3b 起，对观测到且通过严格守卫的库类方法（如 `textdistance.Levenshtein._cycled`）`keel build` 可只读编译，之后热 `keel run` 会自动从缓存 plan 派生库观测目标并命中内核（无需重复传 `--observe-lib`）；未覆盖的库代码（如 `jieba` 字典/切片/闭包）仍只报告原因。
 
 ## 数值列表字节码 IR（M11-S3a）
 
 - 入口脚本局部数值列表（`BUILD_LIST`、重复/拼接、下标读写、`append`、`len`）、`min`/`int`、双参 `range` 可编译为 `intvec` 内核；Levenshtein DP 入口脚本实测内核 12.41x。
-- 真实库 `textdistance`/`jieba` 仍未自动加速；现有 trace 已不再把这些列表操作列为 unsupported，剩余阻塞为库类方法/动态 callable 与字典/切片/闭包操作。
+- M11-S3b 已补齐库类方法 `self`/`self.test_func` 特化与 warm 自动派发：真实 `textdistance` 热 `keel run` 22.76x（`keel build --observe-lib textdistance` 后自动命中）；`jieba` 仍未自动加速（字典/切片/闭包/生成器操作归 M11-S4）。
 
 ## 平台自诊断（M7-S8 `keel doctor`）
 

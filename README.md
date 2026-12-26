@@ -293,13 +293,13 @@ keel run app.py --out .keel-out --observe-lib jieba --observe-lib /path/to/pkg/_
 
 - `--observe-lib MODULE_OR_FILE` 可重复；仅在显式传入时启用，默认关闭；会带来观测开销，不影响正常语义。
 - 运行记录 `runs.jsonl` 写 `library_observation`（targets/wrapped/errors），`bytecode_traces.json` 包含库函数 trace 作业。
-- 本阶段仍不承诺第三方库自动加速（当前 0 个加速）；真实加速依赖后续 M11-S3b/S4 扩展字节码 IR。实测数据与阻塞清单见 [docs/OSS_BENCHMARK_M11.md](docs/OSS_BENCHMARK_M11.md)，计划见 [docs/PLAN_M11.md](docs/PLAN_M11.md)。
+- 默认不承诺任意第三方库自动加速；M11-S3b 起，对显式 `--observe-lib` 观测到的库类方法（如 `textdistance.Levenshtein._cycled`）可在只读验证后编译并在热 `keel run` 命中缓存内核：实测 textdistance 热运行 **22.76x**（构建时传 `--observe-lib textdistance`，之后 `keel run app.py` 自动启用）；`jieba` 仍为 0 加速（归 M11-S4）。实测数据与阻塞清单见 [docs/OSS_BENCHMARK_M11.md](docs/OSS_BENCHMARK_M11.md)，计划见 [docs/PLAN_M11.md](docs/PLAN_M11.md)。
 
 ## 数值列表字节码 IR（M11-S3a）
 
 - 字节码 IR 新增局部数值列表 `intvec`：`BUILD_LIST` / 重复 / 拼接 / 下标读写 / `append` / `len`，以及 `min`、`int`、双参 `range`；字符串列表等非数值列表仍拒绝编译并安全回退。
 - 入口脚本上的 Levenshtein DP 实测：`keel build` 内核微基准 **12.41x**（1.1795 ms → 0.095042 ms），热 `keel run` 整脚本约 7.6x；测试见 `tests/test_m11_ir_list_ops.py`。
-- 真实 `textdistance`/`jieba` 仍为 0 自动加速（库类方法 `self`/动态 callable 属性与跨模块验证属于 M11-S3b），硬门槛保留不降低，详见 `docs/PLAN_M11.md` 与 D070/F060。
+- S3b 已补齐库类方法 `self`/`self.test_func` 特化、库全局 `None` 反馈与守卫、跨模块差分验证和 warm 自动库观测；真实 `textdistance` 热运行 **22.76x**（构建需 `--observe-lib textdistance`，warm 自动派生），`jieba` 仍 0 加速（归 M11-S4），详见 `docs/PLAN_M11.md`、D071、F061。
 
 ## License
 

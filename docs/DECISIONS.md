@@ -710,3 +710,17 @@
   3. 真实库复跑（隔离 `/tmp/keel_real_venv`，1 预热 1 次重复）：textdistance 原版 0.289647 s vs 热 Keel 0.849256 s（plain/keel 0.341x），jieba 原版 0.194902 s vs 热 Keel 0.515920 s（0.378x），输出一致、返回码 0；`opt=not_supported accel=0`。trace 探针中 `_cycled` unsupported_ops 降为 `[]`（truncated=true），`get_DAG` 从 6 项降为 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE`，`calc` 从 6 项降为 `LOAD_DEREF/STORE_DEREF/MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE`。
 - **验证**：`tests.test_m11_ir_list_ops` 6/6；关联回归 `test_m6_ir/controlflow/layout/codegen/passes` + `test_m7_coverage` 73/73；同步更新受影响旧用例（非阈值）：`test_m6_trace.test_unsupported_ops_are_reported` 改用仍不支持的 `BINARY_SLICE`（`LOAD_ATTR` 已进入 trace 支持集）；`test_m11_lib_observe` 假库 `Worker.run` 增加 dict 操作并断言 `BUILD_MAP`（保留库热点 unsupported ops 可见性，不降低断言强度）。全量回归结果见 progress。文档同步 PLAN_M11（S3a 完成/偏离与 S3b）、OSS_BENCHMARK_M11 第 7 节、README、skills/keel/SKILL.md、findings F060、progress/task_plan。
 - **边界**：`intvec` 仅支持局部 int/bool 数值列表（0–8 项构造、重复/拼接/下标/append/len），不支持 float 列表、切片、字典/字符串列表、输入 list 别名写入；真实库类方法/跨模块验证仍归 S3b。
+
+
+## D071：M11-S3b —— 真实库类方法编译链路完成（textdistance 热运行 22.76x）
+
+- **背景/证据**：D070 将真实库类方法编译保留为 S3 硬门槛（真实 textdistance 热 `keel run` ≥10x）。本轮补齐库方法 `self`/动态 `self.test_func` 特化、库全局 `None` 反馈与守卫、库代码差分验证、warm 自动库观测/内核派发。实现与合成探针先推进、回归测试在验收前补齐（`tests/test_m11_lib_method_compile.py` 3 tests，非严格先红后绿），按偏离规则如实记录；阈值与验收标准未降低。
+- **决定**：
+  1. 库方法只读编译，不修改第三方库源码：`trace_call(scope="library")` 记录 `self_spec`（类/模块/`test_func` 原始代码指纹，剥离 observe 包装）、`global_feedback`（仅 `NoneType`/missing 纳入可编译全局）；IR 将 `self.test_func` 特化为 `bound_callable`（两字符比较）、常量 False 分支裁剪、记录 `global_guards`；codegen 不为 `self` 生成 C 形参。
+  2. 严格运行守卫：`runtime_opt._bytecode_guard` 校验 `self` 类/模块、`test_func` 原始代码指纹（缓存）、库方法 `method_code_sha` 与 `global_guards`（如 `numpy is None`）；任一不满足回退解释执行，不改变语义。
+  3. 跨模块差分验证：`_bc_verify` 通过 `library_file` 推导 site-packages 根并导入 `library_module`、无参实例化类、校验 `self` 属性指纹/全局守卫，5 组差分 + 交替微基准，内核以 `(instance, *args)` 调用；验证失败丢弃内核。
+  4. warm 自动观测：`runner.py` 从缓存 `scope=library` plan 的 `library_target` 自动派生 `observe_targets`（无需重复传 `--observe-lib`）；`_lib_observe` 在 warm 模式改用 `runtime_opt.instrument`（仅包装有 plan 的方法），冷模式用 `observe(scope="library")`；warm 不强制 `KEEL_BC_TRACE=1`。
+  5. 基准协议：`bench/oss_m11/run_real_lib_bench.py` 对 `textdistance` 的 `keel build` 显式传 `--observe-lib textdistance`（opt-in 只读观测）；warm `keel run` 不带该参数，验证自动派生路径。
+- **实测结果**：真实 `textdistance` 脚本内 0.283996 s → 热 `keel run` 0.012478 s（**22.76x**，输出一致，`accel=1 not_accel=0`；build 微基准 24.2x，1.994 ms→0.087 ms/次）；`jieba` 0.192976 s → 0.516765 s（0.373x，输出一致，仍 0 加速，归 S4）；合成端到端 build 22.9x、warm 50/50 命中内核、库文件 SHA256 不变。
+- **验证**：`tests.test_m11_lib_method_compile` 3/3；相关回归（M11/M6/M5_build 等）85/85；全量 **481 tests OK (skipped=2)**（首轮发现入口路径全局拒绝过强导致 2 项既有诊断断言失败，已收窄为仅库方法启用 `NoneType` 全局折叠/拒绝；另 1 项既有高负载计时敏感 `text_clean` 次轮通过；未改阈值/用例）。
+- **边界**：当前只对经 `--observe-lib` 观测到的、包含 `self.test_func` 两字符谓词的库类方法（Levenshtein 型 DP）编译；`_ident` 异常/切片、`self_spec` 仅建模 `test_func`、库全局仅支持验证为 `None` 的读取；`jieba` 热路径、任意类方法/通用属性仍未覆盖，M11-S4 继续。

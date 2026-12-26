@@ -153,13 +153,79 @@ def _get_bytecode_kernel(path: str):
     return kernel
 
 
-def _bytecode_guard(args: tuple, plan: dict):
+def _bytecode_guard(fn, args: tuple, plan: dict, fp_cache: dict | None = None):
     expected = plan.get("nargs")
     if not isinstance(expected, int) or len(args) != expected:
         return False, (
             f"argument count {len(args)} != expected "
             f"{expected if isinstance(expected, int) else '?'}"
         )
+    library_plan = plan.get("scope") == "library" or isinstance(plan.get("self_spec"), dict)
+    if not library_plan:
+        return True, None
+    from .bytecode_trace import code_fingerprint
+
+    cache = fp_cache if isinstance(fp_cache, dict) else {}
+
+    def _code_sha(code) -> str | None:
+        if code is None:
+            return None
+        cached = cache.get(id(code))
+        if cached is not None and cached[0] is code:
+            return cached[1]
+        actual = code_fingerprint(code)
+        cache[id(code)] = (code, actual)
+        return actual
+
+    expected_code_sha = plan.get("method_code_sha")
+    if isinstance(expected_code_sha, str) and expected_code_sha:
+        actual = _code_sha(getattr(fn, "__code__", None))
+        if actual != expected_code_sha:
+            return False, "library method code fingerprint mismatch"
+    self_spec = plan.get("self_spec")
+    if not isinstance(self_spec, dict) or not args:
+        return False, "library plan missing self metadata"
+    instance = args[0]
+    cls = type(instance)
+    if cls.__name__ != self_spec.get("class") or cls.__module__ != self_spec.get("module"):
+        return False, (
+            f"self type mismatch: {cls.__module__}.{cls.__name__} != "
+            f"{self_spec.get('module')}.{self_spec.get('class')}"
+        )
+    attrs = self_spec.get("attrs")
+    if isinstance(attrs, dict):
+        for attr_name, expected_attr in attrs.items():
+            if not isinstance(expected_attr, dict):
+                return False, f"malformed self attr plan {attr_name!r}"
+            value = getattr(instance, attr_name, None)
+            original = value
+            seen: set[int] = set()
+            while (
+                original is not None
+                and id(original) not in seen
+                and getattr(original, "__wrapped__", None) is not None
+            ):
+                seen.add(id(original))
+                original = getattr(original, "__wrapped__", None)
+            code = getattr(original, "__code__", None)
+            if code is None:
+                return False, f"self.{attr_name} is not a Python callable"
+            actual = _code_sha(code)
+            if actual != expected_attr.get("code_sha"):
+                return False, f"self.{attr_name} code fingerprint mismatch"
+    guards = plan.get("global_guards")
+    if isinstance(guards, list) and guards:
+        globals_ = getattr(fn, "__globals__", None)
+        if not isinstance(globals_, dict):
+            return False, "function globals unavailable for library guard"
+        for guard in guards:
+            if not isinstance(guard, dict):
+                return False, "malformed global guard"
+            name = guard.get("name")
+            if not isinstance(name, str) or not name:
+                return False, "malformed global guard name"
+            if guard.get("kind") == "none" and globals_.get(name) is not None:
+                return False, f"library global {name!r} is no longer None"
     return True, None
 
 
@@ -287,7 +353,7 @@ def wrap_with_kernel(fn, name: str, plans: list, stats: dict):
                 or plan.get("backend") == "bytecode-c"
             )
             if is_bytecode:
-                ok, reason = _bytecode_guard(args, plan)
+                ok, reason = _bytecode_guard(fn, args, plan, helper_fp_cache)
                 if ok:
                     ok, reason = _inlined_helpers_ok(fn, plan, helper_fp_cache)
             else:
@@ -399,7 +465,7 @@ def _bytecode_traceable(fn) -> bool:
     return True
 
 
-def observe(fn, name: str, line: int | None = None):
+def observe(fn, name: str, line: int | None = None, *, scope: str = "entry"):
     """Wrap a function to record first-call signature and (cold runs) one trace.
 
     Used by the cold baseline run so the optimizer can see real argument types,
@@ -445,7 +511,9 @@ def observe(fn, name: str, line: int | None = None):
             try:
                 from . import bytecode_opt
 
-                result, job = bytecode_opt.trace_call(fn, name, int(line), args, None)
+                result, job = bytecode_opt.trace_call(
+                    fn, name, int(line), args, None, scope=scope
+                )
             finally:
                 state["tracing"] = False
                 state["traced"] = True

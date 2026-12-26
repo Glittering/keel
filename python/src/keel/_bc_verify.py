@@ -191,6 +191,106 @@ def _make_args(arg_spec: list[dict], case_index: int, seed: int, *, bench: bool 
     return tuple(args)
 
 
+def _load_library_callable(config: dict):
+    """Import the real library module and return (bound_method, instance, fn, error)."""
+    import importlib
+    import importlib.util
+
+    module_name = config.get("library_module")
+    library_file = config.get("library_file")
+    function = str(config.get("function") or "")
+    self_spec = config.get("self_spec") if isinstance(config.get("self_spec"), dict) else {}
+    if not isinstance(module_name, str) or not module_name:
+        return None, None, None, "library_module missing"
+    if isinstance(library_file, str) and library_file:
+        path = Path(library_file).resolve()
+        parts = path.parts
+        for index, part in enumerate(parts):
+            if part in ("site-packages", "dist-packages") and index + 1 < len(parts):
+                root = str(Path(*parts[: index + 1]))
+                if root not in sys.path:
+                    sys.path.insert(0, root)
+                break
+    module = None
+    try:
+        module = importlib.import_module(module_name)
+    except Exception:
+        if isinstance(library_file, str) and library_file:
+            try:
+                path = Path(library_file).resolve()
+                kwargs = {}
+                if path.name == "__init__.py":
+                    kwargs["submodule_search_locations"] = [str(path.parent)]
+                spec = importlib.util.spec_from_file_location(module_name, str(path), **kwargs)
+                if spec is None or spec.loader is None:
+                    return None, None, None, f"cannot load library module {module_name}"
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
+                spec.loader.exec_module(module)
+            except Exception as exc:
+                return None, None, None, f"cannot import library module {module_name}: {type(exc).__name__}: {exc}"
+        else:
+            return None, None, None, f"cannot import library module {module_name}"
+    cls_name = self_spec.get("class") if isinstance(self_spec, dict) else None
+    if not isinstance(cls_name, str) or not cls_name:
+        return None, None, None, "self_spec.class missing"
+    try:
+        cls = getattr(module, cls_name)
+    except Exception as exc:
+        return None, None, None, f"class {cls_name} not found in {module_name}: {exc}"
+    try:
+        fn = getattr(cls, function)
+    except Exception as exc:
+        return None, None, None, f"method {function} not found on {cls_name}: {exc}"
+    if not isinstance(fn, type(lambda: None)):
+        return None, None, None, f"{cls_name}.{function} is not a plain function"
+    try:
+        instance = cls()
+    except Exception as exc:
+        return None, None, None, f"cannot instantiate {cls_name}(): {type(exc).__name__}: {exc}"
+    attrs = self_spec.get("attrs") if isinstance(self_spec, dict) else None
+    if isinstance(attrs, dict):
+        from keel.bytecode_trace import code_fingerprint
+
+        for attr_name, expected in attrs.items():
+            if not isinstance(expected, dict):
+                return None, None, None, f"malformed self attr spec {attr_name!r}"
+            value = getattr(instance, attr_name, None)
+            original = value
+            seen: set[int] = set()
+            while (
+                original is not None
+                and id(original) not in seen
+                and getattr(original, "__wrapped__", None) is not None
+            ):
+                seen.add(id(original))
+                original = getattr(original, "__wrapped__", None)
+            code = getattr(original, "__code__", None)
+            if code is None:
+                return None, None, None, f"self.{attr_name} is not a Python callable"
+            got = code_fingerprint(code)
+            if got != expected.get("code_sha"):
+                return None, None, None, (
+                    f"self.{attr_name} code fingerprint mismatch: {got} != {expected.get('code_sha')}"
+                )
+    guards = config.get("global_guards") if isinstance(config.get("global_guards"), list) else []
+    globals_ = getattr(fn, "__globals__", {})
+    for guard in guards:
+        if not isinstance(guard, dict):
+            continue
+        name = guard.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        if guard.get("kind") == "none" and isinstance(globals_, dict):
+            if globals_.get(name) is not None:
+                return None, None, None, f"library global {name!r} is no longer None"
+    try:
+        bound = getattr(instance, function)
+    except Exception as exc:
+        return None, None, None, f"cannot bind {cls_name}.{function}: {exc}"
+    return bound, instance, fn, None
+
+
 def _verify_child(config: dict) -> dict:
     script = str(config["script"])
     function = str(config["function"])
@@ -203,8 +303,21 @@ def _verify_child(config: dict) -> dict:
 
     from keel import bytecode_codegen
 
+    scope = config.get("scope") if isinstance(config.get("scope"), str) else "entry"
     for index, spec in enumerate(arg_spec):
         kind = spec.get("type")
+        if kind == "self":
+            if index != 0 or scope != "library":
+                return {
+                    "accepted": False,
+                    "kind": "unsupported_input",
+                    "outputs_equal": False,
+                    "cases": 0,
+                    "reason": f"arg{index}: self spec is only allowed for library method arg0",
+                    "benchmark": None,
+                    "fallback_cases": 0,
+                }
+            continue
         if kind in ("list", "tuple"):
             elem = spec.get("elem")
             supported_shape = False
@@ -248,21 +361,43 @@ def _verify_child(config: dict) -> dict:
                 "fallback_cases": 0,
             }
 
-    fn = _load_function(script, function, line)
+    library_instance = None
+    if scope == "library":
+        bound, library_instance, fn, load_error = _load_library_callable(config)
+        if load_error is not None:
+            return {
+                "accepted": False,
+                "kind": "unsupported_input",
+                "outputs_equal": False,
+                "cases": 0,
+                "reason": load_error,
+                "benchmark": None,
+                "fallback_cases": 0,
+            }
+        call_arg_spec = arg_spec[1:]
+    else:
+        bound = None
+        fn = _load_function(script, function, line)
+        call_arg_spec = arg_spec
     kernel = bytecode_codegen.load_kernel(kernel_path)
 
     case_count = 5
     fallback_cases = 0
     for case_index in range(case_count):
-        args = _make_args(arg_spec, case_index, seed)
+        call_args = _make_args(call_arg_spec, case_index, seed)
+        kernel_args = (
+            (library_instance,) + tuple(call_args)
+            if scope == "library"
+            else tuple(call_args)
+        )
         raised = False
         python_value = None
         try:
-            python_value = fn(*args)
+            python_value = bound(*call_args) if scope == "library" else fn(*call_args)
         except Exception:
             raised = True
         try:
-            ok, kernel_value = kernel.call(*args)
+            ok, kernel_value = kernel.call(*kernel_args)
         except Exception as exc:
             return {
                 "accepted": False,
@@ -317,8 +452,13 @@ def _verify_child(config: dict) -> dict:
             "fallback_cases": fallback_cases,
         }
 
-    bench_args = _make_args(arg_spec, 0, seed, bench=True)
-    kernel_ok, kernel_value = kernel.call(*bench_args)
+    bench_call_args = _make_args(call_arg_spec, 0, seed, bench=True)
+    bench_kernel_args = (
+        (library_instance,) + tuple(bench_call_args)
+        if scope == "library"
+        else tuple(bench_call_args)
+    )
+    kernel_ok, kernel_value = kernel.call(*bench_kernel_args)
     if not kernel_ok:
         return {
             "accepted": False,
@@ -330,19 +470,25 @@ def _verify_child(config: dict) -> dict:
             "fallback_cases": fallback_cases,
         }
 
+    def run_python():
+        return bound(*bench_call_args) if scope == "library" else fn(*bench_call_args)
+
+    def run_kernel():
+        return kernel.call(*bench_kernel_args)
+
     # Warm both paths so one-time setup does not distort the comparison.
-    fn(*bench_args)
-    kernel.call(*bench_args)
+    run_python()
+    run_kernel()
 
     baseline_times: list[float] = []
     kernel_times: list[float] = []
     for rep in range(reps):
         if rep % 2 == 0:
-            baseline_times.append(_timed_ms(lambda: fn(*bench_args)))
-            kernel_times.append(_timed_ms(lambda: kernel.call(*bench_args)))
+            baseline_times.append(_timed_ms(run_python))
+            kernel_times.append(_timed_ms(run_kernel))
         else:
-            kernel_times.append(_timed_ms(lambda: kernel.call(*bench_args)))
-            baseline_times.append(_timed_ms(lambda: fn(*bench_args)))
+            kernel_times.append(_timed_ms(run_kernel))
+            baseline_times.append(_timed_ms(run_python))
 
     baseline_median = statistics.median(baseline_times)
     kernel_median = statistics.median(kernel_times)

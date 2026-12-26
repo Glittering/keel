@@ -126,12 +126,28 @@ S2 不改变自动加速结果（仍 0 加速），只补齐“为什么没加�
 - trace 探针变化：`_cycled` unsupported `[]`（原 `BUILD_LIST/LOAD_ATTR/STORE_SUBSCR`，仍 `truncated=true`）；`get_DAG` 仅剩 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE`（原 6 项）；`calc` 仅剩 `LOAD_DEREF/STORE_DEREF/MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE`（原 6 项）。
 - 真实 textdistance 尚未加速的剩余阻塞：库类方法 `self` 对象参数与 guard、`self.test_func` 动态 callable 属性、库 code object IR 构建、库方法 warm dispatch 与跨模块验证；按偏离规则保留 ≥10x 硬门槛到 S3b（D070/F060）。
 
+## 8. M11-S3b 真实库类方法编译实测（2026-12-27）
+
+协议：同一 `bench/oss_m11/run_real_lib_bench.py`（固定 `textdistance==4.6.3`、`jieba==0.42.1`，隔离 `/tmp/keel_real_venv`，`--repeats 1 --warmup 1`）。为编译第三方库类方法，`textdistance` 的 `keel build` 显式传 `--observe-lib textdistance`（只读观测、不改库文件）；warm `keel run` 不传该参数，由缓存 plan 自动派生库观测目标。
+
+| 用例 | 原版脚本内 | `keel build` 脚本内 | 热 `keel run` 脚本内 | plain/keel | 输出一致 |
+|---|---:|---:|---:|---:|---|
+| textdistance（Levenshtein 88 字符对 ×300） | 0.283996 s | 1.492125 s | **0.012478 s** | **22.76x** | True |
+| jieba（5000 句 `lcut`） | 0.192976 s | 0.514422 s | 0.516765 s | 0.373x | True |
+
+- `textdistance`：`keel build` 识别并加速库类方法 `Levenshtein._cycled`，内核微基准 **24.2x**（`1.994 ms → 0.087 ms/次`，5 个差分用例一致）；`keel run` 记录 `accel=1 not_accel=0`，`_cycled` 命中缓存内核。剩余 `_ident` 仍为第三方库未加速（异常/切片 ops：`PUSH_EXC_INFO、CHECK_EXC_MATCH、BINARY_SLICE、POP_EXCEPT、RERAISE、COPY`）。
+- `jieba`：仍 0 个加速（`accel=0 not_accel=3`），热点 `gen_pfdict`（17.9%）、`get_DAG`（9.9%）、`viterbi`（7.3%）需要字典/切片/闭包/生成器 IR，归 M11-S4；本步未放宽其 ≥2x 目标。
+- 合成端到端补充（`tests/test_m11_lib_method_compile.py`）：`fakelib.Worker._cycled` `keel build` 22.9x，热 `keel run` 50/50 次调用命中内核（fallback=0、guard_failed=0），库文件 SHA256 不变，warm 自动派生 `library_observation.targets`。
+- 过程说明：S3b 的底层原型在此前已推进，回归测试在验收前补齐（非严格先红后绿），如实记录于 D071；阈值与验收标准未降低。
+
 ## 7. 相关文件
 
 - 基准脚本：`bench/oss_m11/run_real_lib_bench.py`
 - 测试：`tests/test_m11_real_lib_bench.py`
 - 原始采样 JSON（本次运行临时产物）：`/tmp/keel_m11_result.json`
 - 计划：`docs/PLAN_M11.md`
-- 决策/发现：`docs/DECISIONS.md`（D068/D069/D070）、`findings.md`（F058/F059/F060）
+- 决策/发现：`docs/DECISIONS.md`（D068/D069/D070/D071）、`findings.md`（F058/F059/F060/F061）
 - S3a 测试：`tests/test_m11_ir_list_ops.py`（6 tests）
 - S3a 采样 JSON：`/tmp/keel_m11_s3_result.json`
+- S3b 测试：`tests/test_m11_lib_method_compile.py`（3 tests）
+- S3b 采样 JSON：`/tmp/keel_m11_s3b_result.json`
