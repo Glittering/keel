@@ -19,6 +19,15 @@ from .interp import (
     interpret,
 )
 from .ir_opt import optimize_ir
+from .codegen_c import generate_c
+from .native import (
+    NativeArtifact,
+    NativeCompileError,
+    NativeRunResult,
+    compile_core,
+    find_c_compiler,
+    run_native,
+)
 
 __all__ = [
     "CORE_VERSION",
@@ -45,4 +54,11 @@ __all__ = [
     "InterpResult",
     "interpret",
     "optimize_ir",
+    "generate_c",
+    "NativeArtifact",
+    "NativeCompileError",
+    "NativeRunResult",
+    "compile_core",
+    "find_c_compiler",
+    "run_native",
 ]

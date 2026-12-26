@@ -1,0 +1,727 @@
+"""Core-1 typed CFG IR to self-contained C11 source generation."""
+
+from __future__ import annotations
+
+import math
+from typing import Optional
+
+from .ir import BasicBlock, CoreFunction, CoreModule, Inst, Term
+from .ir_range import analyze_safety
+
+_C_TYPE = {
+    "int": "int64_t",
+    "float": "double",
+    "bool": "uint8_t",
+    "list[int]": "CoreListI",
+    "list[float]": "CoreListF",
+    "list[bool]": "CoreListB",
+}
+
+_C_INIT = {
+    "int": "0",
+    "float": "0.0",
+    "bool": "0",
+    "list[int]": "{NULL, 0}",
+    "list[float]": "{NULL, 0}",
+    "list[bool]": "{NULL, 0}",
+}
+
+_CMP_OP = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
+
+
+def _c_type(type_str: str) -> str:
+    try:
+        return _C_TYPE[type_str]
+    except KeyError as exc:
+        raise ValueError(f"unsupported Core-1 C type: {type_str}") from exc
+
+
+def _list_elem(type_str: str) -> str:
+    if type_str == "list[int]":
+        return "int"
+    if type_str == "list[float]":
+        return "float"
+    if type_str == "list[bool]":
+        return "bool"
+    raise ValueError(f"not a Core-1 list type: {type_str}")
+
+
+def _list_suffix(type_str: str) -> str:
+    return {"int": "i", "float": "f", "bool": "b"}[_list_elem(type_str)]
+
+
+def _int_literal(value: int) -> str:
+    if value == -(1 << 63):
+        return "INT64_MIN"
+    if value == (1 << 63) - 1:
+        return "INT64_MAX"
+    if value < 0:
+        return f"(-INT64_C({-value}))"
+    return f"INT64_C({value})"
+
+
+def _float_literal(value: float) -> str:
+    if math.isnan(value):
+        return "NAN"
+    if math.isinf(value):
+        return "-INFINITY" if value < 0 else "INFINITY"
+    if value == 0.0:
+        return "-0.0" if math.copysign(1.0, value) < 0 else "0.0"
+    return value.hex()
+
+
+_RUNTIME_PRELUDE = r'''
+#include <inttypes.h>
+#include <math.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    int64_t *data;
+    int64_t len;
+} CoreListI;
+
+typedef struct {
+    double *data;
+    int64_t len;
+} CoreListF;
+
+typedef struct {
+    uint8_t *data;
+    int64_t len;
+} CoreListB;
+
+static const char *core_err_code = NULL;
+static const char *core_err_msg = "";
+static jmp_buf core_err_jmp;
+
+static _Noreturn void core_fail(const char *code, const char *msg) {
+    core_err_code = code;
+    core_err_msg = msg;
+    longjmp(core_err_jmp, 1);
+}
+
+typedef struct CoreAlloc {
+    void *ptr;
+    struct CoreAlloc *next;
+} CoreAlloc;
+
+static CoreAlloc *core_allocs = NULL;
+
+static void *core_alloc(size_t bytes) {
+    void *p = calloc(bytes == 0 ? 1 : bytes, 1);
+    if (p == NULL) {
+        core_fail("core.runtime.alloc_failed", "内存分配失败");
+    }
+    CoreAlloc *node = (CoreAlloc *)malloc(sizeof(CoreAlloc));
+    if (node == NULL) {
+        free(p);
+        core_fail("core.runtime.alloc_failed", "内存分配失败");
+    }
+    node->ptr = p;
+    node->next = core_allocs;
+    core_allocs = node;
+    return p;
+}
+
+static void core_cleanup(void) {
+    CoreAlloc *node = core_allocs;
+    while (node != NULL) {
+        CoreAlloc *next = node->next;
+        free(node->ptr);
+        free(node);
+        node = next;
+    }
+    core_allocs = NULL;
+}
+
+static inline int64_t core_add_i(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_expect(__builtin_add_overflow(a, b, &r), 0)) {
+        core_fail("core.runtime.overflow", "int64 加法溢出");
+    }
+    return r;
+}
+
+static inline int64_t core_sub_i(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_expect(__builtin_sub_overflow(a, b, &r), 0)) {
+        core_fail("core.runtime.overflow", "int64 减法溢出");
+    }
+    return r;
+}
+
+static inline int64_t core_mul_i(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_expect(__builtin_mul_overflow(a, b, &r), 0)) {
+        core_fail("core.runtime.overflow", "int64 乘法溢出");
+    }
+    return r;
+}
+
+static inline int64_t core_neg_i(int64_t a) {
+    if (__builtin_expect(a == INT64_MIN, 0)) {
+        core_fail("core.runtime.overflow", "INT64_MIN 取负溢出");
+    }
+    return -a;
+}
+
+static inline int64_t core_abs_i(int64_t a) {
+    if (__builtin_expect(a == INT64_MIN, 0)) {
+        core_fail("core.runtime.overflow", "INT64_MIN 绝对值溢出");
+    }
+    return a < 0 ? -a : a;
+}
+
+static inline int64_t core_floordiv_i(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) {
+        core_fail("core.runtime.div_zero", "整数整除除数为零");
+    }
+    if (__builtin_expect(a == INT64_MIN && b == -1, 0)) {
+        core_fail("core.runtime.overflow", "INT64_MIN // -1 溢出");
+    }
+    int64_t q = a / b;
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) {
+        q -= 1;
+    }
+    return q;
+}
+
+static inline int64_t core_mod_i(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) {
+        core_fail("core.runtime.div_zero", "整数取模除数为零");
+    }
+    if (__builtin_expect(a == INT64_MIN && b == -1, 0)) {
+        return 0;
+    }
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) {
+        r += b;
+    }
+    return r;
+}
+
+static inline double core_div_ii_to_f(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) {
+        core_fail("core.runtime.div_zero", "整数真除除数为零");
+    }
+    long double q = (long double)a / (long double)b;
+    return (double)q;
+}
+
+static inline double core_div_f(double a, double b) {
+    if (__builtin_expect(b == 0.0, 0)) {
+        core_fail("core.runtime.div_zero", "浮点除法除数为零");
+    }
+    return a / b;
+}
+
+static inline double core_floordiv_f(double a, double b) {
+    if (__builtin_expect(b == 0.0, 0)) {
+        core_fail("core.runtime.div_zero", "浮点整除除数为零");
+    }
+    if (isnan(a) || isnan(b) || isinf(a)) {
+        return (double)NAN;
+    }
+    return floor(a / b);
+}
+
+static inline double core_mod_f(double a, double b) {
+    if (__builtin_expect(b == 0.0, 0)) {
+        core_fail("core.runtime.div_zero", "浮点取模除数为零");
+    }
+    if (isnan(a) || isnan(b) || isinf(a)) {
+        return (double)NAN;
+    }
+    double r = fmod(a, b);
+    if (r != 0.0) {
+        if ((r < 0.0) != (b < 0.0)) {
+            r += b;
+        }
+    } else {
+        r = copysign(0.0, b);
+    }
+    return r;
+}
+
+static inline int64_t core_f_to_i(double a) {
+    if (__builtin_expect(!isfinite(a) || a < -9223372036854775808.0 || a >= 9223372036854775808.0, 0)) {
+        core_fail("core.runtime.invalid_cast", "float 超出 int64 范围或非有限，不能转换为 int");
+    }
+    return (int64_t)a;
+}
+
+static inline CoreListI core_new_list_i(int64_t n, const int64_t *items) {
+    CoreListI out;
+    out.len = n;
+    out.data = NULL;
+    if (n == 0) {
+        return out;
+    }
+    out.data = (int64_t *)core_alloc((size_t)n * sizeof(int64_t));
+    if (items != NULL) {
+        memcpy(out.data, items, (size_t)n * sizeof(int64_t));
+    }
+    return out;
+}
+
+static inline CoreListF core_new_list_f(int64_t n, const double *items) {
+    CoreListF out;
+    out.len = n;
+    out.data = NULL;
+    if (n == 0) {
+        return out;
+    }
+    out.data = (double *)core_alloc((size_t)n * sizeof(double));
+    if (items != NULL) {
+        memcpy(out.data, items, (size_t)n * sizeof(double));
+    }
+    return out;
+}
+
+static inline CoreListB core_new_list_b(int64_t n, const uint8_t *items) {
+    CoreListB out;
+    out.len = n;
+    out.data = NULL;
+    if (n == 0) {
+        return out;
+    }
+    out.data = (uint8_t *)core_alloc((size_t)n * sizeof(uint8_t));
+    if (items != NULL) {
+        memcpy(out.data, items, (size_t)n * sizeof(uint8_t));
+    }
+    return out;
+}
+
+static inline int64_t core_norm_index(int64_t idx, int64_t n) {
+    if (__builtin_expect(idx < 0, 0)) {
+        idx += n;
+    }
+    return idx;
+}
+
+static inline int64_t core_index_i(CoreListI l, int64_t idx) {
+    int64_t p = core_norm_index(idx, l.len);
+    if (__builtin_expect((uint64_t)p >= (uint64_t)l.len, 0)) {
+        core_fail("core.runtime.index_oob", "下标越界");
+    }
+    return l.data[p];
+}
+
+static inline double core_index_f(CoreListF l, int64_t idx) {
+    int64_t p = core_norm_index(idx, l.len);
+    if (__builtin_expect((uint64_t)p >= (uint64_t)l.len, 0)) {
+        core_fail("core.runtime.index_oob", "下标越界");
+    }
+    return l.data[p];
+}
+
+static inline uint8_t core_index_b(CoreListB l, int64_t idx) {
+    int64_t p = core_norm_index(idx, l.len);
+    if (__builtin_expect((uint64_t)p >= (uint64_t)l.len, 0)) {
+        core_fail("core.runtime.index_oob", "下标越界");
+    }
+    return l.data[p];
+}
+
+static inline void core_setindex_i(CoreListI l, int64_t idx, int64_t val) {
+    int64_t p = core_norm_index(idx, l.len);
+    if (__builtin_expect((uint64_t)p >= (uint64_t)l.len, 0)) {
+        core_fail("core.runtime.index_oob", "下标越界");
+    }
+    l.data[p] = val;
+}
+
+static inline void core_setindex_f(CoreListF l, int64_t idx, double val) {
+    int64_t p = core_norm_index(idx, l.len);
+    if (__builtin_expect((uint64_t)p >= (uint64_t)l.len, 0)) {
+        core_fail("core.runtime.index_oob", "下标越界");
+    }
+    l.data[p] = val;
+}
+
+static inline void core_setindex_b(CoreListB l, int64_t idx, uint8_t val) {
+    int64_t p = core_norm_index(idx, l.len);
+    if (__builtin_expect((uint64_t)p >= (uint64_t)l.len, 0)) {
+        core_fail("core.runtime.index_oob", "下标越界");
+    }
+    l.data[p] = val;
+}
+
+static void core_print_i(int64_t v) {
+    printf("%" PRId64 "\n", v);
+}
+
+static void core_print_b(uint8_t v) {
+    printf("%s\n", v ? "True" : "False");
+}
+
+static void core_format_double(double v, char *out, size_t cap) {
+    if (isnan(v)) {
+        snprintf(out, cap, "nan");
+        return;
+    }
+    if (isinf(v)) {
+        snprintf(out, cap, v < 0 ? "-inf" : "inf");
+        return;
+    }
+    if (v == 0.0) {
+        snprintf(out, cap, signbit(v) ? "-0.0" : "0.0");
+        return;
+    }
+    int neg = signbit(v) != 0;
+    double a = neg ? -v : v;
+    char buf[64];
+    int prec = 17;
+    for (int p = 1; p <= 17; p++) {
+        snprintf(buf, sizeof(buf), "%.*e", p - 1, a);
+        if (strtod(buf, NULL) == a) {
+            prec = p;
+            break;
+        }
+    }
+    snprintf(buf, sizeof(buf), "%.*e", prec - 1, a);
+    char digits[32];
+    int nd = 0;
+    char *ep = strchr(buf, 'e');
+    if (ep == NULL) {
+        snprintf(out, cap, "%s", buf);
+        return;
+    }
+    int e = atoi(ep + 1);
+    for (char *p = buf; p < ep; p++) {
+        if (*p >= '0' && *p <= '9') {
+            digits[nd++] = *p;
+        }
+    }
+    while (nd > 1 && digits[nd - 1] == '0') {
+        nd--;
+    }
+    digits[nd] = '\0';
+    char tmp[80];
+    int pos = 0;
+    if (neg) {
+        tmp[pos++] = '-';
+    }
+    if (e < -4 || e >= 16) {
+        tmp[pos++] = digits[0];
+        if (nd > 1) {
+            tmp[pos++] = '.';
+            for (int i = 1; i < nd; i++) {
+                tmp[pos++] = digits[i];
+            }
+        }
+        pos += snprintf(tmp + pos, sizeof(tmp) - (size_t)pos, "e%+03d", e);
+    } else if (e >= 0) {
+        int intlen = e + 1;
+        if (nd <= intlen) {
+            for (int i = 0; i < nd; i++) {
+                tmp[pos++] = digits[i];
+            }
+            for (int i = nd; i < intlen; i++) {
+                tmp[pos++] = '0';
+            }
+            tmp[pos++] = '.';
+            tmp[pos++] = '0';
+        } else {
+            for (int i = 0; i < intlen; i++) {
+                tmp[pos++] = digits[i];
+            }
+            tmp[pos++] = '.';
+            for (int i = intlen; i < nd; i++) {
+                tmp[pos++] = digits[i];
+            }
+        }
+    } else {
+        tmp[pos++] = '0';
+        tmp[pos++] = '.';
+        for (int i = 0; i < -e - 1; i++) {
+            tmp[pos++] = '0';
+        }
+        for (int i = 0; i < nd; i++) {
+            tmp[pos++] = digits[i];
+        }
+    }
+    tmp[pos] = '\0';
+    snprintf(out, cap, "%s", tmp);
+}
+
+static void core_print_f(double v) {
+    char buf[96];
+    core_format_double(v, buf, sizeof(buf));
+    printf("%s\n", buf);
+}
+
+static void core_write_result_int(int64_t v) {
+    const char *path = getenv("KEEL_CORE1_RESULT_FILE");
+    if (path == NULL) {
+        return;
+    }
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        return;
+    }
+    fprintf(f, "%" PRId64 "\n", v);
+    fclose(f);
+}
+
+static void core_write_result_bool(uint8_t v) {
+    const char *path = getenv("KEEL_CORE1_RESULT_FILE");
+    if (path == NULL) {
+        return;
+    }
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        return;
+    }
+    fprintf(f, "%d\n", v ? 1 : 0);
+    fclose(f);
+}
+
+static void core_write_result_float(double v) {
+    const char *path = getenv("KEEL_CORE1_RESULT_FILE");
+    if (path == NULL) {
+        return;
+    }
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        return;
+    }
+    fprintf(f, "%016" PRIx64 "\n", bits);
+    fclose(f);
+}
+'''
+
+
+def _function_signature(fn: CoreFunction) -> str:
+    if fn.params:
+        params = ", ".join(f"{_c_type(fn.reg_types[p])} r{p}" for p in fn.params)
+    else:
+        params = "void"
+    return f"static {_c_type(fn.ret_type)} core_fn_{fn.name}({params})"
+
+
+def _gen_function(fn: CoreFunction, counter: list[int], safety: dict[int, set[str]]) -> str:
+    lines: list[str] = []
+    lines.append(_function_signature(fn) + " {")
+    param_regs = set(fn.params)
+    for idx, t in enumerate(fn.reg_types):
+        if idx in param_regs:
+            continue
+        lines.append(f"    {_c_type(t)} r{idx} = {_C_INIT[t]};")
+    lines.append(f"    goto {fn.entry};")
+    for block in fn.blocks:
+        lines.append(f"{block.id}: ;")
+        for inst in block.insts:
+            lines.extend("    " + x for x in _gen_inst(inst, fn, counter, safety))
+        lines.extend("    " + x for x in _gen_term(block, fn))
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def _gen_inst(inst: Inst, fn: CoreFunction, counter: list[int], safety: dict[int, set[str]]) -> list[str]:
+    op = inst.op
+    rt = fn.reg_types
+    flags = safety.get(id(inst), set())
+    if op == "const":
+        t = inst.type or rt[inst.dst]
+        if t == "int":
+            lit = _int_literal(int(inst.value))
+        elif t == "float":
+            lit = _float_literal(float(inst.value))
+        elif t == "bool":
+            lit = "1" if bool(inst.value) else "0"
+        else:
+            raise ValueError(f"bad const type {t}")
+        return [f"r{inst.dst} = {lit};"]
+    if op == "copy":
+        return [f"r{inst.dst} = r{inst.args[0]};"]
+    if op == "binop":
+        a, b = inst.args
+        at, bt = rt[a], rt[b]
+        opname = inst.value
+        dst = inst.dst
+        if inst.type == "int":
+            if opname in ("floordiv", "mod"):
+                if "int_direct" in flags:
+                    sym = "/" if opname == "floordiv" else "%"
+                    return [f"r{dst} = r{a} {sym} r{b};"]
+                helper = "core_floordiv_i" if opname == "floordiv" else "core_mod_i"
+            else:
+                if "no_overflow" in flags:
+                    sym = {"add": "+", "sub": "-", "mul": "*"}[opname]
+                    return [f"r{dst} = r{a} {sym} r{b};"]
+                helper = {
+                    "add": "core_add_i",
+                    "sub": "core_sub_i",
+                    "mul": "core_mul_i",
+                }[opname]
+            return [f"r{dst} = {helper}(r{a}, r{b});"]
+        if opname == "div" and at == "int" and bt == "int":
+            return [f"r{dst} = core_div_ii_to_f(r{a}, r{b});"]
+        if opname == "div":
+            return [f"r{dst} = core_div_f(r{a}, r{b});"]
+        if opname == "floordiv":
+            return [f"r{dst} = core_floordiv_f(r{a}, r{b});"]
+        if opname == "mod":
+            return [f"r{dst} = core_mod_f(r{a}, r{b});"]
+        sym = {"add": "+", "sub": "-", "mul": "*"}[opname]
+        return [f"r{dst} = r{a} {sym} r{b};"]
+    if op == "unop":
+        a = inst.args[0]
+        dst = inst.dst
+        if inst.value == "not":
+            return [f"r{dst} = (uint8_t)(!(r{a} != 0));"]
+        if inst.value == "neg":
+            if inst.type == "int":
+                if "no_overflow" in flags:
+                    return [f"r{dst} = -r{a};"]
+                return [f"r{dst} = core_neg_i(r{a});"]
+            return [f"r{dst} = -r{a};"]
+        if inst.value == "pos":
+            if inst.type == "int":
+                return [f"r{dst} = r{a};"]
+            return [f"r{dst} = +r{a};"]
+        raise ValueError(f"unknown unop {inst.value}")
+    if op == "cmp":
+        a, b = inst.args
+        return [f"r{inst.dst} = (uint8_t)(r{a} {_CMP_OP[inst.value]} r{b});"]
+    if op == "cast":
+        a = inst.args[0]
+        src = rt[a]
+        dst = inst.dst
+        target = inst.type
+        if src == target:
+            return [f"r{dst} = r{a};"]
+        if target == "float":
+            return [f"r{dst} = (double)r{a};"]
+        if target == "int":
+            if src == "bool":
+                return [f"r{dst} = (int64_t)(r{a} ? 1 : 0);"]
+            if src == "float":
+                return [f"r{dst} = core_f_to_i(r{a});"]
+        if target == "bool":
+            if src == "float":
+                return [f"r{dst} = (uint8_t)(r{a} != 0.0);"]
+            if src == "int":
+                return [f"r{dst} = (uint8_t)(r{a} != 0);"]
+        raise ValueError(f"unsupported cast {src} -> {target}")
+    if op == "abs":
+        a = inst.args[0]
+        dst = inst.dst
+        if inst.type == "int":
+            if "no_overflow" in flags:
+                return [f"r{dst} = (r{a} < 0 ? -r{a} : r{a});"]
+            return [f"r{dst} = core_abs_i(r{a});"]
+        return [f"r{dst} = fabs(r{a});"]
+    if op == "len":
+        return [f"r{inst.dst} = r{inst.args[0]}.len;"]
+    if op == "index":
+        base_t = rt[inst.args[0]]
+        if "safe_index" in flags:
+            return [f"r{inst.dst} = r{inst.args[0]}.data[r{inst.args[1]}];"]
+        suffix = _list_suffix(base_t)
+        return [f"r{inst.dst} = core_index_{suffix}(r{inst.args[0]}, r{inst.args[1]});"]
+    if op == "setindex":
+        base_t = rt[inst.args[0]]
+        if "safe_index" in flags:
+            return [f"r{inst.args[0]}.data[r{inst.args[1]}] = r{inst.args[2]};"]
+        suffix = _list_suffix(base_t)
+        return [f"core_setindex_{suffix}(r{inst.args[0]}, r{inst.args[1]}, r{inst.args[2]});"]
+    if op == "list":
+        dst = inst.dst
+        ltype = inst.type or rt[dst]
+        elem = _list_elem(ltype)
+        suffix = _list_suffix(ltype)
+        n = len(inst.args)
+        if n == 0:
+            return [f"r{dst} = core_new_list_{suffix}(0, NULL);"]
+        counter[0] += 1
+        tmp = f"_items{counter[0]}"
+        ct = _c_type(elem)
+        vals = ", ".join(f"r{a}" for a in inst.args)
+        return [
+            "{",
+            f"    {ct} {tmp}[] = {{ {vals} }};",
+            f"    r{dst} = core_new_list_{suffix}({n}, {tmp});",
+            "}",
+        ]
+    if op == "range_check":
+        return [
+            f"if (__builtin_expect(r{inst.args[0]} == 0, 0)) core_fail(\"core.runtime.range_step_zero\", \"range 步长不能为 0\");"
+        ]
+    if op == "print":
+        a = inst.args[0]
+        t = rt[a]
+        if t == "int":
+            return [f"core_print_i(r{a});"]
+        if t == "float":
+            return [f"core_print_f(r{a});"]
+        if t == "bool":
+            return [f"core_print_b(r{a});"]
+        raise ValueError(f"unsupported print type {t}")
+    if op == "call":
+        fn_name = inst.value
+        args = ", ".join(f"r{a}" for a in inst.args)
+        return [f"r{inst.dst} = core_fn_{fn_name}({args});"]
+    raise ValueError(f"unsupported IR instruction {op}")
+
+
+def _gen_term(block: BasicBlock, fn: CoreFunction) -> list[str]:
+    term: Optional[Term] = block.term
+    if term is None:
+        raise ValueError(f"block {block.id} missing terminator")
+    if term.op == "jump":
+        return [f"goto {term.target};"]
+    if term.op == "branch":
+        return [f"if (r{term.args[0]}) goto {term.targets[0]}; else goto {term.targets[1]};"]
+    if term.op == "return":
+        return [f"return r{term.args[0]};"]
+    raise ValueError(f"unsupported terminator {term.op}")
+
+
+def generate_c(module: CoreModule) -> str:
+    """Generate a self-contained C11 program for a Core-1 module."""
+
+    if module.entry not in module.functions:
+        raise ValueError(f"Core-1 entry function missing: {module.entry!r}")
+    parts: list[str] = [_RUNTIME_PRELUDE]
+    parts.append("/* Core-1 lowered functions */")
+    for fn in module.functions.values():
+        parts.append(_function_signature(fn) + ";")
+    counter = [0]
+    safety = analyze_safety(module)
+    for fn in module.functions.values():
+        parts.append(_gen_function(fn, counter, safety))
+    main_fn = module.functions[module.entry]
+    ret_c = _c_type(main_fn.ret_type)
+    if main_fn.ret_type == "int":
+        writer = "core_write_result_int"
+    elif main_fn.ret_type == "float":
+        writer = "core_write_result_float"
+    elif main_fn.ret_type == "bool":
+        writer = "core_write_result_bool"
+    else:
+        raise ValueError(f"main must return scalar, got {main_fn.ret_type}")
+    parts.append(
+        f"""
+int main(void) {{
+    if (setjmp(core_err_jmp) != 0) {{
+        fprintf(stderr, "%s: %s\\n", core_err_code ? core_err_code : "core.runtime.unknown", core_err_msg ? core_err_msg : "");
+        core_cleanup();
+        return 1;
+    }}
+    {ret_c} core_result = core_fn_{module.entry}();
+    {writer}(core_result);
+    core_cleanup();
+    return 0;
+}}
+"""
+    )
+    return "\n".join(parts)
