@@ -221,4 +221,4 @@ v0.18.0 已完成字节码热点特化、控制流/容器/字符串/批量 I/O�
 
 ## 执行记录：S8（完成）
 
-- 红测 `tests/test_m9_release.py`（commit `46818f4`）先提交并确认失败；实现语料 26 合法/47 非法 + `bench/core` 7 项基准（5 项 S4 + record/enum 结构化）+ runner/gate + `ci_core1.py`；CI 六矩阵新增 Core-1 语料、真实 C 编译冒烟与基准门禁；版本统一 `0.19.0`；README/ARCHITECTURE/CORE1_SPEC/DECISIONS D065/findings F055/progress/task_plan/RELEASE_v0.19.0 同步。夹具对齐：enum C 参考 `%.1f` 输出对齐 `6375000.0`，未改 expected/门槛。发布实测与 CI 结果见 `docs/RELEASE_v0.19.0.md`。
+- 红测 `tests/test_m9_release.py`（commit `46818f4`）先提交并确认失败；实现语料 26 合法/47 非法 + `bench/core` 7 项基准（5 项 S4 + record/enum 结构化）+ runner/gate + `ci_core1.py`；CI 六矩阵新增 Core-1 语料、真实 C 编译冒烟与基准门禁；版本统一 `0.19.0`；README/ARCHITECTURE/CORE1_SPEC/DECISIONS D065/findings F055/progress/task_plan/RELEASE_v0.19.0 同步。夹具对齐：enum C 参考 `%.1f` 输出对齐 `6375000.0`，未改 expected/门槛。发布实测与 CI 结果见 `docs/RELEASE_v0.19.0.md`：全量 447 tests OK；CI run `51975717550` 六矩阵 success；tag `v0.19.0` + GitHub Release + PyPI `keel-rt 0.19.0` 已发布。

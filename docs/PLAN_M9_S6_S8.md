@@ -107,4 +107,4 @@
 - 红测：`tests/test_m9_release.py` 先提交 `46818f4` 并确认失败。
 - 实现：语料 `bench/core/corpus`（26 legal + 47 invalid）、基准 `bench/core/{bench_manifest.json,baseline.json,cases,c_ref,py_ref,run_core_bench.py,ci_core1.py}`；版本 `0.19.0` 三处统一；CI 新增 Core-1 语料/原生冒烟/基准门禁；文档与发布记录 `docs/RELEASE_v0.19.0.md`。
 - 夹具修正：`structured_enum_shapes.c` 输出 `%.1f` 对齐 Core-1/Python `6375000.0`（不改 expected/阈值/计算）。
-- 验收：本地全量测试、wheel/sdist `twine check`、全新 venv 冒烟、提交推送、CI 六矩阵 success、发布记录回填真实证据后完成。
+- 验收（已完成）：全量 447 tests OK (skipped=2)；wheel/sdist `twine check` PASSED；全新 venv 安装 `keel-rt 0.19.0` 冒烟通过；提交 `c8e2315` 推送后 CI run `51975717550` 六矩阵 success；tag `v0.19.0`、GitHub Release 与 PyPI `keel-rt 0.19.0` 发布并验证。发布记录见 `docs/RELEASE_v0.19.0.md`。

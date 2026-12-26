@@ -133,4 +133,4 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - 红测：提交 `46818f4`，`tests/test_m9_release.py` 9 tests 首跑失败。
 - 实现：`bench/core/corpus`（26 合法 + 47 非法 + manifest）、`bench/core/cases|c_ref|py_ref` + `bench_manifest.json` + `baseline.json`、`bench/core/run_core_bench.py`、`bench/core/ci_core1.py`；`.github/workflows/ci.yml` 增加 Core-1 语料/原生冒烟/基准门禁；版本三处升 `0.19.0`；README/ARCHITECTURE/CORE1_SPEC/DECISIONS(D065)/findings(F055)/PLAN_M9/PLAN_M9_S6_S8/RELEASE_v0.19.0 同步；旧版本断言测试更新为 `0.19.0`。
 - 夹具对齐：`structured_enum_shapes` C 参考输出格式改为 `%.1f` 与 Core-1/Python `6375000.0` 对齐（不改 expected/阈值）。
-- 验证结果与发布记录：待本地全量测试、构建/twine、全新 venv 冒烟、提交推送与 CI 六矩阵完成后回填（真实结果写入 `docs/RELEASE_v0.19.0.md`）。
+- 验证与发布（真实结果）：全量回归 447 tests OK (skipped=2)；Core-1 定向 75/75；语料 26 合法 + 47 非法一致；smoke `core1-native` 输出 42；本地基准 geomean_vs_c=1.007 / geomean_vs_python=27.794；构建 wheel/sdist 通过 `twine check`，全新 venv 冒烟通过；提交 `c8e2315` 推送后 CI run `51975717550` 六矩阵 success（macOS 3.12 排队超时 cancellation 后 `gh run rerun --failed` 补跑通过）；tag `v0.19.0` + GitHub Release + PyPI `keel-rt 0.19.0` 已发布并验证。详见 `docs/RELEASE_v0.19.0.md`。
