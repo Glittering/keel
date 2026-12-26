@@ -5,6 +5,9 @@
 
 ## 当前目标
 
+**M9 进行中（2026-12-26，`docs/PLAN_M9.md`，S1–S8，三阶段 v0.19.0）**：M9-P0 契约与门禁（S1 语法校验 ✅ → S2 类型/形状/别名/效应语义校验）→ M9-P1 原生编译纵向（S3 类型化 IR/参考解释器 → S4 最小 C 后端 → S5 `keel build/run` 接入）→ M9-P2 数据/迁移/发布（S6 record/enum/Result → S7 Agent Core-1 工作流/热函数迁移原型 → S8 语料/基准/CI 六矩阵/v0.19.0 发布）。**S1 已完成**：`docs/CORE1_SPEC.md` + `keel.corelang` 语法门禁 + `keel core check FILE [--json]`（`tests/test_m9_core_spec.py` 6/6，红测 `b073771`，D058/F048）；版本仍 0.18.0。**下一步：S2 先写 `tests/test_m9_core_types.py` 红测，再实现类型/形状/别名/效应校验；每步先红后绿、全量回归、记录 D/F、提交推送并验证 CI。**
+
+
 **M7 计划已敲定（2026-12-25，D035）：端到端可用性与性能补齐（`docs/PLAN_M7.md`，S1–S8，三阶段 v0.13.0–v0.15.0）** —— S1 端到端度量与真实工作负载集 → S2 业务行校验优化 → S3 嵌套循环与小函数开销 → S4 常见写法覆盖 → S5 字符串/文本循环 → S6 `keel optimize` 一条命令 AI 闭环 → S7 启动剖析与 AOT 预编译缓存 → S8 平台自诊断/CI 矩阵/发布收尾。每步测试先行，严格按计划推进；**S1–S3 已完成（S1 端到端基线；S2 `business_rows` 配对 61 次 1.15x C、`etl_rows` 端到端热 3.35–4.09x，物化 float×float 投影列 + 进程级共享 dict watcher hub；S3 嵌套双层归约位精确特化、配对净热循环 vs C ~1.000x（D038 调整全调用口径为净热循环 ≥0.99x + 全调用 ≥0.95x 守卫）、`nested_matrix` e2e 2.61x、小输入 ≤10% 旁路）；下一步 S4 常见写法覆盖**。
 
 **M6 全部完成（S1–S10，2026-12-25），M6-P3 版本 v0.12.0**：S9 AI 字节码优化闭环（D033/F027）+ S10 性能回归门禁与度量（D034/F028）完成；`keel bench` 子命令、`bench/` 5 类样例与 C 参考、可执行 `bench/run_ci.sh`、`bench/baseline.json` 就绪；M6 十套件 107 条全绿；全量 238 条 → 237 通过（唯一失败为已知环境限制 `test_cpu_quota_kills_and_marks_cpu_limit`）。

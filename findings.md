@@ -558,3 +558,12 @@
 - **第三轮发布后 CI**：提交 `99d96ef` 的 run `51851919747` attempt 3（attempt 1/2 macOS 3.12 排队 15 分钟被 GitHub 取消后重跑）5/6 success，macOS 3.12 唯一失败为 `test_m7_startup.AotCacheTests.test_build_aot_exports_self_contained_manifest_and_warm_run_needs_no_compiler`（manifest entries 空，复现 D055 根因）；提炼 `StableAotRepo` 到 `tests/test_m7_startup.py` 并让 `AotCacheTests` + `AotAutoDiscoveryTests` 共用（不改产品代码/1.2x 门禁），本地 7/7 OK；`CI=1` 下核心 AOT 导出用例与 4 条 auto-discovery 用例通过（2 条 @perf_gate 按 D048 跳过）。
 - **最终 main CI**：提交 `e62045b`（`StableAotRepo` 共享，D057）run `51856429390`：attempt 1 时 macOS 3.12 排队 15 分钟被 GitHub 取消（无代码失败），`gh run rerun --failed` 后 attempt 2 完成，最终 `status=success`，macOS/Ubuntu × Python 3.12/3.13/3.14 六矩阵全部 success（URL <https://github.com/Glittering/keel/actions/runs/51856429390>）。后续仅文档提交由 CI `paths-ignore` 忽略，main 最新 CI run 保持该成功记录。`v0.18.0` tag 仍指向发布提交 `80243fa`。
 - **结论**：M8 S1–S8 全部完成，v0.18.0 已发布；发布记录见 `docs/RELEASE_v0.18.0.md`，总目标证据表见 `docs/PLAN_M8.md` §8。
+
+
+## F048：M9-S1 Core-1 语法校验实现与测试要点
+
+- 纯 AST 校验不能沿用 Python 的宽松编译语义：例如 `for x in xs` 语法合法但超出 v0，必须显式以 `core.syntax.for_iter` 拒绝；`while ... else` 与 `pass` 也需显式诊断，不能仅靠 `ast.parse`。
+- 顶层非函数语句要**同时**记录 `core.syntax.top_level` 并继续访问该节点，否则 `import os` 会只报 top_level 而丢失更具体的 import 诊断。
+- `keel core check` 的“不执行用户代码”用“合法脚本中调用未定义函数仍返回 0、目录不新增文件/缓存”验证；同时 JSON 输出必须为纯 stdout，避免污染机器读取。
+- 规则码表 `SYNTAX_RULE_CODES` 共 32 个，全部在 `docs/CORE1_SPEC.md` 表格中出现，测试锁定防漂移。
+- 实际产物：`docs/CORE1_SPEC.md`、`python/src/keel/corelang/__init__.py`、`python/src/keel/corelang/syntax.py`、`python/src/keel/cli.py`（`cmd_core_check` + `core check` 子命令）、`tests/test_m9_core_spec.py`（6 tests：10 valid / 39 invalid）。

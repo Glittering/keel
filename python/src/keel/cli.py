@@ -75,6 +75,23 @@ def cmd_plan(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_core_check(args: argparse.Namespace) -> int:
+    from .corelang import validate_file, render_result
+
+    path = Path(args.file)
+    if not path.is_file():
+        print(f"keel core check: 文件不存在: {path}", file=sys.stderr)
+        return 2
+    try:
+        diagnostics = validate_file(path)
+    except OSError as exc:
+        print(f"keel core check: 无法读取 {path}: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.write(render_result(path, diagnostics, as_json=bool(args.json)) + "\n")
+    sys.stdout.flush()
+    return 0 if not diagnostics else 1
+
+
 def _policy_from_args(args: argparse.Namespace):
     from .policy import Policy
 
@@ -542,6 +559,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_plan = sub.add_parser("plan", help="print the current plan")
     p_plan.set_defaults(func=cmd_plan)
+
+    p_core = sub.add_parser(
+        "core", help="Core-1 limited core language tools (M9: check)"
+    )
+    core_sub = p_core.add_subparsers(dest="core_command", required=True)
+    p_core_check = core_sub.add_parser(
+        "check", help="validate a file against the Core-1 v0 syntax subset (static only)"
+    )
+    p_core_check.add_argument("file", help="Core-1 candidate Python file")
+    p_core_check.add_argument(
+        "--json", action="store_true", help="emit JSON report (keel.m9.corecheck.v1)"
+    )
+    p_core_check.set_defaults(func=cmd_core_check)
 
     p_run = sub.add_parser(
         "run",

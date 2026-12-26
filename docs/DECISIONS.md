@@ -540,3 +540,16 @@
 - **背景/证据**：提交 `99d96ef` 的 CI run `51851919747` attempt 3 中 5/6 任务 success，macOS 3.12 唯一失败为 `test_m7_startup.AotCacheTests.test_build_aot_exports_self_contained_manifest_and_warm_run_needs_no_compiler`：`manifest["entries"] == []`（同一 D055 根因：默认 `StartupRepo` 的 60k 列表内核调用约 10µs，共享 runner 调度抖动连续两次把验证加速比压到 1.2x 门禁以下；一致性检查通过，未降低产品门禁）。该测试此前仍使用默认 `StartupRepo`，只有 `AotAutoDiscoveryTests` 用了放大负载的子类。
 - **决定**：把 D055 的 20 倍负载夹具提炼为 `tests/test_m7_startup.StableAotRepo`（1.2M 元素，输出 `1800000.000000`），让 `AotCacheTests`（全部 `build --aot` 用例）与 `AotAutoDiscoveryTests` 共用；不修改任何产品代码、1.2x 加速门禁、验证/差分/缓存/沙箱规则或基准门限。仅测试夹具时序稳定性调整。
 - **验证**：本地 `AotCacheTests` 3/3 + `AotAutoDiscoveryTests` 4/4 OK（含 @perf_gate 用例本地全跑）；`CI=1` 模拟下 `AotCacheTests` 仅 @perf_gate 2 条按 D048 跳过、1 条核心用例通过，`AotAutoDiscoveryTests` 4/4 通过。
+
+
+## D058：M9-S1 —— Core-1 语法门禁与规范作为单一契约
+
+- **背景**：M9 需要先把“什么能写”变成机器可执行的静态契约；v0 尚未有类型化 IR/C 后端，因此 S1 只做语法/AST 检查，不提前引入半成品语义检查，也不执行用户代码。
+- **决定**：
+  1. 新增 `docs/CORE1_SPEC.md`（Core-1 v0），明确规定允许/禁止项、语义契约占位（S2+ 实现）、CLI 与 JSON schema `keel.m9.corecheck.v1`。
+  2. 新增 `keel.corelang` 包：`syntax.py` 持有 `SYNTAX_RULE_CODES` 单一规则表；`validate_source` 只调用 `ast.parse` + AST 访问器，不 import/exec 用户文件、不访问缓存/工作区。诊断字段 `code/line/col/reason/hint`，reason/hint 为中文。
+  3. CLI 增加 `keel core check FILE [--json]`；退出码 0 通过、1 Core-1 违规、2 文件不存在/读取失败；保持原 CLI 命令表面与版本 `0.18.0` 不变（S8 再升 0.19.0）。
+  4. 顶层仅允许函数定义（`main` 为入口）；`for` v0 仅允许 `range(...)`；不支持顶层常量/字符串/元组/dict/set/import/class/闭包/try/with/raise/assert/async/切片/属性访问/关键字调用等，超出部分在规范中显式列为禁止并给出改法。
+  5. 测试 `tests/test_m9_core_spec.py` 断言 `SYNTAX_RULE_CODES` 的每个码均在规范文档出现，文档与实现漂移即失败。
+- **验证**：红测 `b073771` 首跑 6/6 失败（缺 `keel.corelang` 与规范文档）；实现后 `tests.test_m9_core_spec` 6/6 通过（10 个合法语料、39 个非法语料、无执行/无写缓存、JSON schema/退出码/中文诊断）；既有 `test_m8_release` + `test_m7_platform` 通过；全量 `/tmp/keel_m9_s1_full.log` 378 tests 中 2 条既有计时断言受本机高负载抖动失败，冷却后定向重跑通过（未改阈值/门禁）。
+- **代价/边界**：S1 不检查名称/类型是否存在、类型是否匹配、数组别名/纯度/除零等语义，这些由 S2/S3/S4 门禁继续补齐；在 S2 前不能把 `core check` 通过当成可编译保证。

@@ -318,3 +318,14 @@
 - `99d96ef` CI run `51851919747`（attempt 3，前两次 macos 3.12 排队超时重跑）macOS 3.12 仅 `AotCacheTests` 因 60k 夹具抖动失败；提炼 `StableAotRepo` 共享给全部 `build --aot` 测试（D057），不改产品门禁/代码。
 - main 最新 CI：提交 `e62045b` run `51856429390`（attempt 2，首次 macos 3.12 排队超时重跑）六矩阵全部 success；`v0.18.0` tag 仍指向 `80243fa`。
 - **M8 S1–S8 全部完成（v0.18.0 已发布）**。
+
+
+## 2026-12-26
+
+### M9-S1 Core-1 规范与 `keel core check`（完成）
+
+- 红测：提交 `b073771`，`tests/test_m9_core_spec.py` 6 条首跑全红（缺 `docs/CORE1_SPEC.md` 与 `keel.corelang`）。
+- 实现：`docs/CORE1_SPEC.md`（Core-1 v0 规范 + 32 诊断码表 + 语义契约/CLI/JSON schema）；`python/src/keel/corelang/syntax.py`（纯 AST 静态检查、不执行用户代码/不写缓存、中文诊断）；`__init__.py` 导出；`cli.py` 新增 `keel core check FILE [--json]`（退出码 0/1/2，schema `keel.m9.corecheck.v1`）。
+- 验证：`tests.test_m9_core_spec` 6/6 通过（10 合法语料、39 非法语料、无执行/无写缓存、JSON/人类输出、旧 CLI 表面）；`test_m8_release` + `test_m7_platform` 15/15 通过（1 skip）；全量 `/tmp/keel_m9_s1_full.log` 378 tests 中 2 条既有计时用例在高负载（load ~6）下失败（`call_chain` 1.91x/1.24x < 2.0x、启动 602.9ms ≥ 510.7ms），冷却定向重跑 2 条均通过（`/tmp/keel_m9_s1_rerun.log`、`/tmp/keel_m9_s1_callchain_rerun2.log`），未改阈值。
+- 文档：PLAN_M9 状态/执行记录、D058、F048、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0），CLI 旧表面不回归。
+- 下一步：M9-S2 类型/形状/别名/效应语义校验（先写红测 `tests/test_m9_core_types.py`）。
