@@ -387,3 +387,4 @@
 - 实现：新增 `corelang/agent_gate.py`（PROMPT_TEMPLATE/PROMPT_SUMMARY、render_prompt、validate_agent_output、optimize_guidance）与 `corelang/migrate.py`（AST 子集校验、5 类纯函数翻译+依赖收集+样例 main、不支持项中文 reason/hint、check_source 双重兜底、--out 写候选、--apply git 干净/agent.validate_proposal/backup/diff/mkstemp+os.replace）；`cli.py` 新增 `keel core migrate` 子命令；`optimize.py` 提示词/报告/optimize.md 加入 Core-1 引导；`skills/keel/SKILL.md` 同步 Core-1 门禁与迁移用法。
 - 验证：`tests.test_m9_core_agent` 9/9；M7/M8/M9 定向 89/89；全量 `/tmp/keel_m9_s7_full.log` 438 tests OK（skipped=2，312.763s）。实测基准：`sum_linear(50000000)` Python 0.8209s vs Core-1 原生 0.0168s（48.8x，输出一致 1249999975000000）。测试夹具修正：git 仓库临时目录唯一化。
 - 文档：D064/F054/PLAN_M9/PLAN_M9_S6_S8/progress/task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。下一步：提交推送并验证 CI 六矩阵，随后 M9-S8 语料/基准/CI 六矩阵/v0.19.0 发布收尾。
+- S7 CI：实现提交 `e8f213a` + 文档提交 `b512b44` 推送 `main`；run `51969085805` 六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success（一次全绿，未改任何阈值/用例）。下一步：M9-S8 语料/基准/CI 六矩阵/v0.19.0 发布收尾。

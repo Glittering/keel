@@ -99,3 +99,4 @@
 - 2026-12-26：**S6 CI 实机**：`f1279e8` + `9439d44` 推送 `main`，run `51959778015` 六矩阵全部 success（macOS 队列超时后用 `--failed` 补跑）。S6 验收通过，下一步 S7。
 
 - 2026-12-26：**S7 完成**。红测 `7e8e3fd`；Agent 门禁（`agent_gate.py`）、迁移原型（`migrate.py` + `keel core migrate` 默认/json/--out/--apply）、optimize/skill 引导完成；`tests.test_m9_core_agent` 9/9、定向 89/89、全量 438 tests OK skipped=2；实测 `sum_linear(50000000)` 迁移后 48.8x（0.8209s → 0.0168s，输出一致）；记录 D064/F054。下一步：提交推送验证 CI 六矩阵，然后进入 S8。
+- 2026-12-26：**S7 CI 实机**：`e8f213a` + `b512b44` 推送 `main`，run `51969085805` 六矩阵全部 success（一次全绿）。S7 验收通过，下一步 S8。
