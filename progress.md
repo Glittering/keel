@@ -368,3 +368,4 @@
 - 验证：`tests.test_m9_core_cli` 10/10；`tests.test_m7_platform` + `tests.test_m9_core_native` 19/19（1 skip）；全量 `/tmp/keel_m9_s5_full.log` 417 tests，唯一失败为既有高负载计时用例 `test_m8_callchain...`（1.9306x < 2.0x），冷却后定向重跑通过（未改阈值/门禁）。
 - 文档：PLAN_M9 状态/执行记录、CORE1_SPEC §5.2、D062、F052、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。
 - 下一步：S6 Core-1 v0 数据扩展与基础外部边界（先写 `tests/test_m9_core_data.py` 红测）。
+- CI：run `51953203698`（`51361b1`）attempt 1 macOS 3.12 排队超时取消，attempt 2 重跑后六矩阵全部 success。下一步：S6 Core-1 v0 数据扩展与基础外部边界（先写 `tests/test_m9_core_data.py` 红测）。
