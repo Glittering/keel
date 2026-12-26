@@ -717,3 +717,7 @@
   - `viterbi`（17.1%）：unsupported `MAKE_CELL、BUILD_MAP、STORE_DEREF、LOAD_DEREF、LOAD_FAST_AND_CLEAR、MAKE_FUNCTION、SET_FUNCTION_ATTRIBUTE、RERAISE`；需闭包/列表推导 + 字典/列表对象 IR。
 - **S4a 已落地**：`classify_library_blockers` 结构化分类与建议、报告「阻塞分类」/改前改后、benchmark 双库 `--observe-lib` 与 summary 暴露 blocker_kinds/unsupported_ops/suggestion；测试 8/8 先红后绿；全量回归 485 tests OK (skipped=2)。
 - **过程偏离**：红测与实现同一工作树完成，未单独提交红测（已记入 D073）。
+
+## F064：Python 3.14 切片 opcode 差异导致 `test_m6_trace` CI 失败
+
+- Python 3.14 将 `x[1:]` 编译为 `LOAD_FAST_BORROW/LOAD_CONST(slice)/BINARY_OP 26([])`（`BINARY_OP` 已支持），而 3.12/3.13 为 `LOAD_FAST/LOAD_CONST/BINARY_SLICE`；原 S3a 测试断言 `BINARY_SLICE` 出现在 `unsupported_ops` 仅在 3.12/3.13 成立。改用 `lambda` 的 `MAKE_FUNCTION` 作为跨版本未支持 op 夹具；3.12/3.13/3.14 均 9/9（D074）。

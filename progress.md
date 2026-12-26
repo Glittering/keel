@@ -471,3 +471,7 @@
 - 真实基准（`/tmp/keel_m11_s4a_result.json`，1 预热 + 1 重复）：textdistance 0.287242 s→热 run 0.012779 s（22.478x，输出一致，accel=1 not_accel=0）；jieba 0.195876 s→热 run 0.514955 s（**0.38x**，输出一致，accel=0 not_accel=3）。**S4 门槛（jieba ≥2x）未达**，按 fallback 记录真实差距；后续 S4b（对象容器 IR 编译 get_DAG）、S4c（闭包/生成器与对象 IR 编译 calc/viterbi）。
 - 验证：S4 定向 8/8；关联回归 46/46（M11 五套件 + m5_build/m5_fix/m5_patterns）；全量回归 **485 tests OK (skipped=2)**（309.095 s，日志 `/tmp/keel_m11_s4a_full.log`）。过程偏离：红测与实现同工作树完成、未单独提交红测（D073）。
 - 文档：PLAN_M11（S4a 完成/拆分）、OSS_BENCHMARK_M11 第 9 节、D073、F063、progress、task_plan、README、skills/keel/SKILL.md。
+
+### M11-S4a 后 CI 修正（Python 3.14 测试夹具）
+
+- CI run `52022319518`（S3b 兼容修正 `9599c35`）Ubuntu/macOS Python 3.14 失败 `test_m6_trace.test_unsupported_ops_are_reported`（3.14 切片用 `BINARY_OP 26`）；改为 `with_lambda`/`MAKE_FUNCTION` 跨版本夹具，3.12.13/3.13.15/3.14.7 定向 9/9。取消含旧测试的 S4a 排队 run `52023590496`，随修复重新推送验证。D074/F064。

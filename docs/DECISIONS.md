@@ -746,3 +746,9 @@
 - **实测（2026-12-27，`/tmp/keel_m11_s4a_result.json`，1 预热 + 1 重复）**：textdistance plain 0.287242 s / build 1.471588 s / 热 run 0.012779 s = **22.478x**（输出一致，accel=1 not_accel=0）；jieba plain 0.195876 s / build 0.566239 s / 热 run 0.514955 s = **0.38x**（输出一致，accel=0 not_accel=3）。其中 jieba 无 plan 时 warm run 仍走 cold profile/trace 路径，脚本内计时含 cProfile 减速；该因素不改变结论（仍 0 加速，需 S4b/S4c 才有望达到 ≥2x），但后续达到首个 jieba plan 后需在报告中区分公平热运行数据。jieba 阻塞：`gen_pfdict` 32.1%（12 ops，truncated=true）、`get_DAG` 8.2%（`BUILD_MAP/CONTAINS_OP/BINARY_SLICE`）、`viterbi` 5.7%（`MAKE_CELL/LOAD_DEREF/STORE_DEREF/MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE/...`）。**S4 未验收**：jieba ≥2x 未达成，继续 S4b/S4c，不宣称达标。
 - **验证**：`tests/test_m11_s4_blockers.py` 2/2、`tests/test_m11_real_lib_bench.py` 6/6（合计 8/8，先红后绿；其中修正了测试里对 `before/after` 误含分类标题的笔误断言，未放宽验收）；关联回归 46/46（M11 五套件 + `m5_build`/`m5_fix`/`m5_patterns`，日志未单独留存）；全量回归 **485 tests OK (skipped=2)**（309.095 s，日志 `/tmp/keel_m11_s4a_full.log`）。
 - **过程偏离记录**：本轮测试先写并确认红测失败，但红测与实现未拆成独立两次提交（同一工作树完成），不符合“红测独立提交”的惯例；按规则如实记录，验收标准与阈值未变。
+
+## D074：修复 Python 3.14 下 trace 测试的字节码版本差异（CI 52022319518 失败）
+
+- **证据**：CI run `52022319518`（`9599c35`）在 Ubuntu/macOS Python 3.14 仅失败 `tests/test_m6_trace.TraceTests.test_unsupported_ops_are_reported`：`'BINARY_SLICE' not found in []`。本地 Homebrew Python 3.14.7 复现：3.14 把 `text[1:]` 编译为 `BINARY_OP 26 ([])`（`BINARY_OP` 已在 trace 支持集合），不再产生 `BINARY_SLICE`；3.12/3.13 仍产生 `BINARY_SLICE`。这是测试假设绑定到具体 opcode，不是实现回退。
+- **修复**：`tests/test_m6_trace.py` 的 fixture 从字符串切片改为 `with_lambda`（`lambda y: y + 1`），断言 `MAKE_FUNCTION` 出现在 `unsupported_ops`；本地 3.12.13 / 3.13.15 / 3.14.7 `tests.test_m6_trace` 各 9/9 通过。未放宽断言语义（仍是“未支持的 op 必须被报告”），不修改 trace 支持集合。
+- **说明**：`ff5de74`（S4a）推送触发的 CI run 因仍含旧测试已主动取消，修复随下一次推送重新验证。
