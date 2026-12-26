@@ -398,9 +398,19 @@
 - 验证与发布（真实结果）：全量回归 447 tests OK (skipped=2)；Core-1 定向 75/75；语料 26 合法 + 47 非法一致；smoke `core1-native` 输出 42；本地基准 geomean_vs_c=1.007 / geomean_vs_python=27.794；构建 wheel/sdist 通过 `twine check`，全新 venv 冒烟通过；提交 `c8e2315` 推送后 CI run `51975717550` 六矩阵 success（macOS 3.12 排队超时 cancellation 后 `gh run rerun --failed` 补跑通过）；tag `v0.19.0` + GitHub Release + PyPI `keel-rt 0.19.0` 已发布并验证。详见 `docs/RELEASE_v0.19.0.md`。
 
 
-### M10-S1 普通 Python 权限档位与长驻模式（实现完成，待全量/CI 验收）
+### M10-S1 普通 Python 权限档位与长驻模式（完成，CI 六矩阵 success）
 
 - 红测：提交 `013dec7`（`docs/PLAN_M10.md` + `tests/test_m10_permissions.py` 12 tests + `test_policy_sandbox` 旧断言更新），实现前 4 failures + 7 errors。
 - 实现：`Policy` 支持 allow/rw/`long_running`（不限配额表示为 `None`，记录写 0）；CLI 新增 `--network/--workspace/--long-running`；macOS SBPL 与 Linux bwrap 显式透传权限且默认 profile 不变；runner 跳过不限配额检查/RLIMIT_CPU；report/摘要显示权限与长驻；README/ARCHITECTURE/DECISIONS D066/findings F056/PLAN_M10 同步。
 - 定向验证：M10 + policy/sandbox 24/24；isolation/quotas/run_basic/m5_build/m7_platform/m9_core_cli 40 tests OK（skipped=1）。全量回归 459 tests 仅既有高负载计时用例 `test_m8_startup_aot` 启动中位数失败（467.1ms >= 449.5ms，整轮 590s 高负载），冷却后定向复跑通过（skipped=2，未改阈值/用例，日志 `/tmp/keel_m10_s1_full.log`）。
-- 下一步：全量回归结果回填，提交实现+文档并推送，等 CI 六矩阵 success 后验收 S1，进入 S2 开源项目实测。
+- CI 验收：run `51991154871`（head `13b0e3e`）经 `gh run rerun --failed` 补跑排队超时的 macOS 3.13（attempt 3，未改测试/阈值），六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 **success**。
+
+
+### M10-S2 真实开源项目优化实测（TheAlgorithms/Python）（完成，待 S1 CI 六矩阵收尾合入）
+
+- 选型：`TheAlgorithms/Python` commit `9059f70e80e3be3c987b9e7c20d63f5053b0d440`（MIT，227,020 stars / 51,406 forks），目标 `maths/next_prime_number.py::is_prime`；harness 只移除上游交互式 `__main__` 块并追加计时 driver，函数 AST SHA-256 前后一致。
+- 红测：`tests/test_m10_oss_benchmark.py` 4 tests 先失败（脚本不存在）后实现。
+- 实现：`bench/oss_m10/run_oss_benchmark.py`（`keel.m10.ossbench.v1`，校验 pinned commit / AST / 输出一致性，隔离缓存，采样 JSON）、`docs/OSS_BENCHMARK_M10.md`、D067、F057。
+- 实测（macOS arm64 / Python 3.13.15 / 1 预热 + 5 次中位）：脚本内计时 1.258002 s → 0.025928 s（**48.52x**）；整进程墙钟 1.340879 s → 0.127935 s（**10.48x**）；整进程 CPU 1.333702 s → 0.133400 s（**10.00x**）；`keel build` 微基准 12.1455 ms → 0.268292 ms/次（**45.27x**，accepted）；`RESULT 100 EXPECTED 100` 一致，`calls=kernel_calls=105`、`fallback_calls=0`、`kernel_errors=0`、`cache_hit=true`。
+- 边界：当前自动路径只观测入口脚本顶层函数且 IR 不覆盖列表写入/通用方法调用等；pylev wfi unsupported ops、trailing_zeroes 0.283x 被丢弃且报告丢原因；主流库自动命中仍待 M11+ 扩展。
+- 测试：`tests.test_m10_oss_benchmark` 4/4；全量回归 463 tests OK (skipped=2，377.902s，日志 `/tmp/keel_m10_s2_full.log`)；待提交推送并验证 CI 六矩阵后关闭 M10。

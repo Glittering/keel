@@ -663,3 +663,15 @@
 - **验证**：`tests.test_m10_permissions + tests.test_policy_sandbox` 24/24；相关回归 40 tests OK skipped=1；全量 459 tests 仅既有高负载计时用例 `test_m8_startup_aot` 启动中位数受整轮高负载影响失败，冷却定向复跑通过（skipped=2，未改阈值用例）。
 - **边界**：权限是显式放宽，不是沙箱取消；允许网络/写工作区时记录审计可见，但未新增细粒度域名/路径白名单；Core-1 仍是离线纯计算路径。
 - **CI 补充（测试稳健性，不改行为/阈值）**：首轮 CI `51989136589` macOS 3.12 的 `test_long_running_web_server_can_bind_serve_and_stop` 在整轮 426s 高负载下 15s 内 `ready.txt` 未出现（进程未提前退出），判定为测试等待窗口过短并留下潜在孤儿进程。将 ready 等待放宽到 60s、communicate 到 30s，并加 `finally` 清理未退出子进程；被测权限/长驻语义与断言不放宽。
+- **CI 验收**：run `51991154871`（head `13b0e3e`）经 `gh run rerun --failed` 补跑排队超时的 macOS 3.13（attempt 3，未改测试/阈值），六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success，S1 验收通过。
+
+
+## D067：M10-S2 —— 开源项目实测选型、可复现基准与边界结论（TheAlgorithms/Python::is_prime）
+
+- **背景/证据**：M10-S2 要求挑一个真实 Python 开源项目做 Keel 优化实测并诚实记录限制。前置探针发现当前普通 Python 自动路径只包裹入口脚本顶层 `FunctionDef`，字节码 IR 也不支持列表写入/通用方法调用等，主流生产库（pylev/textdistance/jieba 等）热点无法命中；`TheAlgorithms/Python`（MIT，227,020 stars，固定 commit `9059f70e80e3be3c987b9e7c20d63f5053b0d440`）的 `maths/next_prime_number.py::is_prime` 是无第三方依赖的纯 Python 整数循环，可由当前后端完整编译，适合作为“不改上游函数源码”的真实正向样本。红测 `tests/test_m10_oss_benchmark.py`（4 tests）先失败后实现。
+- **决定**：
+  1. 新增 `bench/oss_m10/run_oss_benchmark.py`（schema `keel.m10.ossbench.v1`）：固定项目/commit/文件/函数，校验本地 clone 的 HEAD 等于 pinned commit（或按 pinned commit 浅克隆）；只移除上游文件末尾的交互式 `__main__` 块并追加计时 driver；对目标函数 AST 做 SHA-256 变换前后一致性断言，拒绝缺失函数或非末尾 main 块；用原版 Python vs `keel build` + 5 次热 `keel run` 同机对比，记录脚本内计时/整进程墙钟/CPU 采样、构建记录、缓存命中/运行时 kernel/fallback 计数与输出一致性，支持 `--upstream-dir`、`--work-dir`、`--repeats`、`--warmup`、`--out`。
+  2. 实测协议：5 个近 `10^12` 整数 × 20 轮 = 100 次计时调用；1 预热 + 5 次取中位；隔离 `KEEL_CACHE_DIR`/`KEEL_HOME`；输出必须 `RESULT 100 EXPECTED 100` 一致。实测：脚本内计时 1.258002 s → 0.025928 s（48.52x），整进程墙钟 1.340879 s → 0.127935 s（10.48x），整进程 CPU 1.333702 s → 0.133400 s（10.00x）；`keel build` 内置微基准 12.1455 ms → 0.268292 ms/次（45.27x，accepted）；热运行 `calls=kernel_calls=105`、`fallback_calls=0`、`kernel_errors=0`、`cache_hit=true`。
+  3. 交付 `docs/OSS_BENCHMARK_M10.md` 记录选型理由、候选失败证据（pylev wfi 的 unsupported ops、trailing_zeroes 微基准 0.283x 被丢弃且报告丢失真实原因）、协议/复现命令/数据/边界；不把教学算法仓库包装成任意生产库可一键加速，下一步优先扩展模块/类方法观测与容器写入/方法调用 IR。
+- **验证**：`tests.test_m10_oss_benchmark` 4/4；实测脚本输出 `outputs_match=True` 且返回码 0；完整回归/CI 验收结果见 `progress.md` 与 S1/S2 记录。
+- **边界**：本次只比较 Python 原版与 Keel，未在本脚本内加入 C 对照；被测函数是教学算法仓库的上游函数，不代表任意 Python 项目已达到一键极致优化。

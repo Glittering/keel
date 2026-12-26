@@ -269,6 +269,15 @@ keel build server.py --network allow --workspace rw --long-running
 - `--long-running`：服务模式，`wall_ms`/`cpu_ms` 不限（记录中写 `0`）；仍可叠加 `--mem-mb`；显式 `--wall-ms 0` 仍是非法的。
 - 终端摘要、`report.md` 与 `runs.jsonl` 会显示 `network=allow / workspace=rw / 长驻模式`，默认权限行为不变。
 
+## 真实开源项目优化实测（M10-S2）
+
+固定 `TheAlgorithms/Python` commit `9059f70e80e3be3c987b9e7c20d63f5053b0d440` 的上游函数 `maths/next_prime_number.py::is_prime`（函数源码不改，只移除了交互式 `main` 并追加计时 driver），macOS arm64 / Python 3.13.15 实测（1 预热 + 5 次中位）：
+
+- 脚本内计时（100 次调用）：原版 1.258002 s → Keel 热运行 0.025928 s（**48.52x**）
+- 整进程墙钟：1.340879 s → 0.127935 s（**10.48x**）；整进程 CPU：1.333702 s → 0.133400 s（**10.00x**）
+- `keel build` 内置微基准：12.1455 ms → 0.268292 ms/次（**45.27x**，`accepted=true`）；热运行 `cache_hit=true`、`kernel_calls=105`、`fallback_calls=0`，输出一致 `RESULT 100 EXPECTED 100`
+- 完整协议、复现命令与当前边界见 [docs/OSS_BENCHMARK_M10.md](docs/OSS_BENCHMARK_M10.md)；脚本 `bench/oss_m10/run_oss_benchmark.py`。
+
 ## License
 
 [MIT](LICENSE) © 2026 Glittering.

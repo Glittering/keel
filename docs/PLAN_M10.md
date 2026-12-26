@@ -1,6 +1,6 @@
 # Keel M10 计划：普通 Python 项目可用性与真实开源项目验证
 
-> 状态：**S1 已实现并完成定向/全量回归；S2 待 S1 CI 六矩阵验收后开始**。
+> 状态：**S1 已验收（本地全量 + CI run `51991154871` attempt 3 六矩阵 success）；S2 基准脚本与实测已完成，本地全量 463 tests OK (skipped=2)，待提交推送与 CI 六矩阵验收后关闭 M10**。
 > 目标：解决 v0.19.0 “只能做离线纯计算，爬虫/Web 服务等真实 Python 项目跑不起来”的直接缺口；保持默认安全策略不变，任何权限提升必须显式开启并记录在报告/记录中。
 
 ## 背景
@@ -49,6 +49,7 @@ v0.19.0 的普通 Python 路径已经支持 import 与第三方库，但 `keel r
 - 红测提交 `013dec7`：`tests/test_m10_permissions.py`（12 tests）实现前失败 4 failures + 7 errors；`tests/test_policy_sandbox.py` 将旧 `allow/rw` 拒绝断言改为非法值 `maybe/rx`。
 - 实现：`policy.py`（`long_running`、allow/rw、`with_permissions`、`to_dict` 不限额写 0）、`sandbox.py`（macOS/Linux 权限透传，默认不变）、`cli.py`（`--network/--workspace/--long-running`）、`runner.py`（不限配额跳过检查与 RLIMIT_CPU）、`report.py`（权限/长驻提示）。
 - 验证：M10+policy/sandbox 24/24；相关回归 40 tests OK skipped=1；全量 459 tests 中仅既有高负载计时用例 `test_whole_process_hot_startup_is_15_percent_below_v015_baseline` 失败（whole-process hot median 467.1ms >= 449.5ms，整轮 590s 高负载），冷却后定向复跑通过（skipped=2，未改阈值与用例）。
+- CI 验收：run `51991154871`（head `13b0e3e`）经 `gh run rerun --failed` 补跑排队超时的 macOS 任务（attempt 3，未改测试/阈值），最终 macOS/Ubuntu × Python 3.12/3.13/3.14 六矩阵全部 **success**。
 
 ## S2：挑一个重要的 Python 开源项目做真实优化验证（S1 验收后开始）
 
@@ -65,6 +66,15 @@ v0.19.0 的普通 Python 路径已经支持 import 与第三方库，但 `keel r
 - 输出正确性：对比原版与加速后的结果/测试通过；
 - 记录真实提升倍数、热点、未加速原因与建议；若提升有限或无法加速，诚实分析原因，不包装。
 - 交付：`docs/OSS_BENCHMARK_M10.md`（项目、版本、命令、数据、结论、限制）+ 可复现脚本/命令；必要的文档更新与提交。
+
+### S2 执行记录
+
+- 选型：固定 `TheAlgorithms/Python` commit `9059f70e80e3be3c987b9e7c20d63f5053b0d440`（MIT，227,020 stars / 51,406 forks），目标 `maths/next_prime_number.py::is_prime`（第 17 行）；只移除上游交互式 `__main__` 块并追加计时 driver，目标函数 AST 哈希前后一致。
+- 红测：`tests/test_m10_oss_benchmark.py`（4 tests：固定项目/commit/函数、harness 不改函数 AST 且移除交互 main、拒绝缺失函数/非末尾 main、输出解析校验）先失败后实现。
+- 实现：新增 `bench/oss_m10/run_oss_benchmark.py`（schema `keel.m10.ossbench.v1`；校验 pinned commit、AST 不变、采样/中位/CPU/墙钟/输出一致性、隔离缓存；支持离线 `--upstream-dir` 与自动浅克隆）与 `docs/OSS_BENCHMARK_M10.md`。
+- 实测（macOS arm64 / Python 3.13.15 / 1 预热 + 5 次中位）：原版脚本内计时 1.258002 s vs Keel 热运行 0.025928 s（**48.52x**）；整进程墙钟 1.340879 s vs 0.127935 s（**10.48x**）；整进程 CPU 1.333702 s vs 0.133400 s（**10.00x**）；`keel build` 微基准 12.1455 ms → 0.268292 ms/次（**45.27x**，accepted）；输出 `RESULT 100 EXPECTED 100` 一致，`calls=kernel_calls=105`、`fallback_calls=0`、`kernel_errors=0`、`cache_hit=true`。
+- 边界：当前自动观测只覆盖入口脚本顶层函数，字节码 IR 不覆盖列表写入/通用方法调用等；pylev `wfi_levenshtein` 的 trace 报 unsupported ops，trailing_zeroes 微基准 0.283x 被丢弃且报告丢失真实原因；详见 `docs/OSS_BENCHMARK_M10.md` 第 5 节、D067/F057。
+- 测试：`tests.test_m10_oss_benchmark` 4/4；全量回归 463 tests OK (skipped=2，377.902s)；CI 结果见 `progress.md`。
 
 ## 偏离规则
 

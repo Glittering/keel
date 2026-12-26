@@ -651,3 +651,11 @@
 - 本地 HTTP E2E 在 macOS 默认 `sandbox-exec` 下验证：默认档访问本地端口被拒且不写文件；显式 `--network allow --workspace rw` 成功写出并回显权限；`keel build` 同参数成功。
 
 - CI macOS 3.12 首轮在整轮高负载（426s）下 15s 等待窗口不足导致 Web E2E `server did not become ready`；放宽测试等待窗口到 60s 并加 finally 杀孤儿进程，不放宽任何行为断言/阈值。本地重复运行验证稳定。
+
+
+## F057：M10-S2 真实开源项目实测（TheAlgorithms/Python::is_prime）与当前边界
+
+- **选型与证据**：固定 `TheAlgorithms/Python` commit `9059f70e80e3be3c987b9e7c20d63f5053b0d440`（MIT，227,020 stars / 51,406 forks），取上游 `maths/next_prime_number.py::is_prime`（第 17 行）。harness 只移除文件末尾会 `input()` 的 `if __name__ == "__main__"` 块并追加计时 driver；`is_prime` 函数 AST SHA-256 变换前后一致（`8321d1a4a7b1…`），上游文件 SHA-256 `f6a55595692d5bac402e3b8a2305fc444ec16abad231a0982fa616ee1cc7f3a9`。
+- **实测结果（macOS arm64，Python 3.13.15，1 预热 + 5 次中位）**：脚本内计时原版 1.258002 s vs Keel 热运行 0.025928 s（**48.52x**）；整进程墙钟 1.340879 s vs 0.127935 s（**10.48x**）；整进程 CPU 1.333702 s vs 0.133400 s（**10.00x**）。`keel build` 内置微基准 12.1455 ms → 0.268292 ms/次（**45.27x**，1.2x 阈值 `accepted=true`）；热运行 `cache_hit=true`、`calls=105`、`kernel_calls=105`、`fallback_calls=0`、`kernel_errors=0`，输出 `RESULT 100 EXPECTED 100` 一致；首次 `keel build` 墙钟 1.95 s（含一次 1.21 s 基线运行）。
+- **负向候选探针（不包装）**：pylev 1.4.0 `wfi_levenshtein` trace 报不支持 `LOAD_FAST_AND_CLEAR/BUILD_LIST/STORE_FAST_LOAD_FAST/LIST_APPEND/STORE_SUBSCR`；textdistance/jieba 等主流库热点多为类方法、生成器、dict/list 写入，当前入口顶层函数自动包裹路径无法命中。`maths/trailing_zeroes.py::trailing_zeroes` trace 成功但微基准 speedup 0.283x < 1.2x 被丢弃，随后 `cold_optimization` 返回数值型 `no_hotspot`，未向用户报告真正丢弃/不支持原因（待 M11+ 修复）。
+- **复现物**：`bench/oss_m10/run_oss_benchmark.py`（自动校验 pinned commit + AST 不变；支持 `--upstream-dir` 离线或自动浅克隆）、`tests/test_m10_oss_benchmark.py`（4 条工具测试先红后绿）、`docs/OSS_BENCHMARK_M10.md`（完整协议/命令/数据/边界）。
