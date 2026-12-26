@@ -369,3 +369,13 @@
 - 文档：PLAN_M9 状态/执行记录、CORE1_SPEC §5.2、D062、F052、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。
 - 下一步：S6 Core-1 v0 数据扩展与基础外部边界（先写 `tests/test_m9_core_data.py` 红测）。
 - CI：run `51953203698`（`51361b1`）attempt 1 macOS 3.12 排队超时取消，attempt 2 重跑后六矩阵全部 success。下一步：S6 Core-1 v0 数据扩展与基础外部边界（先写 `tests/test_m9_core_data.py` 红测）。
+
+
+### M9-S6 Core-1 v0 数据扩展与基础外部边界（完成）
+
+- 红测：提交 `36ac706`，`tests/test_m9_core_data.py` 12 tests（record/enum/Result/Option/match/边界 extern/输入错误/规范同步/性能基准），红测基线失败。
+- 实现：新增 `corelang/typerep.py`；`syntax.py`（record/enum/match/字段/注解门禁与属性调用诊断修复）、`typecheck.py`（13 个新语义码、声明/环/字段/穷尽匹配/上下文类型/边界 extern 校验）、`ir.py`（声明 dataclass 与新指令/终止符）、`ir_build.py`（record/enum/match/字段/extern 降级 + 分支 edge copy）、`interp.py`（record/variant 值语义、invalid_tag/input_error、stdin_text）、`codegen_c.py`（`_TypeEnv` 生成固定 struct/tagged union/Result/Option typedef、新指令与 extern/fail 代码生成）、`ir_range.py`（复合类型 top 与新指令保守处理）、`native.py`（`run_native` 支持 `input_text`）；`docs/CORE1_SPEC.md` 同步 §2.2/§4 码表/§5.3。
+- 验证：`tests.test_m9_core_data` 12/12；S1–S5 定向合计 57/57；全量 `/tmp/keel_m9_s6_full.log` 429 tests 仅既有计时用例 `io_batch` 高负载抖动（1.928x < 2.0x），冷却定向重跑 `/tmp/keel_m9_s6_rerun.log` 通过（未改阈值）；性能门禁 ≥0.85x 通过。
+- 文档：PLAN_M9、PLAN_M9_S6_S8、CORE1_SPEC、D063、F053、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。
+- 测试夹具修正：冻结 `Inst` 用 `dataclasses.replace` 篡改；C 参考基准补 `floor_mod` 对齐 Core-1 取模语义（不降低门槛）。
+- 下一步：提交实现并推送，验证 CI 六矩阵；随后进入 M9-S7 Agent Core-1 工作流与旧 Python 热函数迁移原型（先写 `tests/test_m9_core_agent.py` 红测）。

@@ -614,3 +614,12 @@
 - **配额归因复用**：直接用 `runner._wait_with_limits` + `_make_cpu_limit` + `_exit_info`，因此 timeout/memory_limit/cpu_limit 语义与普通 Python 完全一致；原生运行时错误返回码 1 且 stderr 含 `core.runtime.*` → 记录 `exception={type:"CoreRuntimeError",message:code,traceback:...}`、`core1.run.error_code` 并输出中文异常摘要。
 - **测试口径**：缓存测试通过 `CC=/nonexistent/keel-cc` 构造无编译器环境，验证命中无需编译器；通过 `KEEL_HW_FINGERPRINT` 验证硬件变化重建；通过包装 `mock-cc`（`--version` 输出 `stub-clang 9.9`，其余转真实 clang）验证编译器变化重建；内存配额用 1MB 上限+无限循环稳定触发 `memory_limit`；篡改测试直接覆写缓存 exe 并验证重建/无编译器失败两条路径。
 - **实测**：`tests.test_m9_core_cli` 10/10 约 4.2s；`tests.test_m7_platform`+`tests.test_m9_core_native` 19/19（1 skip）；全量 `/tmp/keel_m9_s5_full.log` 417 tests，唯一失败为既有高负载计时用例 `test_m8_callchain` 1.9306x < 2.0x，冷却定向重跑 OK（未改阈值）。
+
+
+## F053：M9-S6 数据扩展与外部边界实现要点
+
+- **C 布局**：`_TypeEnv` 将类型字符串映射到确定性 C 名（`CoreT_i/f/b`、`CoreT_r_<record>`、`CoreT_e_<enum>`、`CoreT_res_<T>_<E>`、`CoreT_opt_<T>`）；record 先 DFS 拓扑输出 typedef 再内嵌值字段；enum 用 `int32_t tag` + 具名 union 成员，unit variant 只写 `.tag`（其余零初始化）；Result/Option 每具体类型独立 struct，payload 成员 `ok/err/some`。
+- **match lowering 的坑**：每个 case 的 tag 比较必须落在独立 block，否则 `_branch` 结束当前块后再 emit 会报“no active block”；fallthrough 多分支必须在各分支尾接 edge block 把差异变量 copy 到 join 寄存器，否则 join 寄存器未赋值。
+- **范围分析兼容**：复合类型值域用 `("other", -1)`，`_join_val` 必须显式分支处理 `other`，否则会误走 list 分支取 `va[2]` 越界；新指令 `variant_tag` 归为 int full，`extern` 按类型给 int/float top，`field_set/print` 无 dst。
+- **输入/输出 extern**：C 端 `core_input_i` 用 `strtoll`（拒绝空串、多余字符、超 int64，统一 `core.runtime.input_error`），`core_input_f` 用 `strtod` 拒绝空串/下划线；参考解释器按行 `splitlines()` 读取、校验后 `float()`；测试覆盖 EOF/非法/溢出与顺序敏感 extern（优化前后 main 的 `extern` 序列不变）。
+- **测试夹具两处必要修正**：① 冻结 `Inst` 不能原地改字段，用 `dataclasses.replace`；② C 参考 `%` 与 Core-1 floor `%` 负数结果不同，补 `floor_mod` 后两者结果一致（native=999862），未改性能门槛。S6 定向 57/57；全量 429 tests 仅 `io_batch` 高负载抖动，冷却定向重跑通过。

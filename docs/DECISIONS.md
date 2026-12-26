@@ -609,3 +609,17 @@
   6. 编译器探测 `corelang.native._locate_compiler` 支持 `KEEL_CC`/`CC` 环境变量优先，便于测试缓存命中无编译器场景和用户指定工具链；`codegen.find_compiler`/旧字节码路径不变。
 - **验证**：红测 `3ada691` 首跑 9 failures + 1 error（依赖新字段/行为）；实现后 `tests.test_m9_core_cli` 10/10，`tests.test_m7_platform` + `tests.test_m9_core_native` 19/19（1 skip）；全量 `/tmp/keel_m9_s5_full.log` 417 tests，唯一失败为既有高负载计时用例 `test_m8_callchain...`（1.9306x < 2.0x），冷却后定向重跑通过（未改阈值）。
 - **代价/边界**：自动分发以“文件整体通过 Core-1 检查”为界，部分可迁移的普通 Python 仍走旧路径（S7 迁移原型再补）；缓存按 compiler path/version 分条目，不自动清理旧条目（后续可在 S8 加清理策略）；`--aot` 仍按旧路径导出（Core-1 记录无旧内核可导出，按现有提示处理）；不改变 PyPI 版本（保持 0.18.0，S8 升 0.19.0）。
+
+
+## D063：M9-S6 —— Core-1 v0 数据扩展（record/enum/Result/Option/受限 match）与基础外部边界
+
+- **背景/证据**：S5 已完成 Core-1 自动分发与原生缓存，但 Core-1 仅有标量/数组/print，无法表达真实任务里的记录、分支标签、显式错误和输入输出边界。S6 红测 `tests/test_m9_core_data.py`（commit `36ac706`）先提交并确认失败；实现过程中 S4 运行代码生成、范围分析、解释器和语法诊断联动暴露若干缺陷，修复后新测试 12/12、S1–S5 定向 57/57、全量 429 tests 仅既有高负载计时用例 `test_m8_pipeline.IoBatchPipelineTests.test_io_batch_workload_end_to_end_speedup` 因共用机器抖动 1.928x < 2.0x 失败，冷却后定向重跑通过（未改阈值）。
+- **决定**：
+  1. **共享类型表示**：新增 `corelang/typerep.py`，定义 `CoreType` 与 IR 类型字符串 `record:Name`、`enum:Name`、`Result[T,E]`、`Option[T]`；`ir.py` 增加 `FieldDecl/VariantDecl/RecordDecl/EnumDecl`，`CoreModule` 增加可选 `records/enums`（空不写入 JSON，schema 仍 `keel.m9.coreir.v1`）。
+  2. **语法/语义契约**：顶层 `class` 仅允许 record（字段注解，标量或已声明 record，无环）与 enum（仅嵌套 variant class，variant 字段标量/record 或 `pass`）；支持 record 字段读写/复合赋值/嵌套链、enum 变体与 `Ok/Err/Some/Nothing` 构造、受限 `match`（仅 enum/Result/Option 局部变量 subject 与位置模式，静态穷尽/重复检查）；record/enum/Result/Option 全值语义；`list[...]` 仍仅标量。仅 `main` 可调用 `print_int/print_float/print_bool/input_int/input_float`，普通函数调用报 `core.effect.pure_function`。新增 13 个 `core.type.*` 语义码与 2 个运行时码，`docs/CORE1_SPEC.md` 同步（含 §2.2 数据扩展、§5.3、全部码表）。
+  3. **IR/解释器**：IR 新增指令 `record_new/field_get/field_set/variant_new/variant_tag/variant_get/extern` 与终止符 `fail`；解释器新增 `_RecordVal/_VariantVal` 深拷贝值语义、`_variant_names`、`interpret(..., stdin_text="")`，未知 tag/输入格式/EOF/溢出统一 `core.runtime.invalid_tag`/`input_error`；`native.run_native(..., input_text=None)` 透传 stdin。
+  4. **C 后端**：`codegen_c.py` 新增 `_TypeEnv`：按依赖拓扑生成 record 固定字段 struct、enum `int32_t tag` + 具名 variant payload union、每具体 `Result[T,E]`/`Option[T]` 固定 tagged struct typedef；字段/构造/解构/复制按 C 值语义；`extern` 生成不透明 `core_print_i/f/b`、`core_input_i/f` 调用，`fail` 走 `core_fail`。`ir_range.py` 将复合类型视为不透明 top（长度固定 tuple 形状），新指令保守处理不误删优化检查。
+  5. **测试夹具修正（不降低任何功能/性能门槛）**：① 篡改 IR 标签的红测原先直接改冻结 `Inst.value` 触发 `FrozenInstanceError`，改为 `dataclasses.replace` 重建指令（意图不变）；② 性能测试中的 C 参考用 C `%`（截断语义），与 Core-1/解释器 Python floor `%` 在负数累加时差一个模数（native 999862 vs C -141），给 C 参考补 `floor_mod` 对齐被比较的语言语义（门槛仍 ≥0.85x）。两处均为测试夹具 bug 而非放宽标准。
+  6. **过程中的实现修正**：`syntax.visit_Call` 对非 Name 根属性调用补 visit，恢复旧 `attribute_access` 诊断；`ir_build._lower_match` 改为每分支独立比较块，并实现多分支 fallthrough 的 edge block copy 合并，避免无活跃块/未初始化 join 寄存器；解释器补 `_is_composite_type` 等定义。
+- **验证**：`tests.test_m9_core_data` 12/12；`tests.test_m9_core_spec + types + ir + native + cli + data` 57/57；全量 `/tmp/keel_m9_s6_full.log` 429 tests 仅既有计时用例 `io_batch` 抖动（1.928x < 2.0x），冷却定向重跑 `/tmp/keel_m9_s6_rerun.log` 通过；性能测试（结构化 record 基准 6,000,000 行）通过 ≥0.85x 门禁。
+- **代价/边界**：record/enum/Result/Option 仅值语义，不支持字段级引用/指针与 `list[record]`；无通用异常/闭包/动态类型；`match` 分支绑定变量无 guard/字面量模式；C 后端 `variant_get` 访问依赖 match 穷尽校验，未知 tag 由生成分支兜底报 `invalid_tag`；版本仍保持 0.18.0（S8 统一升 0.19.0）。
