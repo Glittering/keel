@@ -379,3 +379,4 @@
 - 文档：PLAN_M9、PLAN_M9_S6_S8、CORE1_SPEC、D063、F053、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。
 - 测试夹具修正：冻结 `Inst` 用 `dataclasses.replace` 篡改；C 参考基准补 `floor_mod` 对齐 Core-1 取模语义（不降低门槛）。
 - 下一步：提交实现并推送，验证 CI 六矩阵；随后进入 M9-S7 Agent Core-1 工作流与旧 Python 热函数迁移原型（先写 `tests/test_m9_core_agent.py` 红测）。
+- S6 CI：实现提交 `f1279e8` + 文档提交 `9439d44` 推送 `main`；run `51959778015` 六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）全部 success（期间 macOS 多次排队超时，`gh run rerun --failed` 补跑后全绿，未改测试/阈值）。下一步：M9-S7 Agent Core-1 工作流与旧 Python 热函数迁移原型。
