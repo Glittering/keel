@@ -81,7 +81,7 @@ def main() -> float:
             self.assertEqual(len(block_ids), len(set(block_ids)), fn.name)
             self.assertIn(fn.entry, block_ids)
             self.assertTrue(all(b.term is not None for b in fn.blocks))
-            self.assertEqual(len(fn.reg_types), len(set(fn.reg_types)) or len(fn.reg_types))
+            self.assertTrue(set(fn.reg_types) <= {"int", "float", "bool", "list[int]", "list[float]", "list[bool]"}, fn.reg_types)
             self.assertGreaterEqual(len(fn.reg_types), len(fn.params) + 1)
         ops = [inst.op for fn in module.functions.values() for b in fn.blocks for inst in b.insts]
         self.assertIn("list", ops)
