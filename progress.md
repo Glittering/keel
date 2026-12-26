@@ -349,3 +349,4 @@
 - 验证：`tests.test_m9_core_ir` 13/13（含 100 例 fuzz、IR JSON 往返、运行时错误码、LICM/DCE 断言）、`tests.test_m9_core_types` 5/5、`tests.test_m9_core_spec` 6/6；全量 `/tmp/keel_m9_s3_full.log` 396 tests 中仅 `test_m7_rows.RowPerformanceTests.test_other_bench_cases_stay_within_regression_tolerance` 因本机高负载（load ~3.7）nested_loops 11.7325x < 11.79x 失败，定向重跑 `/tmp/keel_m9_s3_rerun.log` 1/1 OK（未改任何阈值/门禁）。
 - 文档：PLAN_M9 状态/执行记录、D060、F050、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。
 - 下一步：提交实现并推送，验证 CI 六矩阵；随后进入 M9-S4 最小 C 后端与原生可执行（先写 `tests/test_m9_core_native.py` 红测）。
+- S3 CI：run `51909961079`（`00c1b4c`）attempt 1 六矩阵全部 success；下一步 M9-S4 最小 C 后端与原生可执行（先写 `tests/test_m9_core_native.py` 红测）。
