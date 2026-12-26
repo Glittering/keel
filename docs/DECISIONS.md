@@ -583,3 +583,15 @@
   6. **测试笔误修正**：红测 `tests/test_m9_core_ir.py` 中 `self.assertEqual(len(fn.reg_types), len(set(fn.reg_types)) or len(fn.reg_types))` 因 `or` 语义恒把第二参数变成唯一类型数（与按寄存器类型列表 API 冲突），修正为断言 `set(fn.reg_types) <= {int,float,bool,list[int],list[float],list[bool]}`；测试意图（寄存器类型合法）不变，未放宽任何功能/性能断言。
 - **验证**：`tests.test_m9_core_ir` 13/13、`tests.test_m9_core_types` 5/5、`tests.test_m9_core_spec` 6/6；全量 `/tmp/keel_m9_s3_full.log` 396 tests 中仅既有高负载计时用例 `test_m7_rows...test_other_bench_cases_stay_within_regression_tolerance` 抖动失败，冷却定向重跑 `/tmp/keel_m9_s3_rerun.log` 通过（未改阈值）。
 - **代价/边界**：参考解释器仅作语义基准与差分 oracle，不追求性能；LICM 保守（多定义变量寄存器、非标量/list 分配不提升）；`Core-1` 仍不支持 str/dict/set/record/enum/Result（S6 数据扩展）；版本保持 `0.18.0`（S8 统一升 `0.19.0`）。
+
+
+## D061：M9-S4 —— 最小 C11 后端、统一错误模型与范围分析去检查
+
+- **背景/证据**：M9-S3 已提供类型化 Core-1 IR 与参考解释器；S4 需要把 IR 真正编译成本机可执行，并在不改变 Core-1 运行时错误语义（int64 溢出、除零、越界、非法转换等）的前提下达到相对同算法 `clang -O3` C 的几何 ≥0.85x、相对 CPython ≥10x。首版 C 后端用每步状态码传播/逐操作检查，五基准几何仅约 0.72–0.77x；主要瓶颈是热循环中的溢出/边界/符号修正分支阻碍编译器优化与向量化（尤其过滤聚合基准的 `s += a[i]` 与 `% 3 == 0`）。
+- **决定**：
+  1. `corelang/codegen_c.py` 生成自包含 C11（不依赖 Python C API）：函数恢复普通返回签名，runtime helpers 以 `static inline` 返回值或 `longjmp` 上报确定性错误；`main` 用 `setjmp` 捕获 `core_fail()`，失败时输出 `core.runtime.*` 错误码并清理分配，成功时写 `KEEL_CORE1_RESULT_FILE` 并解析输出/返回值。保留分配登记与清理，列表使用连续 `int64_t/double/bool` 数据指针。
+  2. `corelang/native.py` 封装真实编译器探测与编译/运行：默认 `-std=c11 -O3 -ffp-contract=off`，ASan/UBSan 夹具 `-std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined`；编译器缺失/失败抛中文 `NativeCompileError` 并保留 `.c` 路径，不伪造成功。
+  3. 新增 `corelang/ir_range.py` 静态区间分析，仅在可证明时给指令标记安全事实：`no_overflow`（int64 算术不溢出）、`int_direct`（Python floor `//`/`%` 可直接用 C `/`/`%`，或 `% k` 结果仅用于 `== 0`/`!= 0` 比较时利用零值不变性）、`safe_index`（列表静态长度且下标在范围内，可直接访问 `.data[idx]`）、`c_mod_safe`（floor `%` 可用 C `%` 的值，供零值比较升级）；循环 widening 基于阈值集合与回边进入 header 才 widen，避免无限放宽；额外对带常量步长单 latch 的计数循环计算迭代上界，并用“入口区间 + 各层循环迭代上界 × 每轮绝对增量界（含嵌套循环）”证明简单累加器不溢出后才标记 `no_overflow`，否则保留 checked helper。分析只移除被证明安全的检查，不改变错误模型。
+  4. 测试夹具修正（测试代码本身的问题，不降低功能/性能门槛）：参考 C 的 `%`/`printf` 格式转义补齐；ASan/UBSan 用例期望输出/值修正为参考解释器真实结果（`["21"]`/741）；编译器失败源码断言改为生成符号 `core_fn_main`；generated C 对照使用优化后 IR（`generate_c(optimize_ir(module))`）；新增 2 条范围分析回归测试（有界过滤累加器证明不溢出；`INT64_MAX` 累加循环仍保留 checked add 并触发 `core.runtime.overflow`）。
+- **验证**：`tests.test_m9_core_native` 11/11（含真实 clang 编译、三方差分、ASan+UBSan、编译器不可用中文报错、五基准）；五基准最新全量运行 `/tmp/keel_m9_s4_bench.json`：vs C 几何 `0.9687x`（算术 0.995、数组 1.053、矩阵 1.166、过滤 0.682、递归 1.023），vs CPython 几何 `13.87x`（门槛 0.85x/10x 未改动）；全量 `/tmp/keel_m9_s4_full.log` 407 tests OK (skipped=2)。
+- **代价/边界**：分析是保守的，只覆盖可证明的模式；未证明时仍走 checked helper（性能退让但不牺牲语义）；C 后端目前仅覆盖 S4 最小 Core-1 类型/语句，S5 才接入 `keel build/run` 主入口/缓存/沙箱；没有新增 Core-1 语法或数据扩展（record/enum/Result 留 S6）。

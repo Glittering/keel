@@ -177,6 +177,14 @@
 
 - `optimize_ir(module)` 提供保守 IR 优化：块内常量折叠、无用常量和拷贝删除（DCE）、循环不变量外提（LICM，仅提升单定义纯标量临时量，避免改变零次循环语义）。优化前后参考解释结果必须一致。
 
+### 5.1 C 原生后端（M9-S4）
+
+- `generate_c(module)` 将优化后的 Core-1 IR 生成为**自包含 C11**（不依赖 Python C API、不调用 CPython 运行时）：入口符号为 `core_fn_main`，运行 `main` 设置 `setjmp`；运行期确定性错误通过 `longjmp` 返回并输出规范 `core.runtime.*` 错误码，成功时向 `KEEL_CORE1_RESULT_FILE` 写入结果（float 以 16 位十六进制位模式往返）。
+- `compile_core(source, ...)` 调用宿主真实 C 编译器（`clang`/`cc`/`gcc` 探测）编译为原生可执行文件；默认 `-std=c11 -O3 -ffp-contract=off`，ASan/UBSan 夹具使用 `-std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined`。编译器不可用/编译失败抛 `NativeCompileError`，包含中文原因与生成的 C 源文件路径；不伪造成功。
+- `run_native(artifact)` 运行生成的机器码并解析 stdout/错误码/返回值；越界、除零、溢出、非法转换等运行时错误必须与参考解释器逐项一致，不能变成 C 未定义行为。
+- 静态安全分析 `corelang/ir_range.py` 只用于移除可证明安全的检查，不改变语义：证明不溢出时使用直接 C 算术，证明 Python floor `//`/`%` 与 C 一致（或 `%` 仅用于零值比较）时使用直接 C 运算符，证明下标在静态长度范围内时直接访问连续数组；任何不确定情形保留完整检查与规范错误路径。
+- 参考示例、差分矩阵和 ASan/UBSan 夹具见 `tests/test_m9_core_native.py`；C 后端性能门禁为相对同算法单线程 `clang -O3` C 几何 ≥0.85x、相对 CPython 几何 ≥10x。
+
 ## 6. 示例
 
 ```python

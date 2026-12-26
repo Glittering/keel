@@ -589,3 +589,17 @@
 - 100 例固定种子差分 fuzz 能有效捕获边界（-7//3=-3、-7%3=2、负数下标、INT64_MIN 负字面量特判、float inf/nan/-0.0、bool 与 int 严格区分），全部通过；这为 S4/S6 C 后端提供可直接复用的 oracle。
 - 优化器分三层：块内常量折叠 → DCE（只删 `const/copy`，保留可能触发运行时错误/副作用的指令）→ LICM（支配树找回边，仅提升单定义且不在循环内多定义的纯标量指令，按依赖拓扑排序插入唯一 jump 前导）；fuzz/优化差分测试均与 Python 参考一致。
 - `typecheck.py` 的 S2 微调（`LIST_ANY` 上下文解析、`core.type.int_literal_range` 37 码）保持 S1/S2 全部既有语料与规则码文档一致性测试通过；S3 红测笔误断言已修正并在 D060 留档。
+
+
+## F051：M9-S4 C 后端、范围分析与五基准实测要点
+
+- **红测与实现**：红测 `e9c62f5`（9 tests）覆盖 C11 自包含、真实编译、标量/控制流/递归/list 读写、三方差分、运行时错误码、编译器不可用报错、ASan+UBSan、五基准性能门禁；补充 `390b224` 修正 4 处夹具笔误并新增 2 条范围分析回归。实现新增 `corelang/codegen_c.py`、`native.py`、`ir_range.py` 并在 `corelang/__init__.py` 导出 `generate_c/compile_core/run_native/find_c_compiler/NativeArtifact/NativeCompileError/NativeRunResult`。
+- **错误模型**：`setjmp/longjmp` 让生成的 C 函数保持普通返回签名，热路径不必每步传播状态码；`core_fail()` 设置 `core_err_code/core_err_msg` 后 `longjmp`；运行时越界/除零/溢出/非法转换与参考解释器错误码逐项一致；`main` 清理已分配列表后输出错误码并返回 1；ASan+UBSan 夹具无内存/UB 报告。
+- **范围分析关键点**：
+  - Core-1 IR 的 `%`/`//` 是 `binop.value` 而非 `op=="mod"`；零值比较优化最初漏标 `int_direct`，修正后过滤基准的 `a[i] % 3 == 0` 使用直接 C `%`。
+  - `for range` CFG 的 loop header 常是常量 true 前置块，真实比较在后续条件块；`_trip_bounds` 通过“单 latch + 唯一常量步长归纳变量 + header 区间宽度/步长+1”取得迭代上界，不依赖 header 分支直接比较。
+  - 计数循环累加器上界按循环树递归：直接更新绝对增量之和 + 每个嵌套循环上界 × 其每轮增量，再乘上层迭代上界，并用循环外前驱状态的入口区间检查是否越过 int64；只有所有写入均被归纳且界内才标记 `no_overflow`，否则保留检查。超界夹具 `INT64_MAX` 循环仍返回 `core.runtime.overflow`。
+  - 直接块环检测必须忽略回到本循环 header 的回边，否则每个循环都会被误判为有环而无法证明累加器。
+- **性能实测**（本机 Apple M4 arm64，`/usr/bin/clang`，Python 3.13.15；最新全量运行 `/tmp/keel_m9_s4_bench.json`）：五基准 vs C 几何 **0.9687x**（arithmetic_loop 0.995、array_reduction 1.053、matrix_2d 1.166、filter_aggregate 0.682、recursive_function 1.023），vs CPython 几何 **13.87x**；门槛 0.85x/10x 未改动。过滤基准 clang 自动向量化后仍有小算时噪声（短耗时约 4–6ms、启动约 3–4ms 需扣除），多次运行几何约 0.87–1.06x，均 ≥0.85；额外范围分析回归测试 2/2 通过。
+- **回归**：`tests.test_m9_core_native` 11/11；全量 `/tmp/keel_m9_s4_full.log` 407 tests in 294.497s，OK (skipped=2)。
+- **结论**：S4 验收项满足，进入 S5 `keel build/run` Core-1 原生接入、缓存、沙箱与报告。

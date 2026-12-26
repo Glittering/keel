@@ -350,3 +350,12 @@
 - 文档：PLAN_M9 状态/执行记录、D060、F050、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。
 - 下一步：提交实现并推送，验证 CI 六矩阵；随后进入 M9-S4 最小 C 后端与原生可执行（先写 `tests/test_m9_core_native.py` 红测）。
 - S3 CI：run `51909961079`（`00c1b4c`）attempt 1 六矩阵全部 success；下一步 M9-S4 最小 C 后端与原生可执行（先写 `tests/test_m9_core_native.py` 红测）。
+
+
+### M9-S4 最小 C 后端与原生可执行（完成）
+
+- 红测：提交 `e9c62f5`，`tests/test_m9_core_native.py` 9 条覆盖生成 C11、真实编译、标量/循环/递归/list 读写、三方差分、运行时错误、编译器不可用中文报错、ASan+UBSan、五基准性能门禁；补充测试提交 `390b224`（修正 4 处夹具笔误 + 2 条范围分析回归）。
+- 实现：`corelang/codegen_c.py`（自包含 C11、`setjmp/longjmp` 错误模型、checked/inline helpers、输出与结果文件）；`corelang/native.py`（编译器探测/编译/运行封装与中文错误）；`corelang/ir_range.py`（区间安全事实 `no_overflow`/`int_direct`/`safe_index`/`c_mod_safe` + 计数循环有界累加器溢出证明）；`corelang/__init__.py` 导出 S4 API。
+- 验证：`tests.test_m9_core_native` 11/11；全量 `/tmp/keel_m9_s4_full.log` 407 tests OK (skipped=2)；基准 `/tmp/keel_m9_s4_bench.json`：vs C 几何 0.9687x、vs CPython 几何 13.87x（门槛 0.85x/10x 未改）。
+- 文档：PLAN_M9 状态/执行记录、CORE1_SPEC §5.1、D061、F051、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0）。
+- 下一步：S5 `keel build/run` Core-1 原生接入、缓存、沙箱与报告（先写 `tests/test_m9_core_cli.py` 红测）。

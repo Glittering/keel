@@ -117,3 +117,9 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - 实现：`runner._discover_aot_dir`、`run --no-aot`、CLI 懒导入、`runner/policy/sandbox` `__slots__` 类、`record` 去 secrets、`advice` 懒加载 optimizer、`_bootstrap` 懒加载 traceback/pathlib、轮询 2ms。
 - 证据：`/tmp/keel_m8_s6_perf.log`（child 45.30ms、whole 93.03ms vs 111.03ms、first run 102.2 vs 139.5ms、build 776.3 vs 769.5ms）；`/tmp/keel_m8_s6_fixedcost.log`（新 dylib 首次 dlopen 283–297ms、clang 141–170ms）；D053/F045。
 - 文档 README/SKILL/ARCHITECTURE/PLAN_M8 已同步；下一步 S7 optimize 一键化。
+
+
+## M9 计划（2026-12-26 起，见 `docs/PLAN_M9.md`）
+
+- 目标：Core-1 有限核心语言与原生编译纵向（S1–S8，v0.19.0）；每步测试先行、全量回归、真实基线/文档后提交。
+- 进度：S1 完成（语法门禁与规范，D058/F048）；S2 完成（类型/形状/别名/效应语义，D059/F049）；S3 完成（类型化 IR + 参考解释器 + IR 优化，D060/F050）；**S4 完成（最小 C11 后端与原生可执行 + 范围分析去检查，D061/F051，`tests/test_m9_core_native.py` 11/11，全量 407 tests OK skipped=2，基准 vs C 0.9687x / vs Python 13.87x）**。下一步：S5 `keel build/run` Core-1 原生接入、缓存、沙箱与报告（`tests/test_m9_core_cli.py` 先写红测）。
