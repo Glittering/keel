@@ -704,3 +704,16 @@
 - **根因 1**：3.12 无 `STORE_FAST_STORE_FAST`，对 `prev, cur = cur, [r] + ...` 发 `STORE_FAST cur` 再 `STORE_FAST prev`；栈上保留的旧 `cur` 是变量名引用，首个 store 已把 C 变量 `cur` 覆盖为新值，随后 `move prev <- cur` 错误复制新值。修复：`STORE_FAST` 前若目标 `intvec` 旧值仍待用于栈上，先 `move tmp <- dst` 快照并替换栈引用。
 - **根因 2**：3.12 的 `if numpy:` 直接 `LOAD_GLOBAL numpy; POP_JUMP_IF_FALSE`（无 `TO_BOOL`），旧分支检查在常量折叠前拒绝 `type=none` 的 `None` 条件，使 S3b 库方法 IR 在 3.12 报 `bytecode not compilable: non-numeric branch condition ... none`。修复：先对 `const` 且无 `name` 的 `none/bool/int/float` 条件做静态分支折叠，再校验非常量条件类型。
 - **验证**：Python 3.12.13 / 3.13.15 / 3.14.7 下 `tests.test_m11_lib_method_compile` + `tests.test_m11_ir_list_ops` 均 9/9；3.12 修复前 2 项失败、修复后全绿。另记录此前 CI S3a 的失败原因即根因 1，与 S3b 新代码无关但一并在本提交修复。
+
+
+## F063：M11-S4a jieba 阻塞清单与 S4 拆分依据
+
+- **plain 墙钟插桩份额（5000 句 lcut，总计 0.2072 s）**：`calc` 0.0636 s（30.7%）、`get_DAG` 0.0474 s（22.9%）、`viterbi` 0.0355 s（17.1%）；其余为 `__cut_DAG`/正则/生成器调用等。要达成整体 ≥2x（≤约 0.096 s），至少需同时消除 calc/get_DAG/viterbi 的大部分耗时，仅优化一个函数不够。
+- **真实基准（`--observe-lib jieba`，1 预热 + 1 重复，`/tmp/keel_m11_s4a_result.json`）**：textdistance 0.287242 s→热 run 0.012779 s（22.478x，输出一致）；jieba 0.195876 s→热 run 0.514955 s（0.38x，输出一致，仍 0 加速）。注意：基准 ratio 用的是脚本内计时；jieba 无 plan 时 warm run 仍走 cold 路径（KEEL_BC_TRACE + cProfile 基线），0.515 s 包含 cProfile 对 loop 的约 2.5x 减速，并非纯热运行耗时；一旦有任一 jieba plan 落盘，warm run 会跳过 profile，比较才公平。但即使扣除该因素，纯热加速仍需 S4b/S4c 覆盖 calc/get_DAG/viterbi 才能达到脚本内 ≥2x。
+- **阻塞清单（trace/build 结果）**：
+  - `get_DAG`（8.2% profile）：unsupported `BUILD_MAP、CONTAINS_OP、BINARY_SLICE`；truncated=false。需对象容器 IR（dict、字符串切片、list.append/PyObject 返回等）与 `self.FREQ`/`self.check_initialized()` 支持。
+  - `gen_pfdict`（32.1%，仅加载词典时一次）：unsupported `BUILD_MAP、BINARY_SLICE、CONTAINS_OP、PUSH_EXC_INFO、CHECK_EXC_MATCH、CONVERT_VALUE、FORMAT_SIMPLE、BUILD_STRING、RAISE_VARARGS、RERAISE、COPY、POP_EXCEPT`；truncated=true（超大函数，事件预算截断）；benchmark 中词典在计时前预热，不计入 loop 时间，但 `keel build` 基线 profile 会看到它并排在热点第一，因此 build 选它失败。
+  - `calc`（30.7%）：unsupported `LOAD_DEREF、STORE_DEREF、MAKE_FUNCTION、SET_FUNCTION_ATTRIBUTE`（`<genexpr>` 热点另占 profile 约 9.8% + `max` 7.2%）；需闭包/生成器表达式或等价的生成器内联归约支持。
+  - `viterbi`（17.1%）：unsupported `MAKE_CELL、BUILD_MAP、STORE_DEREF、LOAD_DEREF、LOAD_FAST_AND_CLEAR、MAKE_FUNCTION、SET_FUNCTION_ATTRIBUTE、RERAISE`；需闭包/列表推导 + 字典/列表对象 IR。
+- **S4a 已落地**：`classify_library_blockers` 结构化分类与建议、报告「阻塞分类」/改前改后、benchmark 双库 `--observe-lib` 与 summary 暴露 blocker_kinds/unsupported_ops/suggestion；测试 8/8 先红后绿；全量回归 485 tests OK (skipped=2)。
+- **过程偏离**：红测与实现同一工作树完成，未单独提交红测（已记入 D073）。

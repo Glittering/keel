@@ -140,14 +140,35 @@ S2 不改变自动加速结果（仍 0 加速），只补齐“为什么没加�
 - 合成端到端补充（`tests/test_m11_lib_method_compile.py`）：`fakelib.Worker._cycled` `keel build` 22.9x，热 `keel run` 50/50 次调用命中内核（fallback=0、guard_failed=0），库文件 SHA256 不变，warm 自动派生 `library_observation.targets`。
 - 过程说明：S3b 的底层原型在此前已推进，回归测试在验收前补齐（非严格先红后绿），如实记录于 D071；阈值与验收标准未降低。
 
+## 9. M11-S4a 双库观测基准（2026-12-27，S4 首切片，尚未达标）
+
+协议：`bench/oss_m11/run_real_lib_bench.py`，固定 `textdistance==4.6.3` / `jieba==0.42.1`，隔离 `/tmp/keel_real_venv`，`--repeats 1 --warmup 1`；S4a 起两个库的 `keel build` 都传 `--observe-lib <name>`（只读观测、不改库文件），warm `keel run` 不传。
+
+| 用例 | 原版脚本内 | `keel build` 脚本内 | 热 `keel run` 脚本内 | plain/keel | 输出一致 | 加速数 |
+|---|---:|---:|---:|---:|---|---:|
+| textdistance | 0.287242 s | 1.471588 s | **0.012779 s** | **22.478x** | True | 1 |
+| jieba | 0.195876 s | 0.566239 s | 0.514955 s | **0.38x** | True | 0 |
+
+- **结论：S4（jieba 热运行 ≥2x）尚未达到，门槛不降低。** jieba 当前仍 0 个加速；以下为 build/trace 给出的结构化阻塞（`advice.blockers` + `unsupported_ops`）：
+  - `get_DAG`（profile 8.2%）：`BUILD_MAP、CONTAINS_OP、BINARY_SLICE`（`blockers=[dict_container, string_slice]`，truncated=false）。
+  - `calc`（plain 墙钟插桩 30.7%）：`LOAD_DEREF、STORE_DEREF、MAKE_FUNCTION、SET_FUNCTION_ATTRIBUTE`（`blockers=[closure_generator]`，附 `max((f(x),x) for x in xs)`→显式 for 循环改写示例）。
+  - `viterbi`（17.1%）：`MAKE_CELL、BUILD_MAP、STORE_DEREF、LOAD_DEREF、LOAD_FAST_AND_CLEAR、MAKE_FUNCTION、SET_FUNCTION_ATTRIBUTE、RERAISE`。
+  - `gen_pfdict`（build profile 32.1%，词典加载一次，计时前预热不计入）：12 个 ops，truncated=true。
+- textdistance 保持 22.478x（build 摘要 `_cycled` 22.2x，`accel=1 not_accel=0`），满足 ≥10x。
+- 说明：ratio 使用脚本内计时；jieba 无 plan 时 warm run 仍走 cold 基线（trace + cProfile），0.515 s 含 cProfile 减速，不代表纯热加速上限；但 0 加速的事实与 S4 未达标的结论不变，待 S4b/S4c 落盘首个 jieba plan 后再测公平热运行。
+- 采样 JSON：`/tmp/keel_m11_s4a_result.json`；日志在工作目录 `/tmp/keel_m11_s4a_run`；报告 `jieba_build_out/report.md` 展示「阻塞分类」与改前/改后。
+- 下一步（D073）：S4b 对象容器 IR 编译 `get_DAG`；S4c 闭包/生成器与对象 IR 编译 `calc`/`viterbi`，复跑同一基准冲击 ≥2x。
+
 ## 7. 相关文件
 
 - 基准脚本：`bench/oss_m11/run_real_lib_bench.py`
 - 测试：`tests/test_m11_real_lib_bench.py`
 - 原始采样 JSON（本次运行临时产物）：`/tmp/keel_m11_result.json`
 - 计划：`docs/PLAN_M11.md`
-- 决策/发现：`docs/DECISIONS.md`（D068/D069/D070/D071）、`findings.md`（F058/F059/F060/F061）
+- 决策/发现：`docs/DECISIONS.md`（D068/D069/D070/D071/D072/D073）、`findings.md`（F058/F059/F060/F061/F062/F063）
 - S3a 测试：`tests/test_m11_ir_list_ops.py`（6 tests）
 - S3a 采样 JSON：`/tmp/keel_m11_s3_result.json`
 - S3b 测试：`tests/test_m11_lib_method_compile.py`（3 tests）
 - S3b 采样 JSON：`/tmp/keel_m11_s3b_result.json`
+- S4a 测试：`tests/test_m11_s4_blockers.py`（2 tests）、`tests/test_m11_real_lib_bench.py`（6 tests）
+- S4a 采样 JSON：`/tmp/keel_m11_s4a_result.json`

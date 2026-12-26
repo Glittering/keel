@@ -77,7 +77,7 @@ keel run path/to/script.py --out .keel-out --observe-lib jieba --observe-lib /pa
 ## 数值列表字节码 IR（M11-S3a）
 
 - 入口脚本局部数值列表（`BUILD_LIST`、重复/拼接、下标读写、`append`、`len`）、`min`/`int`、双参 `range` 可编译为 `intvec` 内核；Levenshtein DP 入口脚本实测内核 12.41x。
-- M11-S3b 已补齐库类方法 `self`/`self.test_func` 特化与 warm 自动派发：真实 `textdistance` 热 `keel run` 22.76x（`keel build --observe-lib textdistance` 后自动命中）；`jieba` 仍未自动加速（字典/切片/闭包/生成器操作归 M11-S4）。
+- M11-S3b 已补齐库类方法 `self`/`self.test_func` 特化与 warm 自动派发：真实 `textdistance` 热 `keel run` 22.48x（`keel build --observe-lib textdistance` 后自动命中）；`jieba` 仍未自动加速（0.38x）。M11-S4a 起，库热点 advice 会给出结构化 `blockers`（闭包/生成器表达式、字典/成员测试/下标写入、字符串切片等分类）与可操作的 `before/after` 改写示例，`report.md` 渲染「阻塞分类」；S4b/S4c 继续对象容器与闭包/生成器 IR。
 
 ## 平台自诊断（M7-S8 `keel doctor`）
 

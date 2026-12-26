@@ -462,3 +462,12 @@
 - 背景：CI S3a（`ab701ff`）Linux Python 3.12 的 `test_m11_ir_list_ops` 失败（1 != 3），本地 uv Python 3.12.13 复现；同时发现 S3b 库方法 IR 在 3.12 因 `if numpy:` 无 `TO_BOOL` 而报 `non-numeric branch condition ... none`。
 - 修复：`bytecode_ir.py` `STORE_FAST` 对仍被栈引用的旧 `intvec` 先快照到临时变量再覆盖；分支处理先折叠 `None` 等常量条件再校验非常量条件类型。
 - 验证：Python 3.12.13、3.13.15、3.14.7 下 `tests.test_m11_lib_method_compile` + `tests.test_m11_ir_list_ops` 各 9/9；全量回归 481 tests 仅既有高负载计时敏感 `test_m7_strings.text_clean` 失败（1.85x；冷却 20s 后定向复跑 OK），未改阈值/用例，日志 `/tmp/keel_m11_s3b_full3.log`。文档：D072、F062。
+
+
+### M11-S4a 库热点阻塞分类与可操作建议（完成；S4 拆为 S4a/S4b/S4c，D073）
+
+- 先红后绿：`tests/test_m11_s4_blockers.py`（2 tests）+ `tests/test_m11_real_lib_bench.py` 扩展（6 tests）合计 8/8。
+- 实现：`advice.classify_library_blockers` 7 类阻塞（闭包/生成器、字典/成员测试/下标写入、字符串切片、字符串格式化、异常/上下文控制、生成器 yield、其他）；库热点 advice 输出 `blockers`、分类摘要、`max(生成器)`→显式循环 `before/after`；`report.py` 渲染「阻塞分类」及改前/改后；benchmark 双库 build 都 `--observe-lib`，run 不传；summary 输出 `unsupported_ops/blocker_kinds/suggestion`。
+- 真实基准（`/tmp/keel_m11_s4a_result.json`，1 预热 + 1 重复）：textdistance 0.287242 s→热 run 0.012779 s（22.478x，输出一致，accel=1 not_accel=0）；jieba 0.195876 s→热 run 0.514955 s（**0.38x**，输出一致，accel=0 not_accel=3）。**S4 门槛（jieba ≥2x）未达**，按 fallback 记录真实差距；后续 S4b（对象容器 IR 编译 get_DAG）、S4c（闭包/生成器与对象 IR 编译 calc/viterbi）。
+- 验证：S4 定向 8/8；关联回归 46/46（M11 五套件 + m5_build/m5_fix/m5_patterns）；全量回归 **485 tests OK (skipped=2)**（309.095 s，日志 `/tmp/keel_m11_s4a_full.log`）。过程偏离：红测与实现同工作树完成、未单独提交红测（D073）。
+- 文档：PLAN_M11（S4a 完成/拆分）、OSS_BENCHMARK_M11 第 9 节、D073、F063、progress、task_plan、README、skills/keel/SKILL.md。

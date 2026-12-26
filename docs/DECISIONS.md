@@ -734,3 +734,15 @@
   2. 分支处理先识别 `const` 且 `name` 不存在的 `none/bool/int/float` 常量条件并做静态分支折叠，再对非常量条件执行 `bool/int/float` 类型校验；这样 3.12 的 `if numpy:（numpy is None）` 能裁剪到实际执行分支并保留 `global_guards`。
 - **验证**：Python 3.12.13 下 `tests.test_m11_lib_method_compile` + `tests.test_m11_ir_list_ops` 9/9（修复前 S3b 1 项失败、S3a 1 项失败）；Python 3.13.15 与 Python 3.14.7 下同一 9 tests 也全部通过；未降低阈值/用例。全量回归 481 tests 仅既有高负载计时敏感 `test_m7_strings.text_clean` 失败（1.85x；冷却后定向复跑通过），日志 `/tmp/keel_m11_s3b_full3.log`。
 - **边界**：这是版本兼容修复，不扩大 IR 能力；3.12 下库方法编译路径仍只支持已验证的 Levenshtein 型 `self.test_func` 特化与 `NoneType` 全局分支。
+
+
+## D073：M11-S4 拆分与 S4a 完成（库热点阻塞分类/建议；jieba 仍 0.38x，门槛不变）
+
+- **背景/证据**：S4 原目标要求覆盖 `get_DAG`/`calc`/`viterbi` 的闭包、生成器表达式与字符串/字典操作并让 jieba 热运行 ≥2x。实测 plain 墙钟插桩：`calc` 30.7%、`get_DAG` 22.9%、`viterbi` 17.1%（总 0.2072 s）；三者的阻塞分别是闭包/生成器表达式（`MAKE_CELL/LOAD_DEREF/STORE_DEREF/MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE`）和 Python 字典/字符串切片对象操作（`BUILD_MAP/CONTAINS_OP/BINARY_SLICE` 等）。这些需要对象容器 IR/跨内核 PyObject 返回值/精确类型守卫，无法在一次小改动中安全完成。按计划「优先：将闭包/生成器表达式识别为不支持并给出清晰诊断与建议」先落 S4a，并将 S4 拆为 S4a/S4b/S4c；**原阈值与验收标准不降低**。
+- **决定**：
+  1. S4a（本提交）：`advice.py` 新增 `classify_library_blockers`（7 类：closure_generator/dict_container/string_slice/text_format/exception_control/generator_yield/other，按首次出现排序去重），库热点条目输出 `blockers`、分类摘要与 `max(生成器)`→显式循环改写示例（`suggestion.before/after`）；`report.py` 渲染阻塞分类；基准两个库的 `keel build` 都带 `--observe-lib`，`summarize_record` 输出 `unsupported_ops/blocker_kinds/suggestion`。
+  2. S4b：对象容器 IR（dict 查找/成员测试/构造/下标写入、字符串切片、PyObject 返回值与精确 dict/list/str 守卫、库 self 属性与动态方法调用）——目标编译 `get_DAG` 且输出一致。
+  3. S4c：闭包/生成器表达式、`max` 归约与 viterbi 所需对象 IR——编译 `calc`/`viterbi`，复跑基准冲击 jieba ≥2x；若不达再记录新证据/下一步。
+- **实测（2026-12-27，`/tmp/keel_m11_s4a_result.json`，1 预热 + 1 重复）**：textdistance plain 0.287242 s / build 1.471588 s / 热 run 0.012779 s = **22.478x**（输出一致，accel=1 not_accel=0）；jieba plain 0.195876 s / build 0.566239 s / 热 run 0.514955 s = **0.38x**（输出一致，accel=0 not_accel=3）。其中 jieba 无 plan 时 warm run 仍走 cold profile/trace 路径，脚本内计时含 cProfile 减速；该因素不改变结论（仍 0 加速，需 S4b/S4c 才有望达到 ≥2x），但后续达到首个 jieba plan 后需在报告中区分公平热运行数据。jieba 阻塞：`gen_pfdict` 32.1%（12 ops，truncated=true）、`get_DAG` 8.2%（`BUILD_MAP/CONTAINS_OP/BINARY_SLICE`）、`viterbi` 5.7%（`MAKE_CELL/LOAD_DEREF/STORE_DEREF/MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE/...`）。**S4 未验收**：jieba ≥2x 未达成，继续 S4b/S4c，不宣称达标。
+- **验证**：`tests/test_m11_s4_blockers.py` 2/2、`tests/test_m11_real_lib_bench.py` 6/6（合计 8/8，先红后绿；其中修正了测试里对 `before/after` 误含分类标题的笔误断言，未放宽验收）；关联回归 46/46（M11 五套件 + `m5_build`/`m5_fix`/`m5_patterns`，日志未单独留存）；全量回归 **485 tests OK (skipped=2)**（309.095 s，日志 `/tmp/keel_m11_s4a_full.log`）。
+- **过程偏离记录**：本轮测试先写并确认红测失败，但红测与实现未拆成独立两次提交（同一工作树完成），不符合“红测独立提交”的惯例；按规则如实记录，验收标准与阈值未变。

@@ -1,6 +1,6 @@
 # Keel M11 计划：真实主流库差距评估与自动优化能力补齐
 
-> 状态：**S1、S2 完成；S3a 完成并记录偏离（数值列表 IR 子集 + 入口 Levenshtein DP 验证），S3b 完成（真实库类方法编译路径，textdistance 热 `keel run` 22.76x）；S4 待实施**。
+> 状态：**S1、S2 完成；S3a 完成并记录偏离（数值列表 IR 子集 + 入口 Levenshtein DP 验证），S3b 完成（真实库类方法编译路径，textdistance 热 `keel run` 22.76x）；S4 拆分为 S4a/S4b/S4c（D073），S4a 完成（库热点阻塞分类与可操作建议、基准双库观测；全量 485 tests OK skipped=2），S4b/S4c 待实施（jieba ≥2x 尚差 0.38x→≥2x，门槛不变）**。
 > 背景：M10-S2 在 `TheAlgorithms/Python::is_prime` 上验证了“入口脚本顶层纯函数可获约 45–52x 核心计算加速”，但同一套 `keel build/run` 对真实主流库 `textdistance`、`jieba` 的自动优化结果是 **0 个加速**，且报告只显示 `no_hotspot` / “已加速 0 个、没加速 0 个”，用户看不到真实阻塞原因。M11 先用可复现数据把差距钉死，再按“观测 → IR → 报告/验证”分层补齐，不允许把当前 0 加速包装成已有能力。
 
 ## 背景与现状证据（S1 探针结论）
@@ -121,7 +121,7 @@
 
 **验证补充（全量回归）**：全量 `481 tests OK (skipped=2)`（315s 首轮发现入口 `LOAD_GLOBAL` 诊断回退后修复，次轮 310.8s 全绿，日志 `/tmp/keel_m11_s3b_full2.log`）。首轮 3 项失败：2 项为入口路径对非白名单全局过早报 `unsupported global` 导致 `test_m6_controlflow`/`test_m7_coverage` 期望 `CALL` 诊断失败——已恢复入口路径沿用 builtin 占位，仅库方法启用 `NoneType` 全局折叠与 `global_guards` 拒绝；1 项为既有计时敏感用例 `test_m7_strings.text_clean`（1.82x/1.90x；同机 HEAD 工作树复跑也仅 1.37x，受高负载影响），次轮全量通过，未改阈值或用例。
 
-### M11-S4 jieba 热路径补齐与真实库综合验收（待实施）
+### M11-S4 jieba 热路径补齐与真实库综合验收（待实施；已拆分为 S4a 完成 + S4b/S4c 待实施，见 D073）
 
 **目标**：覆盖 `get_DAG`/`calc`/`viterbi` 所需闭包、生成器表达式与字符串/字典高频操作，使 jieba 在保持输出一致前提下获得可测量加速，并用同一基准完成 M11 综合验收。
 
@@ -133,6 +133,29 @@
 - 同一基准复跑 textdistance/jieba：输出均一致、返回码 0、完整 JSON 存档；
 - 加速目标：textdistance 保持 ≥10x；jieba 脚本内热运行相对原版 ≥2x（阈值写入基准/测试后不得事后放宽；若达不到，记录真实差距、unsupported 清单与下一步）；
 - 全量回归通过、文档（DECISIONS/findings/progress/task_plan/PLAN_M11/OSS_BENCHMARK_M11）同步，CI 六矩阵验证后进入下一阶段。
+
+### M11-S4a 库热点阻塞分类与可操作建议（完成，2026-12-27；拆分见 D073）
+
+**目标（S4 第一切片）**：落实 S4 测试先行优先项——把闭包/生成器表达式、字典/成员测试/下标写入、字符串切片等库热点阻塞从一串原始 opcode 归纳为结构化、可操作的诊断；同步把 jieba 纳入 `--observe-lib` 只读观测基准，记录真实差距与 unsupported 清单。**不改变** S4 最终验收门槛（textdistance ≥10x、jieba 热运行 ≥2x）。
+
+**测试先行**：新增 `tests/test_m11_s4_blockers.py`（2 tests，先红后绿）与 `tests/test_m11_real_lib_bench.py` 扩展（2 tests）：
+1. `classify_library_blockers` 按 opcode 归入 `closure_generator / dict_container / string_slice / text_format / exception_control / generator_yield / other`，保持首次出现顺序并去重；闭包/生成器阻塞附带显式 for 循环改写示例。
+2. 合成 site-packages 假库（含 jieba 同型的 `get_DAG`/`calc`）`keel build --observe-lib` 端到端：库文件 SHA256 不变、输出一致、`advice.not_accelerated` 给出 `get_DAG` 的 `dict_container + string_slice` 与 `calc` 的 `closure_generator` 分类、`suggestion.summary` 含分类标题、`suggestion.before/after` 给出 `max(生成器)`→显式循环示例；`report.md` 渲染「阻塞分类」「改前/改后」。
+3. 基准构建命令对 textdistance/jieba 都传 `--observe-lib <name>`（warm `keel run` 不带该参数）；`summarize_record` 的 advice 条目输出 `unsupported_ops/blocker_kinds/suggestion`。
+
+**实现**：
+- `python/src/keel/advice.py`：新增 `_LIBRARY_BLOCKER_GROUPS`、`_OP_TO_LIBRARY_BLOCKER`、`classify_library_blockers(ops)`；`_explain_library_hotspot` 输出 `blockers`（kind/title/ops/suggestion/before/after/est_gain）并把分类标题与建议拼入 `suggestion.summary`；有改写示例时同步填 `suggestion.before/after`。
+- `python/src/keel/report.py`：未加速条目渲染「阻塞分类」逐项说明，沿用 `suggestion.before/after` 的改前/改后代码块。
+- `bench/oss_m11/run_real_lib_bench.py`：抽出 `keel_build_command`/`keel_run_command`（两个库 build 都加 `--observe-lib`，run 不加）；`summarize_record` advice 条目增加 `unsupported_ops/blocker_kinds/suggestion`。
+
+**实测（真实结果，不虚报；1 预热 + 1 重复，JSON `/tmp/keel_m11_s4a_result.json`）**：
+- `textdistance`：plain 0.287242 s，build 1.471588 s，热 `keel run` 0.012779 s → **22.478x**（输出一致，`accel=1 not_accel=0`，`_cycled` 22.2x）。
+- `jieba`：plain 0.195876 s，build 0.566239 s，热 `keel run` 0.514955 s → **0.38x**（输出一致，`accel=0 not_accel=3`）。**未达到 S4 ≥2x 目标**，按原计划 fallback 条款记录真实差距与下一步，不降低阈值。
+- jieba 未加速清单（`--observe-lib jieba`）：`gen_pfdict`（32.1%，`BUILD_MAP/BINARY_SLICE/CONTAINS_OP/PUSH_EXC_INFO/CHECK_EXC_MATCH/CONVERT_VALUE/FORMAT_SIMPLE/BUILD_STRING/RAISE_VARARGS/RERAISE/COPY/POP_EXCEPT`，truncated=true）；`get_DAG`（8.2%，`BUILD_MAP/CONTAINS_OP/BINARY_SLICE`，truncated=false）；`viterbi`（5.7%，`BUILD_MAP/STORE_DEREF/LOAD_DEREF/MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE/MAKE_CELL/LOAD_FAST_AND_CLEAR/RERAISE`，truncated=false）。plain 墙钟插桩份额：`calc` 30.7%、`get_DAG` 22.9%、`viterbi` 17.1%（总计 0.2072 s）。
+
+**后续拆分（D073，门槛不变）**：
+- **S4b**：对象容器 IR（dict 构造/查找/成员测试/下标写入、字符串切片、PyObject 返回值与精确类型守卫、`self.FREQ` 属性与 `self.check_initialized()` 动态调用）——先编译 `get_DAG` 并输出一致。
+- **S4c**：闭包/生成器表达式/`max` 归约与 viterbi 所需字典/列表/元组对象 IR——编译 `calc`/`viterbi`，复跑同一基准争取 jieba ≥2x；若仍不达，再记录证据与下一步。
 
 ## 偏离规则
 

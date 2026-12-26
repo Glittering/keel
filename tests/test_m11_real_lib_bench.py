@@ -47,6 +47,47 @@ class RealLibBenchmarkHarnessTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.parse_benchmark_output("nothing\n")
 
+    def test_build_commands_observe_both_libraries_and_run_does_not(self):
+        runner = _load_runner()
+        td_build = runner.keel_build_command("textdistance", "py", "s.py", "out")
+        jb_build = runner.keel_build_command("jieba", "py", "s.py", "out")
+        self.assertIn("--observe-lib", td_build)
+        self.assertEqual(td_build[td_build.index("--observe-lib") + 1], "textdistance")
+        self.assertIn("--observe-lib", jb_build)
+        self.assertEqual(jb_build[jb_build.index("--observe-lib") + 1], "jieba")
+        for name in ("textdistance", "jieba"):
+            run_cmd = runner.keel_run_command(name, "py", "s.py", "out")
+            self.assertNotIn("--observe-lib", run_cmd)
+
+    def test_record_summary_surfaces_blocker_kinds_and_suggestion(self):
+        runner = _load_runner()
+        summary = runner.summarize_record(
+            {
+                "status": "ok",
+                "optimization": {"status": "not_supported", "function": "calc"},
+                "advice": {
+                    "not_accelerated": [
+                        {
+                            "function": "calc",
+                            "file": "fakelib/__init__.py",
+                            "line": 27,
+                            "category": "third_party_library",
+                            "reason": "blocked",
+                            "unsupported_ops": ["MAKE_FUNCTION", "LOAD_DEREF"],
+                            "blockers": [
+                                {"kind": "closure_generator", "title": "闭包/生成器表达式"}
+                            ],
+                            "suggestion": {"summary": "改为显式 for 循环"},
+                        }
+                    ]
+                },
+            }
+        )
+        entry = summary["advice"]["entries"][0]
+        self.assertEqual(entry["unsupported_ops"], ["MAKE_FUNCTION", "LOAD_DEREF"])
+        self.assertEqual(entry["blocker_kinds"], ["closure_generator"])
+        self.assertEqual(entry["suggestion"], "改为显式 for 循环")
+
     def test_trace_summary_keeps_unsupported_ops_and_drops_events(self):
         runner = _load_runner()
         summary = runner.summarize_trace(

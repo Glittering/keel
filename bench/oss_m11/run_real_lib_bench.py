@@ -170,6 +170,17 @@ def _stats(samples: list[dict[str, object]]) -> dict[str, object]:
     }
 
 
+def keel_build_command(name: str, python: str, script: str, out: str) -> list[str]:
+    cmd = [python, "-m", "keel", "build", script, "--out", out]
+    if name in ("textdistance", "jieba"):
+        cmd += ["--observe-lib", name]
+    return cmd
+
+
+def keel_run_command(name: str, python: str, script: str, out: str) -> list[str]:
+    return [python, "-m", "keel", "run", script, "--out", out]
+
+
 def summarize_record(record: dict[str, object]) -> dict[str, object]:
     profile = record.get("profile") if isinstance(record.get("profile"), dict) else {}
     top = []
@@ -191,6 +202,8 @@ def summarize_record(record: dict[str, object]) -> dict[str, object]:
     adv_entries = []
     for entry in (adv.get("not_accelerated") or [])[:5]:
         if isinstance(entry, dict):
+            blockers = entry.get("blockers") if isinstance(entry.get("blockers"), list) else []
+            suggestion = entry.get("suggestion") if isinstance(entry.get("suggestion"), dict) else {}
             adv_entries.append(
                 {
                     "function": entry.get("function"),
@@ -198,6 +211,11 @@ def summarize_record(record: dict[str, object]) -> dict[str, object]:
                     "line": entry.get("line"),
                     "category": entry.get("category"),
                     "reason": entry.get("reason"),
+                    "unsupported_ops": list(entry.get("unsupported_ops") or []),
+                    "blocker_kinds": [
+                        b.get("kind") for b in blockers if isinstance(b, dict) and b.get("kind")
+                    ],
+                    "suggestion": suggestion.get("summary"),
                 }
             )
     return {
@@ -323,10 +341,8 @@ def main(argv: list[str] | None = None) -> int:
             if stale.exists():
                 shutil.rmtree(stale)
         plain_cmd = [python, str(script)]
-        build_cmd = [python, "-m", "keel", "build", str(script), "--out", str(build_out)]
-        if name == "textdistance":
-            build_cmd += ["--observe-lib", "textdistance"]
-        run_cmd = [python, "-m", "keel", "run", str(script), "--out", str(run_out)]
+        build_cmd = keel_build_command(name, python, str(script), str(build_out))
+        run_cmd = keel_run_command(name, python, str(script), str(run_out))
 
         def collect(cmd: list[str], env: dict[str, str], label: str):
             samples = []

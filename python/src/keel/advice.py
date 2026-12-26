@@ -645,6 +645,146 @@ def _static_unsupported_ops(path: Path, function: str, line: int) -> list[str]:
     return ops
 
 
+_LIBRARY_BLOCKER_GROUPS: dict[str, dict[str, Any]] = {
+    "closure_generator": {
+        "title": "闭包/生成器表达式",
+        "ops": {
+            "MAKE_CELL",
+            "LOAD_DEREF",
+            "STORE_DEREF",
+            "LOAD_CLASSDEREF",
+            "MAKE_FUNCTION",
+            "SET_FUNCTION_ATTRIBUTE",
+            "LOAD_FAST_AND_CLEAR",
+            "COPY_FREE_VARS",
+        },
+        "suggestion": (
+            "检测到闭包/生成器表达式（如 `max((f(x), x) for x in xs)`）："
+            "当前 IR 不编译嵌套代码对象；可先改写为显式 for 循环并手动维护最优值，"
+            "让热循环变成直线/分支循环后再交给 Keel 编译。"
+        ),
+        "before": "route[idx] = max((score(x), x) for x in items)",
+        "after": (
+            "best = None\n"
+            "for x in items:\n"
+            "    item = (score(x), x)\n"
+            "    if best is None or item > best:\n"
+            "        best = item\n"
+            "route[idx] = best"
+        ),
+        "est_gain": "高（改写后可由当前后端编译）",
+    },
+    "dict_container": {
+        "title": "字典/成员测试/下标写入",
+        "ops": {
+            "BUILD_MAP",
+            "MAP_ADD",
+            "CONTAINS_OP",
+            "STORE_SUBSCR",
+            "DELETE_SUBSCR",
+            "DICT_UPDATE",
+            "DICT_MERGE",
+            "BUILD_CONST_KEY_MAP",
+        },
+        "suggestion": (
+            "检测到字典构造/成员测试/下标写入：当前字节码 IR 只覆盖标量、字符串、元组和数值列表，"
+            "尚未覆盖 Python 字典对象语义；这类库热点归入 M11-S4b（对象容器 IR）后再自动编译。"
+        ),
+        "before": "",
+        "after": "",
+        "est_gain": "中（等待 M11-S4b 字典/对象容器 IR）",
+    },
+    "string_slice": {
+        "title": "字符串切片",
+        "ops": {"BINARY_SLICE", "SLICE"},
+        "suggestion": (
+            "检测到字符串切片：当前 IR 尚未覆盖切片对象语义；先保留解释执行，"
+            "或在入口脚本中改写为逐字符循环/`str.startswith` 等当前可编译的写法。"
+        ),
+        "before": "",
+        "after": "",
+        "est_gain": "中（等待 M11-S4b 字符串切片 IR）",
+    },
+    "text_format": {
+        "title": "字符串格式化",
+        "ops": {"CONVERT_VALUE", "FORMAT_SIMPLE", "FORMAT_WITH_SPEC", "BUILD_STRING", "FORMAT_VALUE"},
+        "suggestion": "检测到字符串格式化（f-string / % 格式化）：当前 IR 不编译格式化操作，建议移到热点循环外。",
+        "before": "",
+        "after": "",
+        "est_gain": "中",
+    },
+    "exception_control": {
+        "title": "异常/上下文控制",
+        "ops": {
+            "PUSH_EXC_INFO",
+            "CHECK_EXC_MATCH",
+            "POP_EXCEPT",
+            "RERAISE",
+            "RAISE_VARARGS",
+            "WITH_EXCEPT_START",
+        },
+        "suggestion": "检测到异常处理/上下文控制指令：当前 IR 要求直线或可静态裁剪的控制流，建议把异常检查移出热循环。",
+        "before": "",
+        "after": "",
+        "est_gain": "中",
+    },
+    "generator_yield": {
+        "title": "生成器 yield",
+        "ops": {"YIELD_VALUE", "RETURN_GENERATOR", "SEND", "END_SEND", "CLEANUP_THROW"},
+        "suggestion": "检测到生成器 yield/SEND：当前 IR 不编译生成器状态机，建议改为返回列表或显式回调循环。",
+        "before": "",
+        "after": "",
+        "est_gain": "中",
+    },
+    "other": {
+        "title": "其他字节码",
+        "ops": set(),
+        "suggestion": "这些字节码尚未被当前后端覆盖，Keel 会保持解释执行以保证结果一致。",
+        "before": "",
+        "after": "",
+        "est_gain": "—",
+    },
+}
+
+_OP_TO_LIBRARY_BLOCKER: dict[str, str] = {}
+for _kind, _meta in _LIBRARY_BLOCKER_GROUPS.items():
+    if _kind == "other":
+        continue
+    for _op in _meta["ops"]:
+        _OP_TO_LIBRARY_BLOCKER.setdefault(_op, _kind)
+
+
+def classify_library_blockers(ops: list[str]) -> list[dict[str, Any]]:
+    """Group unsupported library bytecode ops into ordered, actionable blockers."""
+    grouped: dict[str, list[str]] = {}
+    order: list[str] = []
+    for raw in ops or []:
+        op = str(raw)
+        if not op:
+            continue
+        kind = _OP_TO_LIBRARY_BLOCKER.get(op, "other")
+        if kind not in grouped:
+            grouped[kind] = []
+            order.append(kind)
+        if op not in grouped[kind]:
+            grouped[kind].append(op)
+    blockers: list[dict[str, Any]] = []
+    for kind in order:
+        meta = _LIBRARY_BLOCKER_GROUPS[kind]
+        blockers.append(
+            {
+                "kind": kind,
+                "title": meta["title"],
+                "ops": list(grouped[kind]),
+                "suggestion": meta["suggestion"],
+                "before": meta["before"],
+                "after": meta["after"],
+                "est_gain": meta["est_gain"],
+            }
+        )
+    return blockers
+
+
 def _library_trace_for(
     bytecode_traces: list[dict[str, Any]] | None,
     path: Path,
@@ -719,15 +859,32 @@ def _explain_library_hotspot(
     elif truncated is False:
         reason += "；本次字节码追踪已覆盖完整执行（truncated=false）"
     base["reason"] = reason
+    blockers = classify_library_blockers(ops)
+    base["blockers"] = blockers
+    summary = (
+        "这是第三方库代码，Keel 只读分析、不会修改库文件；"
+        "可用 `--observe-lib <模块或文件>` 显式只读追踪库函数热点，"
+        "或把需要加速的热点逻辑移到入口脚本内，等后续 IR 覆盖这些字节码操作后再自动编译。"
+    )
+    example_before = ""
+    example_after = ""
+    est_gain = "—"
+    if blockers:
+        summary += " 阻塞分类：" + "、".join(b["title"] for b in blockers) + "。"
+        details = [b["suggestion"] for b in blockers if b.get("suggestion")]
+        if details:
+            summary += "；".join(details)
+        for blocker in blockers:
+            if blocker.get("before") and blocker.get("after"):
+                example_before = blocker["before"]
+                example_after = blocker["after"]
+                break
+        est_gain = blockers[0].get("est_gain", "—")
     base["suggestion"] = {
-        "summary": (
-            "这是第三方库代码，Keel 只读分析、不会修改库文件；"
-            "可用 `--observe-lib <模块或文件>` 显式只读追踪库函数热点，"
-            "或把需要加速的热点逻辑移到入口脚本内，等后续 IR 覆盖这些字节码操作后再自动编译。"
-        ),
-        "before": "",
-        "after": "",
-        "est_gain": "—",
+        "summary": summary,
+        "before": example_before,
+        "after": example_after,
+        "est_gain": est_gain,
     }
     return base
 
@@ -761,6 +918,7 @@ def _explain_hotspot(
         "internal_reason": None,
         "suggestion": None,
         "unsupported_ops": [],
+        "blockers": [],
         "trace_truncated": None,
     }
 

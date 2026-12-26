@@ -141,3 +141,10 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 
 - 目标：真实主流库 `textdistance`/`jieba` 差距评估与自动优化能力补齐；每步测试先行、全量回归、真实数据/文档后再进入下一步。
 - 步骤状态：**S1 完成**（红测 `tests/test_m11_real_lib_bench.py` 4/4；基准脚本 `bench/oss_m11/run_real_lib_bench.py`；报告 `docs/OSS_BENCHMARK_M11.md`；实测 textdistance 0.338x、jieba 0.372x，均 0 加速且输出一致；D068/F058）。**S2 完成**（红测 `tests/test_m11_lib_observe.py` 5/5；库热点可见性 + 静态 ops + truncated 标注；`--observe-lib` 可重复只读观测；textdistance 列 `_cycled`/`_ident`，opt-in 147 wrapped/7 traces；jieba 列 `gen_pfdict`/`get_DAG`/`viterbi`；仍 0 加速；D069/F059）。**S3a 完成（偏离记录 D070/F060）**：红测 `tests/test_m11_ir_list_ops.py` 6/6；trace/IR/passes/codegen 支持 `intvec` 局部数值列表（`BUILD_LIST`/重复/拼接/下标读写/append/len）、`min`/`int`/双参 `range`；入口脚本 `levenshtein_dp` `keel build` 内核 12.41x、热 `keel run` 整脚本约 7.6x；真实库复跑 textdistance 0.341x、jieba 0.378x（仍 0 加速），`_cycled` unsupported 降为 `[]`、`get_DAG` 剩 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE`；**S3 原 ≥10x 硬门槛不降低，真实库类方法编译链路转入 S3b 待实施**。**S3b 完成（过程偏离 D071）**：库类方法 `self`/`self.test_func` 特化、库全局 `None` 反馈与守卫、跨模块差分验证、warm 自动库观测与内核派发；`tests/test_m11_lib_method_compile.py` 3/3，相关回归 85/85；真实 textdistance 热 `keel run` 0.283996 s→0.012478 s（**22.76x**，输出一致），jieba 仍 0 加速（0.373x，归 S4）。下一步：S4（`get_DAG`/`calc`/`viterbi` 所需 `BUILD_MAP/CONTAINS_OP/BINARY_SLICE/LOAD_DEREF/MAKE_FUNCTION` 等闭包/生成器/字典操作，jieba ≥2x；保持 textdistance ≥10x）。**兼容修正**：定位并修复 Python 3.12 分离 `STORE_FAST` 的 intvec 旧值覆盖与 `None` 常量分支折叠（此前 CI S3a 3.12 失败根因），3.12/3.13/3.14 定向 9/9（D072/F062）。
+
+
+## M11-S4 状态更新（D073）
+
+- **S4a 完成**：库热点阻塞分类（`advice.classify_library_blockers` 7 类）+ 可操作建议（含 `max(生成器)`→显式 for 改写示例）+ 报告「阻塞分类」+ 基准双库 `--observe-lib`/summary；测试 8/8 先红后绿；关联 46/46、全量 485 tests OK (skipped=2)；实测 textdistance 22.478x，jieba 0.38x（仍 0 加速，输出一致；无 plan 时 warm 脚本计时含 cProfile 减速，S4b/S4c 落盘 plan 后测公平热运行）。过程偏离：红测未单独提交（D073）。S4 原 ≥2x 门槛不降低，S4 整体未验收。
+- **下一步 S4b**：对象容器 IR（dict 构造/查找/成员测试/下标写入、字符串切片、PyObject 返回值/精确类型守卫、`self.FREQ` 与 `self.check_initialized()`）→ 编译 `get_DAG` 输出一致。
+- **再下一步 S4c**：闭包/生成器表达式/`max` 归约 + 字典/列表/元组对象 IR → 编译 `calc`/`viterbi`，复跑基准冲击 jieba ≥2x。

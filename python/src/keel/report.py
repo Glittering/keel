@@ -356,6 +356,18 @@ def _advice_markdown(record: dict[str, Any]) -> list[str]:
             lines.append(
                 "- 字节码阻塞：" + "、".join(str(op) for op in unsupported_ops)
             )
+        blockers = entry.get("blockers") or []
+        if blockers:
+            lines.append("- 阻塞分类：")
+            for blocker in blockers:
+                if not isinstance(blocker, dict):
+                    continue
+                blocker_ops = blocker.get("ops") or []
+                ops_label = "（" + "、".join(str(op) for op in blocker_ops) + "）" if blocker_ops else ""
+                lines.append(
+                    f"  - {blocker.get('title', blocker.get('kind', '阻塞'))}{ops_label}："
+                    f"{blocker.get('suggestion', '')}"
+                )
         truncated = entry.get("trace_truncated")
         if truncated is True:
             lines.append(
