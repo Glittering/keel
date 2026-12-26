@@ -329,3 +329,12 @@
 - 验证：`tests.test_m9_core_spec` 6/6 通过（10 合法语料、39 非法语料、无执行/无写缓存、JSON/人类输出、旧 CLI 表面）；`test_m8_release` + `test_m7_platform` 15/15 通过（1 skip）；全量 `/tmp/keel_m9_s1_full.log` 378 tests 中 2 条既有计时用例在高负载（load ~6）下失败（`call_chain` 1.91x/1.24x < 2.0x、启动 602.9ms ≥ 510.7ms），冷却定向重跑 2 条均通过（`/tmp/keel_m9_s1_rerun.log`、`/tmp/keel_m9_s1_callchain_rerun2.log`），未改阈值。
 - 文档：PLAN_M9 状态/执行记录、D058、F048、progress、task_plan；版本保持 0.18.0（S8 统一升 0.19.0），CLI 旧表面不回归。
 - 下一步：M9-S2 类型/形状/别名/效应语义校验（先写红测 `tests/test_m9_core_types.py`）。
+
+
+### M9-S2 类型/形状/别名/效应语义校验（完成）
+
+- 红测：提交 `cc9ebef`；在 S1 基线 `2244147` 临时树跑 `tests.test_m9_core_types` 复现红：43 failures / 1 error（`/tmp/keel_m9_s2_red.log`）。
+- 实现：`python/src/keel/corelang/typecheck.py`（静态类型/形状/别名/效应/控制流确定赋值与确定返回/不可达/main 校验，36 个语义码）；`validate.py`（`check_source/check_file` 语法→语义组合）；`__init__.py` 导出；`cli.py` 改用 `check_file`；`docs/CORE1_SPEC.md` 补全 §4 语义规则与诊断码表；`tests/test_m9_core_spec.py` 非执行测试改用 `print(424242)` 标记以适配 S2。
+- 验证：`tests.test_m9_core_types` 5/5（S1 10 + S2 9 合法语料通过，43 非法语料全部中文诊断）+ `tests.test_m9_core_spec` 6/6 通过；全量 `/tmp/keel_m9_s2_full.log`。
+- 文档：PLAN_M9 状态/执行记录、D059、F049、progress、task_plan；版本保持 0.18.0，未改任何性能/安全门禁。
+- 下一步：M9-S3 Core-1 类型化 IR + 参考解释器（`corelang/ir.py`、`ir_build.py`、`interp.py`；先写 `tests/test_m9_core_ir.py` 红测）。

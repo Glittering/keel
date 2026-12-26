@@ -76,14 +76,14 @@ def cmd_plan(_: argparse.Namespace) -> int:
 
 
 def cmd_core_check(args: argparse.Namespace) -> int:
-    from .corelang import validate_file, render_result
+    from .corelang import check_file, render_result
 
     path = Path(args.file)
     if not path.is_file():
         print(f"keel core check: 文件不存在: {path}", file=sys.stderr)
         return 2
     try:
-        diagnostics = validate_file(path)
+        diagnostics = check_file(path)
     except OSError as exc:
         print(f"keel core check: 无法读取 {path}: {exc}", file=sys.stderr)
         return 2

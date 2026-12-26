@@ -553,3 +553,19 @@
   5. 测试 `tests/test_m9_core_spec.py` 断言 `SYNTAX_RULE_CODES` 的每个码均在规范文档出现，文档与实现漂移即失败。
 - **验证**：红测 `b073771` 首跑 6/6 失败（缺 `keel.corelang` 与规范文档）；实现后 `tests.test_m9_core_spec` 6/6 通过（10 个合法语料、39 个非法语料、无执行/无写缓存、JSON schema/退出码/中文诊断）；既有 `test_m8_release` + `test_m7_platform` 通过；全量 `/tmp/keel_m9_s1_full.log` 378 tests 中 2 条既有计时断言受本机高负载抖动失败，冷却后定向重跑通过（未改阈值/门禁）。
 - **代价/边界**：S1 不检查名称/类型是否存在、类型是否匹配、数组别名/纯度/除零等语义，这些由 S2/S3/S4 门禁继续补齐；在 S2 前不能把 `core check` 通过当成可编译保证。
+
+
+## D059：M9-S2 —— Core-1 类型/形状/别名/效应语义契约（严格静态子集）
+
+- **背景**：S1 只校验语法。要让 Core-1 成为可确定编译的契约，必须静态确定类型、形状、数组所有权/只读别名、函数纯度/副作用与控制流初始化/返回。需要在“贴近 Python”和“可静态闭合”之间做明确取舍，并记录边界以便 S3/S4 对齐。
+- **决定**：
+  1. `keel core check` 变为“语法门禁（S1）→ 语义检查（S2）”：新增 `corelang/typecheck.py` 与 `corelang/validate.py`；语法有错时不跑语义检查，避免级联噪声；语义检查同样纯 AST、不执行、不写缓存。
+  2. 类型规则：`int/float/bool` 标量 + 一维 `list[int/float/bool]`；函数参数/返回必须显式标注；变量类型固定（普通赋值首次推断，后续重赋值仅允许同类型；`x: T = v` 二次标注报重复定义）；**不隐式 int→float 赋值**（需 `float(x)`）；算术 `+ - *` 允许 int/float 数值提升（同 int 得 int、涉及 float 得 float），`/` 恒为 float，`//`/`%` 同 int 得 int、涉及 float 得 float；`bool`/`list` 不参与算术；条件表达式两分支必须完全同型；比较 `<`/`>` 只允许 int/float，`bool` 仅 `==/!=`；`and/or/not`、if/while/条件条件必须 bool。
+  3. 形状/入口：`len` 仅 list；下标仅 list 且索引 int；`range` 参数必须 int 且只能用于 `for i in range(...)`；`main()` 必须存在、零参数、返回标量；空列表字面量/嵌套 list 拒绝；列表字面量必须同类型。
+  4. 别名与可变性：函数参数数组只读（直接写报 `core.alias.param_write`）；局部字面量/新返回数组可写；参数或只读别名赋给局部后形成只读别名（写入报 `core.alias.readonly_write`）；禁止返回参数/只读别名数组（`core.alias.escape_return`），函数返回 `list[T]` 必须返回新分配局部数组（调用结果视为新局部数组）。这决定 S3/S4 的数组所有权：callee 不修改入参数组，返回数组转移所有权给调用方。
+  5. 效应：白名单内置 `len/int/float/bool/abs` 纯函数；`print` 仅允许在 `main` 内调用（纯函数内报 `core.effect.pure_function`）；未声明函数调用报 `core.effect.unknown_call`；函数名不能当值使用。
+  6. 控制流：确定赋值（分支交集/循环后保守清除循环变量，未初始化报 `core.type.unbound_var`）；确定返回（每条可达路径 return，报 `core.type.missing_return`）；return/break/continue 之后不可达报 `core.type.unreachable`；`if/while` 条件必须 bool。
+  7. 诊断码采用 `core.type.*` / `core.alias.*` / `core.effect.*` 共 36 个，`SEMANTIC_RULE_CODES` 单一来源且测试强制全部出现在 `docs/CORE1_SPEC.md`。
+  8. 调整既有 S1 测试 `test_valid_script_is_never_executed`：因 S2 现在合法地拒绝未声明函数调用，改用“合法 `main` 中 `print(424242)` 静态检查通过且 stdout 不出现 424242”证明不执行用户代码（原测试意图不变）。
+- **验证**：红测 `cc9ebef` 在 S1 基线 `2244147` 临时树复现红（43 failures/1 error，`/tmp/keel_m9_s2_red.log`）；实现后 `tests.test_m9_core_types` 5/5（9 个 S2 合法语料 + S1 10 合法语料全通过；43 个非法语料逐条中文诊断）与 `tests.test_m9_core_spec` 6/6 通过；全量回归见 `/tmp/keel_m9_s2_full.log`。
+- **代价/边界**：v0 不隐式转换、空列表需非空初始化、不支持嵌套数组/dict/str、函数数组返回必须新建（不做跨函数别名共享）；这些是刻意收窄，M10 数据扩展再补；S3/S4 必须遵守同一语义（int64 溢出/除零/越界在运行时确定错误）。

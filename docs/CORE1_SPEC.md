@@ -9,7 +9,7 @@
 - 只支持静态可分析、语义确定的写法；不支持动态特性。
 - 核心内是纯函数 + 显式局部状态；外部效应只允许规范声明的 `extern`/内置边界。
 - `int` 对应 int64（溢出检查）、`float` 对应 IEEE 754 float64、`bool` 为 true/false；`list[T]` 是 T 为标量的同构一维连续数组。
-- `keel core check` 只做静态 AST 检查，绝不执行用户代码、不写缓存/工作区。
+- `keel core check` 只做静态 AST 语法+语义检查，绝不执行用户代码、不写缓存/工作区。
 - 校验失败返回非 0；诊断含 `code`、行/列、中文原因、改法提示（`hint`）。硬门禁失败不得进入编译/合并。
 
 ## 2. 允许的 Core-1 v0 写法
@@ -46,7 +46,7 @@
 
 ## 3. 禁止项目与诊断码
 
-`keel core check` 对以下情况给出结构化诊断（每个码在 `python/src/keel/corelang/syntax.py` 的 `SYNTAX_RULE_CODES` 中，文档必须与实现一致）：
+`keel core check` 对以下语法情况给出结构化诊断（每个码在 `python/src/keel/corelang/syntax.py` 的 `SYNTAX_RULE_CODES` 中，文档必须与实现一致）：
 
 | 规则码 | 含义 |
 |---|---|
@@ -83,14 +83,79 @@
 | `core.syntax.type_annotation` | 注解只允许 int/float/bool/list[...] |
 | `core.syntax.loop_control` | return/break/continue 必须在正确上下文 |
 
-## 4. 语义契约（M9-S2+ 实现）
+## 4. 语义契约（M9-S2 已实现）
 
-- **类型/形状**：函数参数/返回和数组元素类型必须确定且单一，拒绝隐式动态混装。
-- **可变性/别名**：参数数组按只读处理，函数内只能修改局部数组；禁止把共享可变数组逃逸到全局/外部；需要状态时显式传入并返回。
-- **纯函数与效应**：核心纯函数不得 I/O/时间/随机/系统调用；外部函数由 `extern` 白名单声明，效应显式。
-- **错误**：越界、除零、int64 溢出是确定的可观测错误（不当作未定义行为）；核心内不使用隐式异常/try。
-- **数值**：int64 溢出检查；float64 遵循 IEEE 754（含 NaN/±0 规则在 M9-S3 固定并测试）。
-- **优化边界**：只优化纯核心；extern 调用不得被内联/重排/消除。
+`keel core check` 先跑语法门禁，语法通过后立即跑以下静态语义检查；两者都只读 AST，不执行代码、不写缓存/工作区。
+
+### 4.1 类型与形状
+
+- 标量只有 `int`、`float`、`bool`；数组只有一维 `list[int/float/bool]`，不支持嵌套 list、空列表字面量（无法推断类型）。
+- 函数参数与返回值必须显式标注（缺失报 `core.type.missing_annotation`）；所有顶层函数名/参数名不能重定义内置名，不能重复定义同名函数/参数/同一变量的二次类型标注。
+- 变量类型固定：普通赋值推断首次类型，之后只能赋相同类型；不隐式 `int -> float` 赋值（需显式 `float(x)`）；条件表达式两分支必须同类型。
+- 算术：`+ - *` 同 int 得 int，涉及 float 得 float（仅数值 int/float 混合提升）；`/` 恒为 float；`//`、`%` 同 int 得 int、涉及 float 得 float。`bool`/`list` 不参与算术，须显式 `int()/float()` 转换。
+- 比较：`== !=` 支持同类型标量或 int/float 数值混比；`< <= > >=` 只支持 int/float（bool 仅 `== !=`）；`and/or/not` 与 `if/while/条件表达式` 条件必须是 `bool`。
+- 下标仅用于 `list`，下标必须是 `int`；`len()` 只接受 `list`；`for` 的 `range` 参数必须是 `int`；`int()/float()/bool()` 接受标量，`abs()` 只接受 int/float。
+- 函数调用：实参数量/类型必须与顶层函数签名完全一致；`range` 只能出现在 `for i in range(...)` 头，不能当普通表达式值。
+- `main()` 必须存在、零参数、返回 int/float/bool 标量。
+- 控制流静态确定：使用前必须已在所有路径初始化（未初始化报 `core.type.unbound_var`）；每条可达路径必须以 return 结束；return/break/continue 之后不可达；循环变量只在循环体内确定可用。
+
+### 4.2 别名/可变性
+
+- **参数数组只读**：函数参数 `list[T]` 在函数内不能写入元素（直接写报 `core.alias.param_write`）；需要输出时写新分配的局部数组或返回标量。
+- 局部数组（列表字面量初始化或新返回的数组）可写；局部数组可赋给局部别名并写（同属局部所有权）。
+- 把参数数组赋给局部变量形成只读别名，通过别名写入报 `core.alias.readonly_write`；跨分支赋值若某路径为只读别名，合并后按只读处理。
+- 禁止返回参数/只读别名数组（报 `core.alias.escape_return`）；函数返回 `list[T]` 时必须返回新分配的局部数组。
+- 全局共享可变状态不在 Core-1：语法层已禁止顶层变量与 `global/nonlocal`；数组参数一律只读，因此不把可变数组传入需要写权限的调用（v0 没有可变参数扩展）。
+
+### 4.3 纯度与效应
+
+- 顶层普通函数默认纯函数；允许的白名单内置：`len/int/float/bool/abs`（纯）与 `print`（有输出效应）。
+- `print` 只允许出现在 `main` 入口；纯函数内调用 `print` 报 `core.effect.pure_function`（`main` 调用的辅助函数也不能打印）。
+- 调用未声明函数、把局部变量当函数调用报 `core.effect.unknown_call`；函数名不能当值使用。
+- 核心内无 `try/except`、无隐式异常捕获；越界/除零/int64 溢出在运行时是确定的 Core-1 错误（由 S3/S4 实现并测试）。
+
+### 4.4 语义诊断码
+
+以下码位于 `python/src/keel/corelang/typecheck.py` 的 `SEMANTIC_RULE_CODES`，文档与实现由测试锁定一致：
+
+| 规则码 | 含义 |
+|---|---|
+| `core.type.missing_annotation` | 参数/返回值缺少类型标注 |
+| `core.type.unknown_type` | 不支持的 Core-1 类型标注 |
+| `core.type.duplicate_def` | 重复函数/参数/变量二次标注 |
+| `core.type.builtin_redefined` | 重定义/赋值内置名 |
+| `core.type.unbound_var` | 变量在使用前未初始化（或分支未全部初始化） |
+| `core.type.retype` | 变量类型改变 |
+| `core.type.assign_type` | 赋值/数组元素/复合赋值类型不匹配 |
+| `core.type.return_type` | 返回值类型与函数声明不匹配 |
+| `core.type.missing_return` | 存在未返回路径/缺少 return |
+| `core.type.unreachable` | return/break/continue 后有不可达代码 |
+| `core.type.arg_type` | 函数调用实参类型不匹配 |
+| `core.type.arity` | 函数/内置调用参数个数不匹配 |
+| `core.type.missing_initializer` | 局部变量类型标注未初始化 |
+| `core.type.mixed_list` | 列表字面量元素类型混装 |
+| `core.type.untyped_list` | 空列表字面量无法推断类型 |
+| `core.type.list_element` | 不支持嵌套 list 元素 |
+| `core.type.not_indexable` | 对非 list 使用下标 |
+| `core.type.index_type` | 下标不是 int |
+| `core.type.range_arg` | range 参数不是 int |
+| `core.type.builtin_arg` | 内置函数参数类型/值不合法 |
+| `core.type.builtin_call` | range 被当作普通表达式调用 |
+| `core.type.arith_types` | 算术运算类型不合法（含 bool/list） |
+| `core.type.unary_type` | 一元 +/- 操作数类型不合法 |
+| `core.type.bool_operand` | and/or/not 操作数不是 bool |
+| `core.type.compare_types` | 比较两侧类型不兼容/对 bool 排序 |
+| `core.type.condition_type` | if/while/条件表达式条件不是 bool |
+| `core.type.ifexp_types` | 条件表达式两分支类型不一致 |
+| `core.type.void_value` | 把 void（如 print）当值使用 |
+| `core.type.missing_main` | 缺少 main() 入口 |
+| `core.type.main_signature` | main 有参数或返回非标量 |
+| `core.type.function_value` | 函数名当值使用 |
+| `core.alias.param_write` | 写入只读函数参数数组（参数数组只读） |
+| `core.alias.readonly_write` | 通过只读别名写入参数数组 |
+| `core.alias.escape_return` | 返回参数/只读别名数组导致别名逃逸 |
+| `core.effect.pure_function` | 纯函数内调用 print 等外部效应 |
+| `core.effect.unknown_call` | 调用未声明函数/非函数局部变量 |
 
 ## 5. 示例
 
@@ -127,4 +192,4 @@ keel core check FILE [--json]
 ```
 
 - 诊断项字段：`code`、`line`、`col`（1 起始）、`reason`（中文）、`hint`（改法）。
-- `keel core check` 不执行用户代码、不写缓存、不修改工作区。
+- `keel core check` 执行语法门禁（S1）+ 类型/形状/别名/效应语义检查（S2），不执行用户代码、不写缓存、不修改工作区。

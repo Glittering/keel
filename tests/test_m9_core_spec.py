@@ -225,19 +225,19 @@ class CoreSpecTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="keel-m9-core-norun-") as tmp:
             root = Path(tmp)
-            marker = root / "must-not-exist"
             path = root / "side_effect.py"
             path.write_text(
                 "def main() -> int:\n"
-                "    must_never_run()\n"
+                "    print(424242)\n"
                 "    return 0\n",
                 encoding="utf-8",
             )
-            # Replace the body with a syntax-valid call whose name would fail if
-            # executed; check must only parse/validate the AST.
+            # Semantically valid main() with print: if check executed the file,
+            # 424242 would appear on stdout. Static check must only inspect AST.
             completed = run_keel(["core", "check", str(path)], cwd=root, timeout=30.0)
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-            self.assertFalse(marker.exists())
+            self.assertEqual(completed.stdout.strip(), f"Core-1 检查通过：{path}")
+            self.assertNotIn("424242", completed.stdout + completed.stderr)
             self.assertEqual(sorted(p.name for p in root.iterdir()), ["side_effect.py"])
 
     def test_illegal_corpus_rejected_with_structured_chinese_diagnostics(self):

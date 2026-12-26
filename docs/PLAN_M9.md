@@ -1,6 +1,6 @@
 # Keel M9 计划：Core-1 有限核心语言与原生编译纵向
 
-> 状态：**进行中（M9-S1 已完成，下一步 S2）**。执行纪律：**每步测试先行 → 确认红测 → 实现 → 全量回归 → 更新记录与真实基线/文档 → 本地提交**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步、不通过放宽阈值掩盖失败。
+> 状态：**进行中（M9-S1、S2 已完成，下一步 S3）**。执行纪律：**每步测试先行 → 确认红测 → 实现 → 全量回归 → 更新记录与真实基线/文档 → 本地提交**；除本文件第 5 节允许的强证据调整外，严格按计划推进，不扩范围、不跳步、不通过放宽阈值掩盖失败。
 >
 > 目标不是重写 Python，而是把 keel 从“继续猜哪些 Python 写法能编”切换到“**明确的小核心语言 + 通用编译器 + 边界运行时 + 机器门禁**”。
 
@@ -96,6 +96,8 @@ v0.18.0 已完成字节码热点特化、控制流/容器/字符串/批量 I/O�
 - **验收标准**：`tests/test_m9_core_spec.py` 全绿；所有非法语料有明确中文诊断；文档/校验器一致；全量回归通过；记录 D/F。
 
 ### S2 类型/形状/别名/效应语义校验（`corelang/typecheck.py`、`validate.py`、`cli.py`；`tests/test_m9_core_types.py`）
+
+- **状态**：✅ 已完成（2026-12-26；红测 `cc9ebef`，S1 基线红 43 failures/1 error，实现后 5/5 + S1 6/6 通过）。
 
 - **先写测试**：
   1. 函数签名/返回类型必须显式标注；参数/返回值类型不匹配、未知类型、`list` 元素类型混装、未初始化使用、重复定义、不可达/缺少 return 均拒绝并给位置+中文原因。
@@ -198,4 +200,5 @@ v0.18.0 已完成字节码热点特化、控制流/容器/字符串/批量 I/O�
 ## 8. 执行记录
 
 - 2026-12-26：M9 计划草案创建；确认后严格从 S1 开始，先写红测再实现。
+- 2026-12-26：**S2 完成**。红测提交 `cc9ebef`（`tests/test_m9_core_types.py` 5 条/43 非法子用例）；在 S1 基线 `2244147` 临时工作树复现红（43 failures/1 error，`/tmp/keel_m9_s2_red.log`）。实现 `corelang/typecheck.py`（静态类型/形状/别名/效应、控制流确定赋值与确定返回、不可达、main 校验；36 个 `core.*` 语义码）、`corelang/validate.py`（语法门禁→语义检查组合入口）、CLI 改用 `check_file`；`docs/CORE1_SPEC.md` 补全 §4 类型/别名/效应规则与语义码表。`tests.test_m9_core_types` 5/5 + `tests.test_m9_core_spec` 6/6 通过；未改版本（0.18.0）、未改产品门禁。记录 D059/F049。下一步：S3 类型化 IR + 参考解释器。
 - 2026-12-26：**S1 完成**。红测提交 `b073771`（`tests/test_m9_core_spec.py` 6 条）首跑全红；实现 `docs/CORE1_SPEC.md`（v0 契约 + 32 个诊断码表）、`python/src/keel/corelang/{__init__,syntax}.py`（纯 AST 静态校验、不执行用户代码/不写缓存）、CLI `keel core check FILE [--json]`（JSON schema `keel.m9.corecheck.v1`，退出码 0/1/2，中文 reason/hint）。`tests.test_m9_core_spec` 6/6 通过；`test_m8_release` + `test_m7_platform` 15 条通过（1 skip）；全量回归 `/tmp/keel_m9_s1_full.log`：378 tests 中 2 条既有计时用例受本机高负载（load ~6，node 119% CPU）抖动失败（`call_chain` e2e 1.9176x/1.2435x < 2.0x；`whole_process_hot_startup` 602.9ms ≥ 510.7ms）；冷却后定向重跑均通过（`/tmp/keel_m9_s1_rerun.log`、`/tmp/keel_m9_s1_callchain_rerun2.log`），未改任何阈值/产品门禁。未改版本（仍 0.18.0，S8 统一升 0.19.0）。记录 D058/F048。下一步：S2 类型/形状/别名/效应语义校验。

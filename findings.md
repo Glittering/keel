@@ -567,3 +567,15 @@
 - `keel core check` 的“不执行用户代码”用“合法脚本中调用未定义函数仍返回 0、目录不新增文件/缓存”验证；同时 JSON 输出必须为纯 stdout，避免污染机器读取。
 - 规则码表 `SYNTAX_RULE_CODES` 共 32 个，全部在 `docs/CORE1_SPEC.md` 表格中出现，测试锁定防漂移。
 - 实际产物：`docs/CORE1_SPEC.md`、`python/src/keel/corelang/__init__.py`、`python/src/keel/corelang/syntax.py`、`python/src/keel/cli.py`（`cmd_core_check` + `core check` 子命令）、`tests/test_m9_core_spec.py`（6 tests：10 valid / 39 invalid）。
+
+
+## F049：M9-S2 语义检查实现要点与边界
+
+- 类型检查必须在语法门禁通过后运行；语法错误时直接返回语法诊断，避免未声明/未知类型引发级联噪声。
+- 控制流采用 `Flow(env, fallthrough, returns)`：分支合并取环境交集并把任一路径为只读的数组标为只读；`for` 循环变量在循环后清除（range 可能为空）；`while/for` 保守视为可 fallthrough，因此循环后不使用循环变量、函数末尾缺少 return 都能被确定拒绝。
+- 只读别名需区分直接参数写入（`core.alias.param_write`）与通过别名写入（`core.alias.readonly_write`）：`VarInfo.readonly_reason` 记录 `param|alias`；赋值传播时把来自只读变量的新别名标为 `alias`，跨分支合并时若原因不同也降级为 `alias`。
+- 数组返回契约：允许返回新分配的局部数组（`escape_return` 只拒绝参数/只读别名），调用结果视为新局部数组可写；这样 S3/S4 可采用“入参只读借用、返回新数组转移所有权”的简单模型，不需要引用计数。
+- 严格类型取舍：变量赋值/函数实参/返回值/条件表达式分支要求完全同型（不隐式 int→float）；但算术与数值比较允许 int/float 混合提升（S1 合法语料 `numeric_literals` 的 `x + y` 需要），并固定 `/` 为 float、`//`/`%` 按操作数决定结果类型，供 S3 参考解释器与 S4 C 后端一致实现。
+- 副作用：`print` 只在 `main` 允许；S2 没有 extern 语法，后续 S6 边界再引入显式 extern 声明；纯函数内调用未声明函数/局部变量调用均拒绝。
+- 诊断码共 36 个 `SEMANTIC_RULE_CODES`，测试断言全部出现在 `docs/CORE1_SPEC.md`，防文档漂移。
+- 既有 S1 非执行测试需按新语义更新（未声明调用现在会失败），改用 `print(424242)` 标记输出未出现，保持“不执行用户代码”的验证强度。

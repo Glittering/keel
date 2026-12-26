@@ -13,12 +13,18 @@ from .syntax import (
     validate_file,
     validate_source,
 )
+from .typecheck import SEMANTIC_RULE_CODES, check_types
+from .validate import check_file, check_source
 
 __all__ = [
     "CORE_VERSION",
     "SYNTAX_RULE_CODES",
+    "SEMANTIC_RULE_CODES",
     "Diagnostic",
     "render_result",
     "validate_file",
     "validate_source",
+    "check_types",
+    "check_file",
+    "check_source",
 ]
