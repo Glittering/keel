@@ -355,8 +355,7 @@ class MigrationTests(_AgentBase):
         self.assertIn("30", ran.stdout)
 
     def _git_repo(self, source: str) -> tuple[Path, Path]:
-        repo = self.root / "repo"
-        repo.mkdir()
+        repo = Path(tempfile.mkdtemp(prefix="repo-", dir=self.root))
         script = self.write("hot.py", source, repo)
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
         subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)

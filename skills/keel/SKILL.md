@@ -190,3 +190,26 @@ keel run path/to/script.py --out .keel-out --aot .keel-aot     # 显式路径，
 - 提案不是白名单变换却希望自动合（只能走 PR 人审）；
 - `auto` 回退 PR、合并冲突或回滚冲突；
 - 想改公共 API、数据布局、并发代码、策略/权限，或需要越过默认沙箱/配额。
+
+
+## Core-1 生成与迁移（M9-S7）
+
+Keel 的 Core-1 是有限核心语言（标量/数组/record/enum/Result/Option/受限 match/循环与 `main` 输入输出边界），
+通过 `keel core check` 后会直接编译为本机机器码（`backend=core1-native`），不再走 Python 热点路径。
+
+- **Agent 门禁**：让 Agent 写 Core-1 时使用 `keel.corelang.agent_gate.render_prompt(...)`；Agent 只输出 Core-1 源文件，
+  必须先用 `keel core check <候选文件>` 校验（语法+语义+IR 可编译），非法候选不得进入编译/合并。
+  `validate_agent_output(source)` 返回结构化中文违规项/改法且不写工作区。
+- **旧 Python 热函数迁移原型**：
+
+  ```sh
+  keel core migrate path/to/script.py --function hot_fn --json    # 只打印候选，默认不改源文件
+  keel core migrate path/to/script.py --function hot_fn --out .keel-core1
+  keel core migrate path/to/script.py --function hot_fn --out .keel-core1 --json
+  keel core migrate path/to/script.py --function hot_fn --apply   # 需 git 干净；写回前校验 + 备份/差异 + 原子替换
+  ```
+
+  只支持可证明的纯计算子集（标量循环、数组循环、条件聚合、纯递归、固定字段 record 构造/字段聚合）；
+  dict/set、字符串、闭包/嵌套函数、try 异常、生成器、默认参数、属性方法调用等会逐条给出中文原因，不伪造成功。
+- **optimize 引导**：`keel optimize` 的提示词与报告会附带 Core-1 迁移摘要、`keel core check` 校验命令和
+  `keel core migrate` 目标；原有 `keel.m6.ai.v1` 候选包与证据门禁不变。

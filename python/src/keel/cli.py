@@ -92,6 +92,39 @@ def cmd_core_check(args: argparse.Namespace) -> int:
     return 0 if not diagnostics else 1
 
 
+def cmd_core_migrate(args: argparse.Namespace) -> int:
+    from .corelang.migrate import run_migrate_file
+
+    path = Path(args.file)
+    if not path.is_file():
+        print(f"keel core migrate: 文件不存在: {path}", file=sys.stderr)
+        return 2
+    payload = run_migrate_file(
+        path,
+        args.function,
+        out_dir=getattr(args, "out", None),
+        apply=bool(getattr(args, "apply", False)),
+    )
+    if args.json:
+        json.dump(payload, sys.stdout, ensure_ascii=False, indent=2)
+        sys.stdout.write("\n")
+        return 0 if payload.get("ok") else 1
+    if payload.get("ok"):
+        if payload.get("output"):
+            print(f"已写出 Core-1 候选：{payload['output']}")
+        if payload.get("applied"):
+            print(f"已写回源文件；备份：{payload.get('backup')}；差异：{payload.get('diff_path')}")
+        print(payload.get("candidate") or "")
+        return 0
+    print(f"keel core migrate: 无法迁移 `{args.function}`（{path.name}）", file=sys.stderr)
+    for item in payload.get("unsupported") or []:
+        line = item.get("line", 1)
+        print(f"  - 第 {line} 行：{item.get('reason')} 建议：{item.get('hint')}", file=sys.stderr)
+    for reason in payload.get("reasons") or []:
+        print(f"  - {reason}", file=sys.stderr)
+    return 1
+
+
 def _policy_from_args(args: argparse.Namespace):
     from .policy import Policy
 
@@ -572,6 +605,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="emit JSON report (keel.m9.corecheck.v1)"
     )
     p_core_check.set_defaults(func=cmd_core_check)
+    p_core_migrate = core_sub.add_parser(
+        "migrate",
+        help="translate one typed Python pure function to a Core-1 candidate",
+    )
+    p_core_migrate.add_argument("file", help="original Python file")
+    p_core_migrate.add_argument("--function", required=True, help="top-level pure function name")
+    p_core_migrate.add_argument("--json", action="store_true", help="emit JSON report (keel.m9.coremigrate.v1)")
+    p_core_migrate.add_argument("--out", default=None, help="directory for the generated Core-1 candidate")
+    p_core_migrate.add_argument(
+        "--apply",
+        action="store_true",
+        help="write the candidate back to the source after git-clean/proposal checks (with backup + diff)",
+    )
+    p_core_migrate.set_defaults(func=cmd_core_migrate)
 
     p_run = sub.add_parser(
         "run",

@@ -228,6 +228,8 @@ def _round_prompt(
     else:
         body = ""
     previous = _previous_best_summary(best)
+    from .corelang.agent_gate import PROMPT_SUMMARY
+
     lines = [
         f"# Keel 多轮优化任务（第 {round_no} / {rounds} 轮）",
         "",
@@ -245,6 +247,10 @@ def _round_prompt(
         "---",
         "",
         body,
+        "",
+        "---",
+        "",
+        PROMPT_SUMMARY,
         "",
     ]
     return "\n".join(lines)
@@ -311,6 +317,9 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
             lines.append(f"- 回滚：`{rollback.get('command')}`")
     if report.get("next_step"):
         lines.append(f"- {report.get('next_step')}")
+    core1 = report.get("core1") if isinstance(report.get("core1"), Mapping) else None
+    if core1:
+        lines.append(f"- Core-1 迁移：`{core1.get('migrate_command')}`；校验：`{core1.get('check_command')}`")
     lines.append("")
     adopted = report.get("adopted") or []
     if adopted:
@@ -568,6 +577,9 @@ def run_optimize(
     report["prompt"] = str(prompt_path)
     report["plan"] = str(plan_path)
     report["out_dir"] = str(out_root)
+    from .corelang.agent_gate import optimize_guidance
+
+    report["core1"] = optimize_guidance(script_rel)
 
     if agent_resolution.get("source") == "explicit" and agent_resolution.get("issue"):
         report["status"] = "rejected"
@@ -614,12 +626,15 @@ def run_optimize(
             # No bytecode hotspot (e.g. numpy numeric script): still emit a
             # prompt-only plan; agent proposals are handled through M5 fixer.
             report["hotspot"] = None
+            from .corelang.agent_gate import PROMPT_SUMMARY
+
             fallback_prompt = fixer.render_prompt(
                 record,
                 script=script_rel,
                 report_path=report_path,
                 workspace=workspace,
             )
+            fallback_prompt = fallback_prompt.rstrip() + "\n\n---\n\n" + PROMPT_SUMMARY + "\n"
             prompt_path.write_text(fallback_prompt, encoding="utf-8")
             _write_json(
                 plan_path,
