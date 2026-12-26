@@ -43,9 +43,9 @@ class TestPolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             Policy(top_n=0)
         with self.assertRaises(ValueError):
-            Policy(network="allow")
+            Policy(network="maybe")
         with self.assertRaises(ValueError):
-            Policy(workspace="rw")
+            Policy(workspace="rx")
         with self.assertRaises(ValueError):
             Policy().with_quota(wall_ms=-5)
 
