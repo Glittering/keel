@@ -294,6 +294,344 @@ def _discover_aot_dir(workspace: Path, entry_abs: Path) -> Path | None:
     return None
 
 
+def _core1_compile_error_record(
+    *,
+    entry_arg: str,
+    code_hash: str,
+    workspace: Path,
+    policy: Policy,
+    error: Exception,
+    message: str,
+    elapsed_ms: float,
+    c_source: str = "",
+    c_path: str = "",
+) -> dict[str, Any]:
+    return {
+        "run_id": _record.new_run_id(),
+        "created_at": _record.utc_now_iso(),
+        "entry": entry_arg,
+        "code_hash": code_hash,
+        "policy_version": policy.version,
+        "workspace": str(workspace),
+        "backend": _record.backend_info(),
+        "execution_backend": "core1-native",
+        "core_version": 1,
+        "sandbox": {
+            "strength": "none",
+            "kind": "unbuilt",
+            "network": policy.network,
+            "workspace": policy.workspace,
+        },
+        "quota": {
+            "wall_ms": policy.wall_ms,
+            "cpu_ms": policy.cpu_ms,
+            "mem_mb": policy.mem_mb,
+        },
+        "quota_used": {"wall_ms": round(elapsed_ms, 2), "cpu_ms": 0.0, "peak_mem_mb": 0.0},
+        "exit": {
+            "code": 1,
+            "signal": None,
+            "timeout": False,
+            "cpu_limit": False,
+            "memory_limit": False,
+            "reason": "compile_error",
+        },
+        "status": "compile_error",
+        "profile": None,
+        "hotspot_source": "core1-native",
+        "trace_digest": None,
+        "exception": {
+            "type": type(error).__name__,
+            "message": message,
+            "traceback": str(getattr(error, "stderr", "") or ""),
+        },
+        "artifacts": [],
+        "warnings": [],
+        "core_check": {"schema": "keel.m9.corecheck.v1", "ok": True, "diagnostics": []},
+        "core1": {
+            "backend": "core1-native",
+            "core_version": 1,
+            "source_hash": code_hash,
+            "cache": {"hit": False, "key": None, "reason": None},
+            "compile": {
+                "status": "error",
+                "ms": round(elapsed_ms, 3),
+                "error": message,
+                "reason": message,
+                "c_path": c_path,
+            },
+            "compiler": {},
+            "run": {"value": None, "error_code": "core.compile_error"},
+        },
+        "optimization": {
+            "status": "compile_error",
+            "backend": "core1-native",
+            "reason": message,
+        },
+    }
+
+
+def _run_core1_script(
+    entry_arg: str,
+    entry_abs: Path,
+    source: str,
+    *,
+    policy: Policy,
+    out_dir: str | Path | None,
+    force_profile: bool,
+    quiet: bool,
+    profile_startup_flag: bool,
+) -> RunResult:
+    del force_profile, profile_startup_flag
+    from .corelang.native import NativeCompileError, _decode_result, _parse_error_code
+    from .corelang.native_cache import compile_native_cached
+
+    workspace = Path.cwd().resolve()
+    code_hash = _record.sha256_file(entry_abs)
+    out_path = Path(out_dir) if out_dir is not None else _record.default_out_dir()
+    out_path.mkdir(parents=True, exist_ok=True)
+    report_path = out_path / "report.md"
+    records_path = out_path / "runs.jsonl"
+    profile_dest = out_path / "profile.json"
+    if profile_dest.exists():
+        profile_dest.unlink()
+    traces_dest = out_path / "bytecode_traces.json"
+    if traces_dest.exists():
+        traces_dest.unlink()
+
+    t_compile0 = time.monotonic()
+    try:
+        cached = compile_native_cached(source, filename=entry_arg, workspace=workspace)
+    except NativeCompileError as exc:
+        elapsed_ms = (time.monotonic() - t_compile0) * 1000.0
+        rec = _core1_compile_error_record(
+            entry_arg=entry_arg,
+            code_hash=code_hash,
+            workspace=workspace,
+            policy=policy,
+            error=exc,
+            message=exc.message,
+            elapsed_ms=elapsed_ms,
+            c_source=getattr(exc, "c_source", ""),
+            c_path=getattr(exc, "c_path", ""),
+        )
+        artifacts = [str(report_path)]
+        if getattr(exc, "c_path", ""):
+            artifacts.append(str(exc.c_path))
+        rec["artifacts"] = artifacts
+        markdown = render_markdown(rec)
+        report_path.write_text(markdown, encoding="utf-8")
+        _record.append_jsonl(records_path, rec)
+        summary = render_summary(rec, report_path=report_path, record_path=records_path)
+        verbose_summary = render_summary(
+            rec, report_path=report_path, record_path=records_path, verbose=True
+        )
+        return RunResult(
+            record=rec,
+            exit_code=1,
+            report_markdown=markdown,
+            summary=summary,
+            verbose_summary=verbose_summary,
+        )
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="keel-core1-run-")).resolve()
+    value: Any = None
+    error_code: str | None = None
+    stderr_text = ""
+    reason: str | None = None
+    returncode = 0
+    try:
+        result_path = tmp_dir / "result.txt"
+        stderr_path = tmp_dir / "stderr.txt"
+        t_sandbox0 = time.monotonic()
+        sandbox_plan = build_sandbox(
+            [str(cached.exe_path)], workspace=workspace, writable_dir=tmp_dir
+        )
+        sandbox_build_ms = (time.monotonic() - t_sandbox0) * 1000.0
+        env = os.environ.copy()
+        env["KEEL_CORE1_RESULT_FILE"] = str(result_path)
+        env["TMPDIR"] = str(tmp_dir)
+        env["TEMP"] = str(tmp_dir)
+        env["TMP"] = str(tmp_dir)
+        cpu_soft_seconds = max(1, math.ceil(policy.cpu_ms / 1000.0))
+        started = time.monotonic()
+        stderr_fh = open(stderr_path, "wb")
+        try:
+            proc = subprocess.Popen(
+                list(sandbox_plan.argv),
+                cwd=str(workspace),
+                env=env,
+                start_new_session=True,
+                preexec_fn=_make_cpu_limit(cpu_soft_seconds),
+                stdout=subprocess.DEVNULL if quiet else None,
+                stderr=subprocess.DEVNULL if quiet else stderr_fh,
+            )
+            try:
+                returncode, rusage, reason, sampled_peak_mb = _wait_with_limits(
+                    proc, policy, started
+                )
+            except BaseException:
+                _kill_group(proc.pid)
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                raise
+        finally:
+            stderr_fh.close()
+        wall_ms = (time.monotonic() - started) * 1000.0
+        if stderr_path.is_file():
+            try:
+                stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                stderr_text = ""
+        error_code = _parse_error_code(stderr_text)
+        if returncode == 0 and reason is None and error_code is None and result_path.is_file():
+            try:
+                raw = result_path.read_text(encoding="utf-8", errors="replace")
+                if raw.strip() != "":
+                    value = _decode_result(raw, cached.ret_type)
+            except (OSError, ValueError):
+                value = None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    compile_ms = cached.compile_ms
+
+    cpu_ms = (rusage.ru_utime + rusage.ru_stime) * 1000.0
+    if reason == "cpu_limit" and cpu_ms < policy.cpu_ms:
+        cpu_ms = float(policy.cpu_ms)
+    term_sig = _terminated_by_signal(returncode)
+    if reason is None and term_sig == int(signal.SIGXCPU):
+        reason = "cpu_limit"
+    elif reason is None and term_sig == int(signal.SIGKILL) and cpu_ms >= policy.cpu_ms:
+        reason = "cpu_limit"
+
+    exit_info = _exit_info(returncode)
+    status = exit_info.pop("_status")
+    if error_code is not None:
+        exit_info["error_code"] = error_code
+    if reason == "cpu_limit":
+        exit_info["signal"] = int(signal.SIGXCPU)
+        exit_info["code"] = 128 + int(signal.SIGXCPU)
+        status = "cpu_limit"
+    if reason is not None:
+        exit_info["reason"] = reason
+        exit_info["timeout"] = reason == "timeout"
+        exit_info["cpu_limit"] = reason == "cpu_limit"
+        exit_info["memory_limit"] = reason == "memory_limit"
+        status = reason
+
+    exception = None
+    if error_code is not None:
+        exception = {
+            "type": "CoreRuntimeError",
+            "message": error_code,
+            "traceback": stderr_text.strip(),
+        }
+    elif returncode != 0 and reason is None:
+        detail = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else f"退出码 {returncode}"
+        exception = {
+            "type": "CoreExitError",
+            "message": detail,
+            "traceback": stderr_text.strip(),
+        }
+
+    if not quiet and stderr_text:
+        try:
+            sys.stderr.write(stderr_text)
+            sys.stderr.flush()
+        except OSError:
+            pass
+
+    peak_mem_mb = max(_rusage_peak_mem_mb(rusage), sampled_peak_mb)
+
+    rec: dict[str, Any] = {
+        "run_id": _record.new_run_id(),
+        "created_at": _record.utc_now_iso(),
+        "entry": entry_arg,
+        "code_hash": code_hash,
+        "policy_version": policy.version,
+        "workspace": str(workspace),
+        "backend": _record.backend_info(),
+        "execution_backend": "core1-native",
+        "core_version": 1,
+        "sandbox": {
+            "strength": sandbox_plan.strength,
+            "kind": sandbox_plan.kind,
+            "network": policy.network,
+            "workspace": policy.workspace,
+        },
+        "quota": {
+            "wall_ms": policy.wall_ms,
+            "cpu_ms": policy.cpu_ms,
+            "mem_mb": policy.mem_mb,
+        },
+        "quota_used": {
+            "wall_ms": round(wall_ms, 2),
+            "cpu_ms": round(cpu_ms, 2),
+            "peak_mem_mb": round(peak_mem_mb, 2),
+        },
+        "exit": exit_info,
+        "status": status,
+        "profile": None,
+        "hotspot_source": "core1-native",
+        "trace_digest": None,
+        "exception": exception,
+        "artifacts": [str(report_path)],
+        "warnings": [sandbox_plan.warn] if sandbox_plan.warn else [],
+        "core_check": {"schema": "keel.m9.corecheck.v1", "ok": True, "diagnostics": []},
+        "core1": {
+            "backend": "core1-native",
+            "core_version": 1,
+            "source_hash": code_hash,
+            "cache": cached.cache_info,
+            "compile": cached.compile_info,
+            "compiler": cached.compiler,
+            "flags": list(cached.compile_flags),
+            "sandbox": {
+                "strength": sandbox_plan.strength,
+                "kind": sandbox_plan.kind,
+                "build_ms": round(sandbox_build_ms, 3),
+            },
+            "run": {
+                "value": value,
+                "error_code": error_code,
+                "ret_type": cached.ret_type,
+                "stderr": stderr_text.strip(),
+            },
+        },
+        "optimization": {
+            "status": cached.status,
+            "backend": "core1-native",
+            "cache": cached.cache_info,
+            "compile": cached.compile_info,
+            "compiler": cached.compiler,
+        },
+        "advice": {
+            "schema": _advice.SCHEMA,
+            "available": False,
+            "accelerated": [],
+            "not_accelerated": [],
+        },
+    }
+    rec["compile_ms"] = round(compile_ms, 3)
+
+    markdown = render_markdown(rec)
+    report_path.write_text(markdown, encoding="utf-8")
+    _record.append_jsonl(records_path, rec)
+    summary = render_summary(rec, report_path=report_path, record_path=records_path)
+    verbose_summary = render_summary(
+        rec, report_path=report_path, record_path=records_path, verbose=True
+    )
+    return RunResult(
+        record=rec,
+        exit_code=exit_info["code"],
+        report_markdown=markdown,
+        summary=summary,
+        verbose_summary=verbose_summary,
+    )
+
+
 def run_script(
     entry: str | Path,
     *,
@@ -316,6 +654,22 @@ def run_script(
     profile_startup_flag = bool(profile_startup) or (
         os.environ.get("KEEL_PROFILE_STARTUP") == "1"
     )
+    from .corelang.detect import detect_file
+
+    detection = detect_file(entry_abs)
+    core_check = detection.to_dict()
+    if detection.ok and detection.source is not None:
+        return _run_core1_script(
+            entry_arg,
+            entry_abs,
+            detection.source,
+            policy=policy,
+            out_dir=out_dir,
+            force_profile=force_profile,
+            quiet=quiet,
+            profile_startup_flag=profile_startup_flag,
+        )
+
     code_hash = _record.sha256_file(entry_abs)
     cache_dir = optflow.cache_dir_for(workspace)
     hardware, platform_info = optflow.environment()
@@ -514,6 +868,7 @@ def run_script(
         "policy_version": policy.version,
         "workspace": str(workspace),
         "backend": _record.backend_info(),
+        "core_check": core_check,
         "sandbox": {
             "strength": sandbox_plan.strength,
             "kind": sandbox_plan.kind,

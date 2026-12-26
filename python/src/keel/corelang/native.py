@@ -61,7 +61,7 @@ class NativeRunResult:
 
 def _locate_compiler(cc: Optional[str]) -> Optional[str]:
     if cc is None:
-        env_cc = os.environ.get("CC")
+        env_cc = os.environ.get("KEEL_CC") or os.environ.get("CC")
         candidates = [env_cc] if env_cc else ["clang", "cc", "gcc"]
         for cand in candidates:
             if not cand:

@@ -62,6 +62,212 @@ def _cache_label(value: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
+# M9-S5 Core-1 native report helpers
+# ---------------------------------------------------------------------------
+
+
+def _is_core1(record: dict[str, Any]) -> bool:
+    return record.get("execution_backend") == "core1-native" or isinstance(
+        record.get("core1"), dict
+    )
+
+
+def _core1_state_label(record: dict[str, Any]) -> str:
+    core1 = record.get("core1") if isinstance(record.get("core1"), dict) else {}
+    cache = core1.get("cache") if isinstance(core1.get("cache"), dict) else {}
+    compile_info = core1.get("compile") if isinstance(core1.get("compile"), dict) else {}
+    status = compile_info.get("status")
+    if status == "error":
+        return "编译失败"
+    if cache.get("hit") or status == "cache_hit":
+        return "已缓存"
+    if status == "rebuilt":
+        return "已重建"
+    return "已编译"
+
+
+def _core1_markdown(record: dict[str, Any]) -> str:
+    sandbox = record.get("sandbox") or {}
+    exit_info = record.get("exit") or {}
+    used = record.get("quota_used") or {}
+    quota = record.get("quota") or {}
+    core1 = record.get("core1") if isinstance(record.get("core1"), dict) else {}
+    cache = core1.get("cache") if isinstance(core1.get("cache"), dict) else {}
+    compile_info = (
+        core1.get("compile") if isinstance(core1.get("compile"), dict) else {}
+    )
+    compiler = core1.get("compiler") if isinstance(core1.get("compiler"), dict) else {}
+    run_info = core1.get("run") if isinstance(core1.get("run"), dict) else {}
+
+    lines: list[str] = [
+        "# Keel Run Report",
+        "",
+        f"- **Run**: `{record.get('run_id')}`",
+        f"- **Created**: `{record.get('created_at')}`",
+        f"- **Status**: `{record.get('status')}`",
+        f"- **Entry**: `{record.get('entry')}`",
+        f"- **Code hash**: `{record.get('code_hash')}`",
+        "- **Backend**: `core1-native`",
+        "- **core_version**: `1`",
+        (
+            f"- **Exit**: code `{exit_info.get('code')}`, "
+            f"signal `{exit_info.get('signal')}`, "
+            f"timeout `{_bool(exit_info.get('timeout'))}`, "
+            f"cpu_limit `{_bool(exit_info.get('cpu_limit'))}`, "
+            f"memory_limit `{_bool(exit_info.get('memory_limit'))}`"
+            + (
+                f", reason `{exit_info.get('reason')}`"
+                if exit_info.get("reason")
+                else ""
+            )
+        ),
+        (
+            f"- **Sandbox**: strength `{sandbox.get('strength')}` "
+            f"(`{sandbox.get('kind')}`); network `{sandbox.get('network')}`; "
+            f"workspace `{sandbox.get('workspace')}`"
+        ),
+        (
+            f"- **Quota**: wall `{quota.get('wall_ms')}` ms, "
+            f"cpu `{quota.get('cpu_ms')}` ms, mem `{quota.get('mem_mb')}` MB"
+        ),
+        (
+            f"- **Used**: wall `{used.get('wall_ms')}` ms, "
+            f"cpu `{used.get('cpu_ms')}` ms, "
+            f"peak rss `{used.get('peak_mem_mb')}` MB"
+        ),
+        "",
+        "## Core-1 原生",
+        "",
+        f"- **Backend**: `core1-native`",
+        f"- **core_version**: `1`",
+        f"- **编译/缓存**: {_core1_state_label(record)}"
+        + (
+            f"（编译 {_fmt_num(compile_info.get('ms'), 1)} ms）"
+            if compile_info.get("status") != "cache_hit"
+            else "（命中缓存，无需重新编译）"
+        ),
+        (
+            f"- **Cache**: hit `{_bool(cache.get('hit'))}`, "
+            f"key `{cache.get('key')}`, path `{cache.get('path')}`"
+        ),
+    ]
+    if cache.get("reason") or compile_info.get("reason"):
+        lines.append(
+            f"- **缓存说明**: {compile_info.get('reason') or cache.get('reason')}"
+        )
+    if compile_info.get("error"):
+        lines.extend(
+            [
+                f"- **编译错误**: {compile_info.get('error')}",
+            ]
+        )
+        if compile_info.get("c_path"):
+            lines.append(f"- **C 源码**: `{compile_info.get('c_path')}`")
+    if compiler:
+        lines.append(
+            f"- **Compiler**: `{compiler.get('path', '')}` "
+            f"（{compiler.get('version') or 'version unknown'}）"
+        )
+    if run_info:
+        lines.append(
+            f"- **执行结果**: value `{run_info.get('value')}`, "
+            f"error_code `{run_info.get('error_code')}`, "
+            f"ret_type `{run_info.get('ret_type')}`"
+        )
+        if run_info.get("stderr"):
+            lines.extend(["", "```text", str(run_info.get("stderr")).rstrip(), "```"])
+    exception = record.get("exception")
+    if exception:
+        lines.extend(
+            [
+                "",
+                "## Exception",
+                "",
+                f"`{exception.get('type')}: {exception.get('message')}`",
+            ]
+        )
+        tb = str(exception.get("traceback") or "").rstrip()
+        if tb:
+            lines.extend(["", "```text", tb, "```"])
+    warnings = record.get("warnings") or []
+    if warnings:
+        lines.extend(["", "## Warnings", ""])
+        lines.extend(f"- {warning}" for warning in warnings)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _core1_summary_lines(
+    record: dict[str, Any], *, report_path: Path, record_path: Path, verbose: bool, build: bool
+) -> list[str]:
+    exit_info = record.get("exit") or {}
+    reason = f" ({exit_info.get('reason')})" if exit_info.get("reason") else ""
+    command = "keel build" if build else "keel run"
+    lines = [
+        (
+            f"{command} {record.get('run_id')} — status {record.get('status')}, "
+            f"exit {exit_info.get('code')}{reason}"
+        )
+    ]
+    core1 = record.get("core1") if isinstance(record.get("core1"), dict) else {}
+    cache = core1.get("cache") if isinstance(core1.get("cache"), dict) else {}
+    compile_info = (
+        core1.get("compile") if isinstance(core1.get("compile"), dict) else {}
+    )
+    compiler = core1.get("compiler") if isinstance(core1.get("compiler"), dict) else {}
+    run_info = core1.get("run") if isinstance(core1.get("run"), dict) else {}
+    label = _core1_state_label(record)
+    if label == "编译失败":
+        lines.append("Core-1 原生：编译失败")
+        err = compile_info.get("error") or compile_info.get("reason") or (
+            record.get("exception") or {}
+        ).get("message")
+        if err:
+            lines.append(f"原因：{err}")
+    else:
+        if label == "已缓存":
+            lines.append("Core-1 原生：已缓存（命中缓存，无需重新编译）")
+        else:
+            ms = _fmt_num(compile_info.get("ms"), 1)
+            if label == "已重建":
+                lines.append(f"Core-1 原生：已重建（编译 {ms} ms，{compile_info.get('reason') or '缓存已重建'}）")
+            else:
+                lines.append(f"Core-1 原生：已编译（编译 {ms} ms）")
+        if verbose:
+            lines.append(
+                f"  cache: hit {_bool(cache.get('hit'))}, key {cache.get('key')}, "
+                f"path {cache.get('path')}"
+            )
+            if compiler:
+                lines.append(
+                    f"  compiler: {compiler.get('path')} "
+                    f"({compiler.get('version') or 'version unknown'})"
+                )
+            sandbox = record.get("sandbox") or {}
+            used = record.get("quota_used") or {}
+            lines.append(
+                f"  sandbox: {sandbox.get('strength')} ({sandbox.get('kind')}; "
+                f"network {sandbox.get('network')}, workspace {sandbox.get('workspace')})"
+            )
+            lines.append(
+                f"  quota used: wall {used.get('wall_ms')} ms, cpu {used.get('cpu_ms')} ms, "
+                f"peak rss {used.get('peak_mem_mb')} MB"
+            )
+            lines.append(
+                f"  run: value {run_info.get('value')}, "
+                f"error_code {run_info.get('error_code')}, "
+                f"ret_type {run_info.get('ret_type')}"
+            )
+    exception = record.get("exception")
+    if exception and record.get("status") != "compile_error":
+        lines.append(f"异常：{exception.get('type')}: {exception.get('message')}")
+    lines.append(f"报告：{report_path}")
+    if build:
+        lines.append(f"记录：{record_path}")
+    return lines
+
+
+# ---------------------------------------------------------------------------
 # M5 advice sections
 # ---------------------------------------------------------------------------
 
@@ -224,6 +430,8 @@ def _optimization_lines(record: dict[str, Any]) -> list[str]:
 
 
 def render_markdown(record: dict[str, Any]) -> str:
+    if _is_core1(record):
+        return _core1_markdown(record)
     sandbox = record.get("sandbox") or {}
     exit_info = record.get("exit") or {}
     used = record.get("quota_used") or {}
@@ -303,6 +511,25 @@ def render_markdown(record: dict[str, Any]) -> str:
         )
 
     lines.extend(_optimization_lines(record))
+
+    core_check = record.get("core_check")
+    if isinstance(core_check, dict) and not core_check.get("ok"):
+        lines.extend(
+            [
+                "",
+                "## Core-1 检查",
+                "",
+                "- 结果：未通过（走现有 Python 字节码热点路径，未按 Core-1 原生执行）",
+            ]
+        )
+        diags = core_check.get("diagnostics") or []
+        if diags and isinstance(diags[0], dict):
+            first = diags[0]
+            lines.append(
+                f"- 原因：`{first.get('code')}` — {first.get('reason')}"
+            )
+            if first.get("hint"):
+                lines.append(f"- 修复提示：{first.get('hint')}")
 
     exception = record.get("exception")
     if exception:
@@ -419,6 +646,16 @@ def render_summary(
     record_path: Path,
     verbose: bool = False,
 ) -> str:
+    if _is_core1(record):
+        return "\n".join(
+            _core1_summary_lines(
+                record,
+                report_path=report_path,
+                record_path=record_path,
+                verbose=verbose,
+                build=False,
+            )
+        )
     exit_info = record.get("exit") or {}
     reason = f" ({exit_info.get('reason')})" if exit_info.get("reason") else ""
     first = (
@@ -458,6 +695,16 @@ def render_build_summary(
     record: dict[str, Any], *, report_path: Path, record_path: Path
 ) -> str:
     """`keel build` terminal report: 已加速 / 没加速, concise."""
+    if _is_core1(record):
+        return "\n".join(
+            _core1_summary_lines(
+                record,
+                report_path=report_path,
+                record_path=record_path,
+                verbose=False,
+                build=True,
+            )
+        )
     exit_info = record.get("exit") or {}
     reason = f" ({exit_info.get('reason')})" if exit_info.get("reason") else ""
     lines = [

@@ -91,6 +91,30 @@ def _check_compiler() -> dict[str, Any]:
     )
 
 
+def _check_core1_compiler() -> dict[str, Any]:
+    from .corelang.native_cache import compiler_info
+
+    info = compiler_info()
+    if info:
+        version = info.get("version") or "version unknown"
+        return _check(
+            "core1_compiler",
+            True,
+            f"{info['path']} ({version})",
+            extra={"path": info["path"], "version": info.get("version") or ""},
+        )
+    return _check(
+        "core1_compiler",
+        False,
+        "not found (Core-1 原生后端需要 clang/cc/gcc)",
+        hint=(
+            "Core-1 原生后端找不到 C 编译器：macOS 请运行 `xcode-select --install`；"
+            "Linux 请安装 clang 或 gcc；也可以设置 KEEL_CC 或 CC 指向编译器。"
+        ),
+        critical=False,
+    )
+
+
 def _check_cache_dir(workspace: Path) -> dict[str, Any]:
     from . import optflow
 
@@ -255,6 +279,7 @@ def run_doctor(
         _check_python(),
         _check_platform(),
         _check_compiler(),
+        _check_core1_compiler(),
         _check_cache_dir(ws),
         _check_sandbox(ws),
         _check_aot(aot_dir),
