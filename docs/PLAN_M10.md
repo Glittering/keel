@@ -1,6 +1,6 @@
 # Keel M10 计划：普通 Python 项目可用性与真实开源项目验证
 
-> 状态：**执行中（S1 审批通过，开始测试先行；S2 待 S1 验收后开始）**。
+> 状态：**S1 已实现并完成定向/全量回归；S2 待 S1 CI 六矩阵验收后开始**。
 > 目标：解决 v0.19.0 “只能做离线纯计算，爬虫/Web 服务等真实 Python 项目跑不起来”的直接缺口；保持默认安全策略不变，任何权限提升必须显式开启并记录在报告/记录中。
 
 ## 背景
@@ -43,6 +43,12 @@ v0.19.0 的普通 Python 路径已经支持 import 与第三方库，但 `keel r
 - 全量回归通过（允许既有高负载计时用例冷却复跑，不改阈值）。
 - 文档同步：README 权限说明、ARCHITECTURE、DECISIONS D066、findings F056、progress/task_plan/PLAN_M10。
 - 提交推送，CI 六矩阵 success。
+
+### S1 执行记录
+
+- 红测提交 `013dec7`：`tests/test_m10_permissions.py`（12 tests）实现前失败 4 failures + 7 errors；`tests/test_policy_sandbox.py` 将旧 `allow/rw` 拒绝断言改为非法值 `maybe/rx`。
+- 实现：`policy.py`（`long_running`、allow/rw、`with_permissions`、`to_dict` 不限额写 0）、`sandbox.py`（macOS/Linux 权限透传，默认不变）、`cli.py`（`--network/--workspace/--long-running`）、`runner.py`（不限配额跳过检查与 RLIMIT_CPU）、`report.py`（权限/长驻提示）。
+- 验证：M10+policy/sandbox 24/24；相关回归 40 tests OK skipped=1；全量 459 tests 中仅既有高负载计时用例 `test_whole_process_hot_startup_is_15_percent_below_v015_baseline` 失败（whole-process hot median 467.1ms >= 449.5ms，整轮 590s 高负载），冷却后定向复跑通过（skipped=2，未改阈值与用例）。
 
 ## S2：挑一个重要的 Python 开源项目做真实优化验证（S1 验收后开始）
 

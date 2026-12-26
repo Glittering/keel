@@ -396,3 +396,11 @@
 - 实现：`bench/core/corpus`（26 合法 + 47 非法 + manifest）、`bench/core/cases|c_ref|py_ref` + `bench_manifest.json` + `baseline.json`、`bench/core/run_core_bench.py`、`bench/core/ci_core1.py`；`.github/workflows/ci.yml` 增加 Core-1 语料/原生冒烟/基准门禁；版本三处升 `0.19.0`；README/ARCHITECTURE/CORE1_SPEC/DECISIONS(D065)/findings(F055)/PLAN_M9/PLAN_M9_S6_S8/RELEASE_v0.19.0 同步；旧版本断言测试更新为 `0.19.0`。
 - 夹具对齐：`structured_enum_shapes` C 参考输出格式改为 `%.1f` 与 Core-1/Python `6375000.0` 对齐（不改 expected/阈值）。
 - 验证与发布（真实结果）：全量回归 447 tests OK (skipped=2)；Core-1 定向 75/75；语料 26 合法 + 47 非法一致；smoke `core1-native` 输出 42；本地基准 geomean_vs_c=1.007 / geomean_vs_python=27.794；构建 wheel/sdist 通过 `twine check`，全新 venv 冒烟通过；提交 `c8e2315` 推送后 CI run `51975717550` 六矩阵 success（macOS 3.12 排队超时 cancellation 后 `gh run rerun --failed` 补跑通过）；tag `v0.19.0` + GitHub Release + PyPI `keel-rt 0.19.0` 已发布并验证。详见 `docs/RELEASE_v0.19.0.md`。
+
+
+### M10-S1 普通 Python 权限档位与长驻模式（实现完成，待全量/CI 验收）
+
+- 红测：提交 `013dec7`（`docs/PLAN_M10.md` + `tests/test_m10_permissions.py` 12 tests + `test_policy_sandbox` 旧断言更新），实现前 4 failures + 7 errors。
+- 实现：`Policy` 支持 allow/rw/`long_running`（不限配额表示为 `None`，记录写 0）；CLI 新增 `--network/--workspace/--long-running`；macOS SBPL 与 Linux bwrap 显式透传权限且默认 profile 不变；runner 跳过不限配额检查/RLIMIT_CPU；report/摘要显示权限与长驻；README/ARCHITECTURE/DECISIONS D066/findings F056/PLAN_M10 同步。
+- 定向验证：M10 + policy/sandbox 24/24；isolation/quotas/run_basic/m5_build/m7_platform/m9_core_cli 40 tests OK（skipped=1）。全量回归 459 tests 仅既有高负载计时用例 `test_m8_startup_aot` 启动中位数失败（467.1ms >= 449.5ms，整轮 590s 高负载），冷却后定向复跑通过（skipped=2，未改阈值/用例，日志 `/tmp/keel_m10_s1_full.log`）。
+- 下一步：全量回归结果回填，提交实现+文档并推送，等 CI 六矩阵 success 后验收 S1，进入 S2 开源项目实测。

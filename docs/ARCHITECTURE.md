@@ -451,3 +451,12 @@ Core-1 是普通 Python 之外的第二条确定性加速路径：源码仍是 P
 4. **C 后端与缓存**（`corelang/codegen_c.py`、`native.py`、`native_cache.py`）：`core1-native` 后端生成固定字段 struct、`int32_t tag` + payload union、Result/Option 专用 typedef，零 Python.h/零堆分配；`keel build/run` 命中内容寻址缓存跳过 Python 热点追踪。
 
 Agent 工作流通过 `keel.corelang.agent_gate`：提示词只要求输出 Core-1，`validate_agent_output` 纯函数执行 `keel core check` + IR 构建并返回中文诊断；任何候选不得绕过 `keel core check`。旧 Python 热函数可由 `keel core migrate --function ...` 生成候选（默认不改源文件，`--apply` 走 git 干净 + 提案校验 + 备份/diff + 原子写回）。语料与基准分别在 `bench/core/corpus` 与 `bench/core/run_core_bench.py`。
+
+
+## 普通 Python 显式权限与长驻模式（M10-S1，v0.19.0 后）
+
+`Policy` 增加 `long_running` 与显式 `network in {deny, allow}`、`workspace in {ro, rw}`；`wall_ms`/`cpu_ms` 可为 `None` 表示不限，显式 `0` 或负数仍非法（保持旧 `--wall-ms 0` 拒绝契约）。
+- CLI：`run/build/optimize` 共用 `--network`、`--workspace`、`--long-running`。
+- 沙箱：macOS `macos_profile(writable_dir, allow_network=..., extra_writable=...)` 生成 `(allow network*)` 或 `(deny network*)`，并在 `(allow file-write*)` 中加入工作区 subpath；Linux bwrap 在 `allow_network` 时去掉 `--unshare-net`，在 `allow_workspace_write` 时追加 `--bind workspace workspace`。默认 profile 不变。
+- 运行器：`wall_ms is None` / `cpu_ms is None` 时分别跳过墙钟与 CPU 配额检查及 `RLIMIT_CPU`；记录口径为 `quota.wall_ms=0 / cpu_ms=0 / mem_mb`（内存配额仍生效）。
+- 记录/报告：`runs.jsonl`、终端摘要、`report.md` 展示非默认权限（`network=allow`、`workspace=rw`）和长驻模式。

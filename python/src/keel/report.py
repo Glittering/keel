@@ -86,6 +86,19 @@ def _core1_state_label(record: dict[str, Any]) -> str:
     return "已编译"
 
 
+def _permission_note(record: dict[str, Any]) -> str:
+    sandbox = record.get("sandbox") or {}
+    quota = record.get("quota") or {}
+    parts: list[str] = []
+    if sandbox.get("network") == "allow":
+        parts.append("network=allow")
+    if sandbox.get("workspace") == "rw":
+        parts.append("workspace=rw")
+    if quota.get("wall_ms") == 0 or quota.get("cpu_ms") == 0:
+        parts.append("长驻模式（无墙钟/CPU 配额）")
+    return "，".join(parts)
+
+
 def _core1_markdown(record: dict[str, Any]) -> str:
     sandbox = record.get("sandbox") or {}
     exit_info = record.get("exit") or {}
@@ -129,6 +142,11 @@ def _core1_markdown(record: dict[str, Any]) -> str:
         (
             f"- **Quota**: wall `{quota.get('wall_ms')}` ms, "
             f"cpu `{quota.get('cpu_ms')}` ms, mem `{quota.get('mem_mb')}` MB"
+        ),
+        *(
+            [f"- **Permissions**: {_permission_note(record)}"]
+            if _permission_note(record)
+            else []
         ),
         (
             f"- **Used**: wall `{used.get('wall_ms')}` ms, "
@@ -469,6 +487,11 @@ def render_markdown(record: dict[str, Any]) -> str:
             f"- **Quota**: wall `{quota.get('wall_ms')}` ms, "
             f"cpu `{quota.get('cpu_ms')}` ms, mem `{quota.get('mem_mb')}` MB"
         ),
+        *(
+            [f"- **Permissions**: {_permission_note(record)}"]
+            if _permission_note(record)
+            else []
+        ),
         (
             f"- **Used**: wall `{used.get('wall_ms')}` ms, "
             f"cpu `{used.get('cpu_ms')}` ms, "
@@ -572,6 +595,11 @@ def _verbose_summary_lines(record: dict[str, Any]) -> list[str]:
             f"  sandbox: {sandbox.get('strength')} ({sandbox.get('kind')}; "
             f"network {sandbox.get('network')}, workspace {sandbox.get('workspace')})"
         ),
+        *(
+            [f"  permissions: {_permission_note(record)}"]
+            if _permission_note(record)
+            else []
+        ),
         (
             f"  quota used: wall {used.get('wall_ms')} ms, "
             f"cpu {used.get('cpu_ms')} ms, peak rss {used.get('peak_mem_mb')} MB"
@@ -672,6 +700,9 @@ def render_summary(
     advice = record.get("advice") if isinstance(record.get("advice"), dict) else {}
     pending = len(advice.get("not_accelerated") or []) if advice.get("available") else 0
     lines = [first]
+    permission_note = _permission_note(record)
+    if permission_note:
+        lines.append(f"权限：{permission_note}")
     lines.append(f"加速：{acceleration}" if acceleration else "加速：无")
     if advice.get("available"):
         if pending:
@@ -713,6 +744,9 @@ def render_build_summary(
             f"exit {exit_info.get('code')}{reason}"
         )
     ]
+    permission_note = _permission_note(record)
+    if permission_note:
+        lines.append(f"权限：{permission_note}")
     advice = record.get("advice") if isinstance(record.get("advice"), dict) else {}
     if not advice.get("available"):
         if record.get("status") != "ok":

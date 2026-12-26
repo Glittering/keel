@@ -205,7 +205,7 @@ def _wait_with_limits(
 
         now = time.monotonic()
         elapsed_ms = (now - started) * 1000.0
-        if elapsed_ms >= policy.wall_ms:
+        if policy.wall_ms is not None and elapsed_ms >= policy.wall_ms:
             reason = "timeout"
             _kill_group(proc.pid)
             break
@@ -221,7 +221,7 @@ def _wait_with_limits(
             # RLIMIT_CPU is the primary mechanism, but sandbox-exec on macOS
             # and bwrap on Linux may not deliver SIGXCPU reliably; enforce the
             # same quota from group CPU time as a backstop.
-            if policy.cpu_ms > 0 and cpu_sample_ms >= policy.cpu_ms:
+            if policy.cpu_ms is not None and policy.cpu_ms > 0 and cpu_sample_ms >= policy.cpu_ms:
                 reason = "cpu_limit"
                 # SIGKILL avoids races with a zombie already reaped by a
                 # grace-period probe; the record reports SIGXCPU semantics.
@@ -323,8 +323,8 @@ def _core1_compile_error_record(
             "workspace": policy.workspace,
         },
         "quota": {
-            "wall_ms": policy.wall_ms,
-            "cpu_ms": policy.cpu_ms,
+            "wall_ms": 0 if policy.wall_ms is None else policy.wall_ms,
+            "cpu_ms": 0 if policy.cpu_ms is None else policy.cpu_ms,
             "mem_mb": policy.mem_mb,
         },
         "quota_used": {"wall_ms": round(elapsed_ms, 2), "cpu_ms": 0.0, "peak_mem_mb": 0.0},
@@ -445,7 +445,11 @@ def _run_core1_script(
         stderr_path = tmp_dir / "stderr.txt"
         t_sandbox0 = time.monotonic()
         sandbox_plan = build_sandbox(
-            [str(cached.exe_path)], workspace=workspace, writable_dir=tmp_dir
+            [str(cached.exe_path)],
+            workspace=workspace,
+            writable_dir=tmp_dir,
+            allow_network=policy.network == "allow",
+            allow_workspace_write=policy.workspace == "rw",
         )
         sandbox_build_ms = (time.monotonic() - t_sandbox0) * 1000.0
         env = os.environ.copy()
@@ -453,7 +457,9 @@ def _run_core1_script(
         env["TMPDIR"] = str(tmp_dir)
         env["TEMP"] = str(tmp_dir)
         env["TMP"] = str(tmp_dir)
-        cpu_soft_seconds = max(1, math.ceil(policy.cpu_ms / 1000.0))
+        cpu_soft_seconds = (
+            None if policy.cpu_ms is None else max(1, math.ceil(policy.cpu_ms / 1000.0))
+        )
         started = time.monotonic()
         stderr_fh = open(stderr_path, "wb")
         try:
@@ -462,7 +468,7 @@ def _run_core1_script(
                 cwd=str(workspace),
                 env=env,
                 start_new_session=True,
-                preexec_fn=_make_cpu_limit(cpu_soft_seconds),
+                preexec_fn=None if cpu_soft_seconds is None else _make_cpu_limit(cpu_soft_seconds),
                 stdout=subprocess.DEVNULL if quiet else None,
                 stderr=subprocess.DEVNULL if quiet else stderr_fh,
             )
@@ -498,12 +504,17 @@ def _run_core1_script(
     compile_ms = cached.compile_ms
 
     cpu_ms = (rusage.ru_utime + rusage.ru_stime) * 1000.0
-    if reason == "cpu_limit" and cpu_ms < policy.cpu_ms:
+    if reason == "cpu_limit" and policy.cpu_ms is not None and cpu_ms < policy.cpu_ms:
         cpu_ms = float(policy.cpu_ms)
     term_sig = _terminated_by_signal(returncode)
     if reason is None and term_sig == int(signal.SIGXCPU):
         reason = "cpu_limit"
-    elif reason is None and term_sig == int(signal.SIGKILL) and cpu_ms >= policy.cpu_ms:
+    elif (
+        reason is None
+        and policy.cpu_ms is not None
+        and term_sig == int(signal.SIGKILL)
+        and cpu_ms >= policy.cpu_ms
+    ):
         reason = "cpu_limit"
 
     exit_info = _exit_info(returncode)
@@ -562,8 +573,8 @@ def _run_core1_script(
             "workspace": policy.workspace,
         },
         "quota": {
-            "wall_ms": policy.wall_ms,
-            "cpu_ms": policy.cpu_ms,
+            "wall_ms": 0 if policy.wall_ms is None else policy.wall_ms,
+            "cpu_ms": 0 if policy.cpu_ms is None else policy.cpu_ms,
             "mem_mb": policy.mem_mb,
         },
         "quota_used": {
@@ -725,7 +736,11 @@ def run_script(
         python_cmd = [sys.executable, "-B", "-m", "keel._bootstrap", entry_arg]
         t_sandbox0 = time.monotonic()
         sandbox_plan = build_sandbox(
-            python_cmd, workspace=workspace, writable_dir=tmp_dir
+            python_cmd,
+            workspace=workspace,
+            writable_dir=tmp_dir,
+            allow_network=policy.network == "allow",
+            allow_workspace_write=policy.workspace == "rw",
         )
         sandbox_build_ms = (time.monotonic() - t_sandbox0) * 1000.0
 
@@ -750,7 +765,9 @@ def run_script(
             # function so the bytecode JIT can specialize non-numpy hotspots.
             env["KEEL_BC_TRACE"] = "1"
 
-        cpu_soft_seconds = max(1, math.ceil(policy.cpu_ms / 1000.0))
+        cpu_soft_seconds = (
+            None if policy.cpu_ms is None else max(1, math.ceil(policy.cpu_ms / 1000.0))
+        )
         started = time.monotonic()
         spawn_started = started
         proc = subprocess.Popen(
@@ -758,7 +775,7 @@ def run_script(
             cwd=str(workspace),
             env=env,
             start_new_session=True,
-            preexec_fn=_make_cpu_limit(cpu_soft_seconds),
+            preexec_fn=None if cpu_soft_seconds is None else _make_cpu_limit(cpu_soft_seconds),
             stdout=subprocess.DEVNULL if quiet else None,
             stderr=subprocess.DEVNULL if quiet else None,
         )
@@ -785,7 +802,7 @@ def run_script(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     cpu_ms = (rusage.ru_utime + rusage.ru_stime) * 1000.0
-    if reason == "cpu_limit" and cpu_ms < policy.cpu_ms:
+    if reason == "cpu_limit" and policy.cpu_ms is not None and cpu_ms < policy.cpu_ms:
         # Wrapper rusage includes only bwrap/sandbox-exec, not the child whose
         # group CPU sample crossed the quota; report at least the quota.
         cpu_ms = float(policy.cpu_ms)
@@ -797,6 +814,7 @@ def run_script(
         reason = "cpu_limit"
     elif (
         reason is None
+        and policy.cpu_ms is not None
         and term_sig == int(signal.SIGKILL)
         and cpu_ms >= policy.cpu_ms
     ):
@@ -876,8 +894,8 @@ def run_script(
             "workspace": policy.workspace,
         },
         "quota": {
-            "wall_ms": policy.wall_ms,
-            "cpu_ms": policy.cpu_ms,
+            "wall_ms": 0 if policy.wall_ms is None else policy.wall_ms,
+            "cpu_ms": 0 if policy.cpu_ms is None else policy.cpu_ms,
             "mem_mb": policy.mem_mb,
         },
         "quota_used": {

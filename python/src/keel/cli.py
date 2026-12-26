@@ -128,10 +128,29 @@ def cmd_core_migrate(args: argparse.Namespace) -> int:
 def _policy_from_args(args: argparse.Namespace):
     from .policy import Policy
 
-    return Policy().with_quota(
-        wall_ms=args.wall_ms,
-        cpu_ms=args.cpu_ms,
-        mem_mb=args.mem_mb,
+    network = getattr(args, "network", None) or "deny"
+    workspace = getattr(args, "workspace", None) or "ro"
+    long_running = bool(getattr(args, "long_running", False))
+    wall_ms = getattr(args, "wall_ms", None)
+    cpu_ms = getattr(args, "cpu_ms", None)
+    mem_mb = getattr(args, "mem_mb", None)
+    if long_running and wall_ms is None and cpu_ms is None:
+        base = Policy(network=network, workspace=workspace, long_running=True)
+        return base.with_quota(mem_mb=mem_mb)
+    if long_running:
+        # Explicit --wall-ms/--cpu-ms can still cap a long-running profile;
+        # any side left unspecified stays unlimited.
+        return Policy(
+            network=network,
+            workspace=workspace,
+            wall_ms=wall_ms,
+            cpu_ms=cpu_ms,
+            mem_mb=512 if mem_mb is None else mem_mb,
+        )
+    return Policy(network=network, workspace=workspace).with_quota(
+        wall_ms=wall_ms,
+        cpu_ms=cpu_ms,
+        mem_mb=mem_mb,
     )
 
 
@@ -491,6 +510,23 @@ def _add_quota_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help="admin/platform memory quota override in MB (default 512)",
+    )
+    parser.add_argument(
+        "--network",
+        choices=("deny", "allow"),
+        default=None,
+        help="explicit network permission (default: deny; allow for crawlers/networked apps)",
+    )
+    parser.add_argument(
+        "--workspace",
+        choices=("ro", "rw"),
+        default=None,
+        help="explicit workspace filesystem permission (default: ro; rw allows project writes)",
+    )
+    parser.add_argument(
+        "--long-running",
+        action="store_true",
+        help="service mode: no wall/CPU quota (memory quota still applies); e.g. web servers",
     )
 
 

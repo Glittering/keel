@@ -649,3 +649,16 @@
   5. **基准计时口径修正（不降低阈值）**：首轮全量回归在机器高负载下 `run_core_bench.py` 用墙钟减启动墙钟算比值，调度延迟把 native 与 Python 同时抬高约 0.3s 导致 `geomean_vs_python=0.998 < 1.0` 假失败。改为 `_time_cmd_detail` 用 `resource.getrusage(RUSAGE_CHILDREN)` 的 user+sys CPU 时间算加速比（墙钟仍照实写 `*_wall_s`，并新增 `*_cpu_s` 与 CPU 启动字段），冷/热缓存与输出校验不变；复测 CPU 口径 geomean_vs_c≈1.14、geomean_vs_python≈21.4，阈值仍为 0.85x/1.0x/25%。② CI macOS 3.14 共享 runner 上 3 次重复中位 CPU 仍偶发 geomean_vs_c=0.812（本地 5 次重复 0.987）；将各进程统计口径改为重复中的最小 CPU 时间（墙钟仍中位数，CI repeats=3→5），并让失败日志打印逐用例 vs_c/vs_python/CPU 毫秒；阈值/用例/输出校验不变。
 - **验证**：全量 447 tests OK (skipped=2)；Core-1 定向 75/75；ci_core1 语料/原生冒烟通过；基准 geomean_vs_c=1.007、geomean_vs_python=27.794；wheel/sdist 构建 + `twine check` PASSED；全新 venv 冒烟通过；CI run `51975717550` 六矩阵 success；tag `v0.19.0`、GitHub Release、PyPI `keel-rt 0.19.0` 发布并验证（详见 `docs/RELEASE_v0.19.0.md`）。
 - **边界**：Core-1 仍是有限核心 v0，不覆盖任意 Python 包；迁移仍为确定性原型；发布凭证缺失项如实记为未执行。
+
+
+## D066：M10-S1 —— 显式权限档位与长驻模式（默认安全策略不变）
+
+- **背景/证据**：v0.19.0 普通 Python 路径默认 `network=deny`、`workspace=ro`、`wall_ms=30000/cpu_ms=10000`，导致联网爬虫、写工作区文件、长驻 Web 服务无法运行；用户要求补齐普通 Python 项目可运行能力，同时默认安全语义不变、权限显式且可审计。红测 `013dec7`（`tests/test_m10_permissions.py` 12 tests）先失败后实现。
+- **决定**：
+  1. `Policy` 允许 `network in {deny, allow}`、`workspace in {ro, rw}`，新增 `long_running`（True 时 `wall_ms=None/cpu_ms=None` 表示不限）；仍拒绝显式 `wall_ms=0`/负数（保留既有 `--wall-ms 0` 测试），非法枚举值拒绝；`to_dict()` 的 quota 对不限写 `0`。
+  2. CLI `run/build/optimize` 共用 `--network {deny,allow}`、`--workspace {ro,rw}`、`--long-running`；`--long-running` 仍可叠加 `--mem-mb`，显式 `--wall-ms/--cpu-ms` 可继续设上限。
+  3. 沙箱：macOS 默认 profile 不变；`allow_network` 把 `(deny network*)` 换成 `(allow network*)`；`allow_workspace_write` 在唯一一条 `(allow file-write*)` 中追加 workspace subpath。Linux bwrap 默认不变；`allow_network` 去掉 `--unshare-net`，`allow_workspace_write` 追加 `--bind workspace workspace`。
+  4. 运行器仅在 `wall_ms/cpu_ms is not None` 时检查对应限额与设置 `RLIMIT_CPU`；记录与报告（摘要/report.md/verbose）明确显示 `network=allow`、`workspace=rw`、长驻模式。
+  5. 更新 `test_policy_sandbox.py` 旧 `Policy(network="allow")/workspace="rw"` 拒绝断言为非法值 `maybe/rx`，不放宽默认隔离断言（`test_isolation.py` 保持原样通过）。
+- **验证**：`tests.test_m10_permissions + tests.test_policy_sandbox` 24/24；相关回归 40 tests OK skipped=1；全量 459 tests 仅既有高负载计时用例 `test_m8_startup_aot` 启动中位数受整轮高负载影响失败，冷却定向复跑通过（skipped=2，未改阈值用例）。
+- **边界**：权限是显式放宽，不是沙箱取消；允许网络/写工作区时记录审计可见，但未新增细粒度域名/路径白名单；Core-1 仍是离线纯计算路径。

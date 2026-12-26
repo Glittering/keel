@@ -249,6 +249,26 @@ keel/
 
 M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6 全部完成（v0.9.0–v0.12.0：字节码特化/控制流/IR pass/容器布局/向量并行/AI 闭环与 bench 门禁）；M7 全部完成（v0.15.0，S1–S8）：端到端度量、业务行投影列、嵌套循环、字符串/文本循环、`keel optimize` 多轮闭环、启动剖析/AOT、`keel doctor` 与 CI 矩阵；**M9 Core-1 v0 全部完成（v0.19.0，S1–S8）**：有限核心语言、本机 C 后端、Agent 门禁、旧 Python 热函数迁移原型、语料/基准/CI 六矩阵与发布收尾（详见 [docs/PLAN_M9.md](docs/PLAN_M9.md)）；**M8 全部完成（v0.18.0，S1–S8）**：Linux/GCC 编译兼容与可移植 CI 矩阵、8 个真实负载（跨函数内联/过滤聚合/批量 I/O）、自动 AOT 发现与启动瘦身、`keel optimize` 一键配置与不可编译热点改写闭环、文档/基线与发布收尾（D045–D054/F037–F046，详见 [docs/PLAN_M8.md](docs/PLAN_M8.md)）。后续想法记入 backlog，不改变“AI 继续写 Python、keel 负责把它编译加速到接近/超越 C 并给出证据与改写建议”的主线。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
 
+## 普通 Python 项目的权限档位与长驻模式（M10-S1）
+
+默认仍然是安全档：禁网、工作区只读、30s 墙钟 / 10s CPU / 512MB 内存。联网爬虫、需要写文件的工具、常驻 Web 服务需要**显式**开启对应权限，Keel 会把权限如实写进运行记录和报告：
+
+```bash
+# 联网爬虫：显式允许网络 + 写入当前工作区
+keel run crawler.py --network allow --workspace rw
+
+# 长驻 Web 服务：取消墙钟/CPU 配额（内存配额仍生效）
+keel run server.py --network allow --workspace rw --long-running
+
+# 预编译/分析同样支持这些权限参数
+keel build server.py --network allow --workspace rw --long-running
+```
+
+- `--network deny|allow`（默认 `deny`）
+- `--workspace ro|rw`（默认 `ro`；`rw` 允许写当前工作区）
+- `--long-running`：服务模式，`wall_ms`/`cpu_ms` 不限（记录中写 `0`）；仍可叠加 `--mem-mb`；显式 `--wall-ms 0` 仍是非法的。
+- 终端摘要、`report.md` 与 `runs.jsonl` 会显示 `network=allow / workspace=rw / 长驻模式`，默认权限行为不变。
+
 ## License
 
 [MIT](LICENSE) © 2026 Glittering.

@@ -41,18 +41,26 @@ def _sbpl_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
-def macos_profile(writable_dir: Path | str) -> str:
-    """SBPL profile: no network, reads allowed, writes only to run tmp + /dev/null."""
+def macos_profile(
+    writable_dir: Path | str,
+    *,
+    allow_network: bool = False,
+    extra_writable: Iterable[Path | str] = (),
+) -> str:
+    """SBPL profile: default deny, reads allowed, writes only to run tmp/extra + /dev/null."""
     tmp = _sbpl_quote(str(writable_dir))
+    extra = [p for p in extra_writable if str(p) != str(writable_dir)]
+    extra_rules = "".join(f" (subpath {_sbpl_quote(str(p))})" for p in extra)
+    network_rule = "(allow network*)" if allow_network else "(deny network*)"
     return "\n".join(
         [
             "(version 1)",
             "(deny default)",
-            "(deny network*)",
+            network_rule,
             "(allow process-exec)",
             "(allow process-fork)",
             "(allow file-read*)",
-            f'(allow file-write* (subpath {tmp}) (literal "/dev/null"))',
+            f'(allow file-write* (subpath {tmp}){extra_rules} (literal "/dev/null"))',
             "(allow sysctl-read)",
             "(allow mach-lookup)",
         ]
@@ -82,6 +90,8 @@ def build_sandbox(
     writable_dir: Path,
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
+    allow_network: bool = False,
+    allow_workspace_write: bool = False,
 ) -> SandboxPlan:
     cmd = list(command)
     plat = platform if platform is not None else sys.platform
@@ -89,7 +99,11 @@ def build_sandbox(
     if plat == "darwin":
         exe = which("sandbox-exec")
         if exe:
-            profile = macos_profile(writable_dir)
+            profile = macos_profile(
+                writable_dir,
+                allow_network=allow_network,
+                extra_writable=(workspace,) if allow_workspace_write else (),
+            )
             return SandboxPlan(
                 strength="partial",
                 kind="macos-sandbox-exec",
@@ -101,21 +115,23 @@ def build_sandbox(
     if plat.startswith("linux"):
         exe = which("bwrap")
         if exe:
-            argv = (
-                exe,
-                "--die-with-parent",
-                "--unshare-net",
-                "--ro-bind",
-                "/",
-                "/",
-                "--bind",
-                str(writable_dir),
-                str(writable_dir),
-                "--chdir",
-                str(workspace),
-                "--",
-                *cmd,
+            argv_list: list[str] = [exe, "--die-with-parent"]
+            if not allow_network:
+                argv_list.append("--unshare-net")
+            argv_list.extend(
+                [
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--bind",
+                    str(writable_dir),
+                    str(writable_dir),
+                ]
             )
+            if allow_workspace_write and str(workspace) != str(writable_dir):
+                argv_list.extend(["--bind", str(workspace), str(workspace)])
+            argv_list.extend(["--chdir", str(workspace), "--", *cmd])
+            argv = tuple(argv_list)
             return SandboxPlan(
                 strength="full",
                 kind="linux-bwrap",

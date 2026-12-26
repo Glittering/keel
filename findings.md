@@ -640,3 +640,12 @@
 - **CI 冒烟**：`ci_core1.py --smoke-only` 用 record 构造/字段读取/print_int 的真实 Core-1 程序经 `compile_core`+`run_native` 输出 42，并与参考解释器输出一致，且生成 C 不含 `Python.h`；真正验证 `core1-native` 不依赖 Python 运行时。
 - **计时口径坑**：墙钟包含进程调度等待，高负载下 startup 减法会把 native/Python 同时放大约 0.3s；改用子进程 CPU 时间（`RUSAGE_CHILDREN` user+sys）算比值后稳定为 vs C≈1.0–1.3x、vs Python≈8–111x（几何 21.4x）；CI macOS 3.14 偶发 0.812 后进一步取 repeats 中最小 CPU 时间（CI repeats=5）并打印逐用例明细，阈值不变。
 - **版本/旧测试**：升级 0.19.0 后只改版本常量断言，不删除 README 历史述求与特性关键字；`RELEASE_v0.19.0.md` 在发布执行完成后回填真实 tag/run/PyPI 状态。
+
+
+## F056：M10-S1 权限档位/长驻模式实现要点
+
+- 默认 `Policy` 序列化仍保持 `{"version":"default-v1","network":"deny","fs":{"workspace":"ro","tmp":"rw"},"quota":{"wall_ms":30000,"cpu_ms":10000,"mem_mb":512}}`（`long_running` 不进入默认 dict）；长驻模式 quota 写 `wall_ms=0/cpu_ms=0`。
+- 现有测试期望 `--wall-ms 0` 报错文案含 `wall_ms must be a positive integer`，因此实现只允许 `None` 表示不限，显式 0/负数继续拒绝。
+- macOS SBPL 要求只保留一条 `(allow file-write*)`；workspace 通过 `extra_writable` 合并到该条规则并用 `_sbpl_quote` 转义。Linux bwrap 的 `--bind workspace workspace` 仅在 `workspace != writable_dir` 时添加。
+- 长驻模式没有墙钟/CPU 限制，但仍有内存配额（默认 512MB）与外部启动/停止控制；服务脚本需自行处理信号/端口退出。E2E Web 测试用 stdlib `http.server` + 明确 `handle_request()` 一次请求后退出，避免测试挂死。
+- 本地 HTTP E2E 在 macOS 默认 `sandbox-exec` 下验证：默认档访问本地端口被拒且不写文件；显式 `--network allow --workspace rw` 成功写出并回显权限；`keel build` 同参数成功。
