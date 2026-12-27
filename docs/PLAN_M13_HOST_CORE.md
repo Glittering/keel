@@ -11,7 +11,7 @@
 - [x] **Phase 1：Host 与 Core-1 最小互操作**（已完成，2026-12-27，`docs/M13_PHASE1_RESULT.md`）
 - [x] Phase 2：Keel 双层项目结构（已完成，2026-12-27，`docs/M13_PHASE2_RESULT.md`）
 - [x] Phase 3：Host 应用开发能力（爬虫 / Web API / 混合计算）
-- [ ] Phase 4：Service Runtime 与能力授权
+- [ ] Phase 4：Service Runtime 与能力授权（P4.1 已完成；P4.2–P4.3 待办）
 - [ ] Phase 5：AI 项目构建与优化工作流
 - [ ] Phase 6：完整回归、性能评估与三大真实任务总验收
 
@@ -31,18 +31,18 @@
 | 任务 | 阶段 | 核心交付 | 红测/验收文件 | 状态 |
 |---|---|---|---|---|
 | M13-P0 | Phase 0 | 审计报告、架构基线、计划 | `docs/AUDIT_M13_PHASE0.md`、本文件 | 已完成 |
-| M13-P1.1 | 1 | ABI 契约/错误码/符号命名/红测 | `tests/test_m13_core_abi.py` | 待办 |
-| M13-P1.2 | 1 | `--emit-lib` 动态库/头文件/manifest + 每调用运行时上下文 | 同上 + 现有 Core-1 测试 | 待办 |
-| M13-P1.3 | 1 | Python Host 绑定 + 类型/长度/布局预检 + 错误映射 | 同上 | 待办 |
-| M13-P1.4 | 1 | 数组/错误/内存/并发/sanitizer/旧路径验收 | 同上 + 回归集 | 待办 |
-| M13-P1.5 | 1 | 固定 record 按值 ABI 与布局测试 | `tests/test_m13_core_abi.py` | 待办 |
+| M13-P1.1 | 1 | ABI 契约/错误码/符号命名/红测 | `tests/test_m13_core_abi.py` | 已完成 |
+| M13-P1.2 | 1 | `--emit-lib` 动态库/头文件/manifest + 每调用运行时上下文 | 同上 + 现有 Core-1 测试 | 已完成 |
+| M13-P1.3 | 1 | Python Host 绑定 + 类型/长度/布局预检 + 错误映射 | 同上 | 已完成 |
+| M13-P1.4 | 1 | 数组/错误/内存/并发/sanitizer/旧路径验收 | 同上 + 回归集 | 已完成 |
+| M13-P1.5 | 1 | 固定 record 按值 ABI 与布局测试 | `tests/test_m13_core_abi.py` | 已完成 |
 | M13-P2.1 | 2 | 项目清单格式/发现/结构红测 | `tests/test_m13_project.py` | 已完成 |
 | M13-P2.2 | 2 | 构建图、内核声明解析、统一 `keel project build` | 同上 | 已完成 |
 | M13-P2.3 | 2 | 统一 `keel project run/test` + 旧命令回归 | 同上 + 旧测试 | 已完成 |
 | M13-P3.1 | 3 | 依赖声明/检查、显式权限 + 爬虫示例 | `examples/m13_crawler/`、`tests/test_m13_host_apps.py` | 已完成 |
 | M13-P3.2 | 3 | 纯 Host Web API 示例与生命周期验收 | `examples/m13_web_api/`、同上 | 已完成 |
 | M13-P3.3 | 3 | Host+Core-1 混合计算 API 示例与链路基准 | `examples/m13_mixed_analytics/`、同上 | 已完成 |
-| M13-P4.1 | 4 | 独立 Service Runtime 生命周期管理 | `tests/test_m13_service.py`、`examples/` 服务 fixture | 待办 |
+| M13-P4.1 | 4 | 独立 Service Runtime 生命周期管理 | `tests/test_m13_service.py`、`examples/` 服务 fixture | 已完成 |
 | M13-P4.2 | 4 | 能力授权模型 + macOS/Linux 隔离测试 | `tests/test_m13_capabilities.py` | 待办 |
 | M13-P4.3 | 4 | Batch 回归、崩溃/重启/端口/长稳测试 | `tests/test_m13_service.py`、旧测试 | 待办 |
 | M13-P5.1 | 5 | AI 工作流、项目模板、`skills/keel` 文档 | 文档检查测试、`examples/` 模板 | 待办 |
@@ -57,7 +57,7 @@
 **Phase 目标**：Host Python 进程内稳定调用 Core-1 函数，传 int/float/bool、固定类型一维数组、返回计算结果；类型错误执行前发现；无泄漏/悬空引用；重复/并发调用安全；接口清晰可扩展。
 **技术基线**：按审计报告推荐，新增共享库 C ABI + ctypes 绑定 + 固定头文件/manifest + 每调用运行时上下文；保留现有独立可执行文件模式用于批处理和旧命令。若 P1.1 红测/实现发现不可克服问题（例如平台符号/运行时约束），必须记录证据并确认后再改方案。
 
-### M13-P1.1 ABI 设计与红测（待办）
+### M13-P1.1 ABI 设计与红测（已完成）
 - **做什么**：写 ABI 契约文档（符号命名、固定宽度类型、状态码/错误码表、缓冲区所有权/容量/长度规则、manifest schema `keel.m13.coreabi.v1`、导出可见性）、先写 `tests/test_m13_core_abi.py` 全套红测（正常/边界/错误/预检/内存/并发/回归占位），明确测试运行命令和验收阈值（重复调用次数、线程数、大数组规模、内存增长阈值）。
 - **验收**：
   - 红测先运行并记录失败原因（缺少 `--emit-lib`/绑定模块/符号）；测试本身无语法/导入错误导致假失败；
@@ -65,7 +65,7 @@
   - 确认不进入 C 调用前即可触发类型/形状/长度错误（设计可测）。
 - **不许做**：不改生产代码；不把测试写成只检查文件存在；不提前实现。
 
-### M13-P1.2 `--emit-lib` 代码生成与 C ABI 运行时上下文（待办）
+### M13-P1.2 `--emit-lib` 代码生成与 C ABI 运行时上下文（已完成）
 - **做什么**：
   - `codegen_c.py`/`native.py` 增加共享库生成路径（库文件+`core1.h`+ABI manifest）；导出 `keel_core1_` 前缀符号，内部 helper 保持 static/隐藏；保持现有 `compile_core()`/`main` 行为不变。
   - 将 C 运行时全局 `core_err_jmp/core_err_code/core_err_msg/core_allocs` 改为线程局部 per-call 上下文（`_Thread_local` 或显式上下文），导出函数入口 setjmp/清理/恢复；错误不打印 stderr、不 exit；分配使用 per-call 清理；`core_cleanup()` 可重复/按调用清理。
@@ -76,7 +76,7 @@
   - 现有 Core-1 可执行文件 `build/run` 输出/结果文件/错误码一致；现有 Core-1 定向测试不回归；
   - 生产代码改动有编译/类型错误诊断，不静默成功。
 
-### M13-P1.3 Python Host ABI 绑定与类型预检（待办）
+### M13-P1.3 Python Host ABI 绑定与类型预检（已完成）
 - **做什么**：新增 `keel.host.core_abi`（模块路径按实现统一）：
   - 加载 manifest、校验 ABI 版本/平台/符号，`ctypes.CDLL` 加载动态库；按 manifest 生成强类型函数代理；
   - 调用前显式预检：参数数量、标量类型（int 不接受 float/bool 冒充，float 按声明，bool 严格）、int64 范围、数组元素类型/1D/长度、输入输出方向/容量；抛 `CoreAbiTypeError` 等明确异常，禁止隐式转换；
@@ -84,7 +84,7 @@
   - 保证绑定层是正常调用入口；不暴露绕过预检直接拼 symbol 的公开便捷 API（内部裸 ctypes 仅实现细节）。
 - **验收**：全部预检测试通过且错误在 C 调用前触发（用故意无符号/带计数 fixture 验证）；正常标量/数组返回与 Python/Core-1 解释器参考一致；错误码映射正确。
 
-### M13-P1.4 数组/错误/内存/并发验收与回归（待办）
+### M13-P1.4 数组/错误/内存/并发验收与回归（已完成）
 - **做什么**：补齐大数组（≥100k）、空/边界值、容量不足、连续错误恢复、重复调用（2000–5000 次）内存、线程并发（≥4 线程，多调用、含错误隔离）测试；在可用平台运行 ASan/UBSan fixture；对比 subprocess 文本协议与进程内 ABI 的 100k 数组调用耗时；跑现有 Core-1/权限/CLI 定向回归。
 - **验收**：
   - 测试全绿且内存增长在文档阈值内（记录真实 measured 值，不编造）；
@@ -92,7 +92,7 @@
   - 性能数据真实记录，in-process 路径总耗时/重复调用不劣于 subprocess 协议（若出现反例须分析证据，不得删测试掩盖）；
   - 独立 commit。
 
-### M13-P1.5 固定 record ABI 与布局测试（待办）
+### M13-P1.5 固定 record ABI 与布局测试（已完成）
 - **做什么**：在标量+数组稳定后，为固定字段 record（含嵌套非递归）增加按值传递 ABI 声明/头文件/manifest 布局信息与 ctypes Structure 映射；对非法/递归/不支持字段在静态阶段拒绝；补充布局/对齐/读写测试。
 - **验收**：record 值传递/返回/嵌套读写正确，header/manifest/ctypes 布局一致；非法 record 诊断清晰；现有测试不回归。
 - **Phase 1 出口门**：P1.1–P1.5 全通过；更新文档记录 ABI v1 能力和已知限制；单独提交 Phase 1 阶段汇总，才开始 Phase 2。
@@ -117,15 +117,15 @@ my_project/
     test_kernels.py
 ```
 
-### M13-P2.1 项目清单与发现红测（待办）
+### M13-P2.1 项目清单与发现红测（已完成）
 - **做什么**：先写 `tests/test_m13_project.py` 红测：纯 Host、纯 Core-1、混合、多内核、缺失内核、ABI 类型不匹配、编译失败、缓存失效、干净重建、项目识别/配置解析错误；确定清单格式/字段、扩展名约定（`.core` 与 `.py` 兼容，不破坏旧文件）、Host 入口配置、内核声明、测试入口与依赖关系表达；若选 `keel.toml`，记录 Python 3.10 读取方案（如条件依赖 `tomli`）并在实现前确认依赖变更。
 - **验收**：红测覆盖上述场景并明确失败原因；清单 schema/错误诊断/接受标准写入计划或 ABI/项目文档；不提前改生产代码。
 
-### M13-P2.2 项目构建图与统一 `keel project build`（待办）
+### M13-P2.2 项目构建图与统一 `keel project build`（已完成）
 - **做什么**：新增项目模块（不复用/膨胀 `cli.py`）：解析清单、发现 Host 与内核、建立 Host→内核依赖图、调用 Phase 1 的共享库编译与缓存、校验 ABI manifest 与 Host 绑定、输出构建产物目录、统一错误报告（模块/文件/接口/错误码/改法提示）；支持多内核、缺失内核、编译失败、ABI 不匹配、缓存失效、干净环境重建；`keel project build [DIR] [--json?]` 入口。
 - **验收**：测试通过；纯 Host/纯 Core-1/混合/多内核项目可构建；构建结果可重复（同输入哈希/产物一致）；错误能定位到具体模块和接口；旧 `keel core build` 和普通 Python 运行不受影响。
 
-### M13-P2.3 统一 `keel project run/test` 与旧路径回归（待办）
+### M13-P2.3 统一 `keel project run/test` 与旧路径回归（已完成）
 - **做什么**：实现 `keel project run [DIR] [-- args]`（Batch 模式，默认最小权限；Host 通过 manifest/绑定调用内核）和 `keel project test [DIR]`（项目 tests 执行并汇总）；支持纯 Host、纯 Core-1、混合项目；保留旧命令；补充旧路径回归测试。
 - **验收**：三种项目均可一条命令运行/测试；混合项目结果与纯 Python 参考一致；旧 `keel core ...`、`keel run/build/optimize` 测试通过；构建/运行错误可读可定位；独立 commit，Phase 2 出口门通过后再进 Phase 3。
 
@@ -157,7 +157,7 @@ my_project/
 **Phase 目标**：Keel 能可靠管理长期运行服务；Batch Runtime 行为保持独立且默认最小权限。
 **先审计再定实现方式**：P4.1 开始前先确认现有 runner 能否安全承载 daemon（结论：当前同步前台等待不满足，需独立 Service Runtime 模块/进程管理；若实施中证据变化须记录）。
 
-### M13-P4.1 Service Runtime 生命周期管理（待办）
+### M13-P4.1 Service Runtime 生命周期管理（已完成）
 - **做什么**：新增独立 service 模块与 CLI（建议 `keel service start/status/stop/restart/logs/health` 或等价入口，具体在红测中冻结）：
   - 后台启动/状态记录（`.keel/services/<name>/state.json`：pid/端口/状态/启动时间/退出码/重启计数）；
   - 停止：先优雅信号（SIGTERM/约定）再超时后强制，进程组/子进程清理；

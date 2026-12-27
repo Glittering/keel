@@ -18,7 +18,7 @@ from api import create_server
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Keel M13 pure-Host Web API example (stdlib only)")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机回环）")
-    parser.add_argument("--port", type=int, default=8080, help="监听端口；0 表示由系统分配空闲端口")
+    parser.add_argument("--port", type=int, default=None, help="监听端口；0 表示由系统分配空闲端口；默认读取 KEEL_SERVICE_PORT 或 8080")
     parser.add_argument("--port-file", default=None, help="可选：把实际监听 host/port 写入该 JSON 文件")
     return parser
 
@@ -32,15 +32,16 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    port = args.port if args.port is not None else int(os.environ.get("KEEL_SERVICE_PORT", "8080"))
     try:
-        server = create_server(args.host, args.port)
+        server = create_server(args.host, port)
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
-            reason = f"地址 {args.host}:{args.port} 已被占用"
+            reason = f"地址 {args.host}:{port} 已被占用"
         elif exc.errno == errno.EACCES:
-            reason = f"没有权限监听 {args.host}:{args.port}"
+            reason = f"没有权限监听 {args.host}:{port}"
         else:
-            reason = f"无法监听 {args.host}:{args.port}：{exc}"
+            reason = f"无法监听 {args.host}:{port}：{exc}"
         print(f"webapi.bind_failed: {reason}", file=sys.stderr)
         return 2
 

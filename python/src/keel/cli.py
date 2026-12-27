@@ -231,6 +231,149 @@ def cmd_project_test(args: argparse.Namespace) -> int:
     return int(result.exit_code)
 
 
+def _print_service_error(exc) -> int:
+    print(f"{exc.code}: {exc.message}", file=sys.stderr)
+    if getattr(exc, "hint", ""):
+        print(f"改法: {exc.hint}", file=sys.stderr)
+    return 2
+
+
+def _service_health_spec(args: argparse.Namespace):
+    import shlex
+
+    if getattr(args, "health_url", None):
+        return {"type": "http", "url": args.health_url}
+    if getattr(args, "health_tcp", None):
+        return {"type": "tcp", "address": args.health_tcp}
+    if getattr(args, "health_command", None):
+        return {"type": "command", "command": shlex.split(args.health_command)}
+    return None
+
+
+def _service_human_summary(state: dict) -> str:
+    return (
+        f"服务 {state.get('name')}：{state.get('status')}，PID {state.get('pid')}，"
+        f"端口 {state.get('port')}，退出码 {state.get('exit_code')}，"
+        f"自动重启 {state.get('restart_count', 0)} 次"
+    )
+
+
+def cmd_service_start(args: argparse.Namespace) -> int:
+    from .project import ProjectError
+    from .service import ServiceError, start_service
+
+    forwarded = list(getattr(args, "service_args", []) or [])
+    if forwarded and forwarded[0] == "--":
+        forwarded = forwarded[1:]
+    try:
+        state = start_service(
+            args.dir or ".",
+            name=args.name,
+            port=int(args.port),
+            network=args.network,
+            workspace=args.workspace,
+            health_spec=_service_health_spec(args),
+            health_interval_ms=int(args.health_interval_ms),
+            start_timeout_ms=int(args.start_timeout_ms),
+            graceful_timeout_ms=int(args.graceful_timeout_ms),
+            restart_policy=args.restart_policy,
+            max_restarts=int(args.max_restarts),
+            log_max_bytes=int(args.log_max_bytes),
+            log_backups=int(args.log_backups),
+            args=forwarded,
+        )
+    except (ServiceError, ProjectError) as exc:
+        return _print_service_error(exc)
+    if args.json:
+        print(json.dumps(state, ensure_ascii=False))
+    else:
+        print(_service_human_summary(state))
+    return 0
+
+
+def cmd_service_status(args: argparse.Namespace) -> int:
+    from .project import ProjectError
+    from .service import ServiceError, status_service
+
+    try:
+        state = status_service(args.dir or ".", args.name)
+    except (ServiceError, ProjectError) as exc:
+        return _print_service_error(exc)
+    if args.json:
+        print(json.dumps(state, ensure_ascii=False))
+    else:
+        print(_service_human_summary(state))
+    return 0
+
+
+def cmd_service_stop(args: argparse.Namespace) -> int:
+    from .project import ProjectError
+    from .service import ServiceError, stop_service
+
+    try:
+        state = stop_service(
+            args.dir or ".",
+            args.name,
+            timeout_ms=args.timeout_ms,
+        )
+    except (ServiceError, ProjectError) as exc:
+        return _print_service_error(exc)
+    if args.json:
+        print(json.dumps(state, ensure_ascii=False))
+    else:
+        print(_service_human_summary(state))
+    return 0
+
+
+def cmd_service_restart(args: argparse.Namespace) -> int:
+    from .project import ProjectError
+    from .service import ServiceError, restart_service
+
+    try:
+        state = restart_service(args.dir or ".", args.name)
+    except (ServiceError, ProjectError) as exc:
+        return _print_service_error(exc)
+    if args.json:
+        print(json.dumps(state, ensure_ascii=False))
+    else:
+        print(_service_human_summary(state))
+    return 0
+
+
+def cmd_service_logs(args: argparse.Namespace) -> int:
+    from .project import ProjectError
+    from .service import ServiceError, read_logs
+
+    try:
+        payload = read_logs(args.dir or ".", args.name, lines=int(args.lines))
+    except (ServiceError, ProjectError) as exc:
+        return _print_service_error(exc)
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        for line in payload["lines"]:
+            print(line)
+    return 0
+
+
+def cmd_service_health(args: argparse.Namespace) -> int:
+    from .project import ProjectError
+    from .service import ServiceError, health_service
+
+    try:
+        payload = health_service(args.dir or ".", args.name, timeout_ms=int(args.timeout_ms))
+    except (ServiceError, ProjectError) as exc:
+        return _print_service_error(exc)
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(
+            f"服务 {payload.get('name')} 健康检查：{payload.get('status')}"
+            f"（ok={payload.get('ok')}，耗时 {payload.get('latency_ms')} ms）"
+        )
+    return 0 if payload.get("ok") else 1
+
+
 def cmd_project_build(args: argparse.Namespace) -> int:
     from .project import ProjectError, build_project
 
@@ -1033,6 +1176,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_project_test.add_argument("--mem-mb", type=int, default=None)
     p_project_test.add_argument("--long-running", action="store_true")
     p_project_test.set_defaults(func=cmd_project_test)
+
+    p_service = sub.add_parser(
+        "service",
+        help="manage long-running Host services (start/status/stop/restart/logs/health)",
+    )
+    service_sub = p_service.add_subparsers(dest="service_command", required=True)
+
+    p_service_start = service_sub.add_parser(
+        "start", help="start a Host project as a managed background service"
+    )
+    p_service_start.add_argument("dir", nargs="?", default=".", help="project directory (default: .)")
+    p_service_start.add_argument("--name", default=None, help="service name (default: project name)")
+    p_service_start.add_argument("--port", type=int, default=0, help="listen port (0 = auto allocate free port)")
+    p_service_start.add_argument("--network", choices=("deny", "allow"), default="deny")
+    p_service_start.add_argument("--workspace", choices=("ro", "rw"), default="ro")
+    health_group = p_service_start.add_mutually_exclusive_group()
+    health_group.add_argument("--health-url", default=None, help="HTTP health URL; {port} placeholder supported")
+    health_group.add_argument("--health-tcp", default=None, help="TCP health address host:port; {port} supported")
+    health_group.add_argument("--health-command", default=None, help="health command string (shlex split, exit 0 = healthy)")
+    p_service_start.add_argument("--health-interval-ms", type=int, default=300)
+    p_service_start.add_argument("--start-timeout-ms", type=int, default=5000)
+    p_service_start.add_argument("--graceful-timeout-ms", type=int, default=3000)
+    p_service_start.add_argument("--restart-policy", choices=("never", "on-failure"), default="never")
+    p_service_start.add_argument("--max-restarts", type=int, default=0)
+    p_service_start.add_argument("--log-max-bytes", type=int, default=1_000_000)
+    p_service_start.add_argument("--log-backups", type=int, default=2)
+    p_service_start.add_argument("--json", action="store_true")
+    p_service_start.add_argument("service_args", nargs="*", help="arguments forwarded to the Host entry (use -- before them)")
+    p_service_start.set_defaults(func=cmd_service_start)
+
+    p_service_status = service_sub.add_parser("status", help="show recorded service state")
+    p_service_status.add_argument("dir", nargs="?", default=".")
+    p_service_status.add_argument("--name", default=None)
+    p_service_status.add_argument("--json", action="store_true")
+    p_service_status.set_defaults(func=cmd_service_status)
+
+    p_service_stop = service_sub.add_parser("stop", help="gracefully stop a service (then force kill on timeout)")
+    p_service_stop.add_argument("dir", nargs="?", default=".")
+    p_service_stop.add_argument("--name", default=None)
+    p_service_stop.add_argument("--timeout-ms", type=int, default=None)
+    p_service_stop.add_argument("--json", action="store_true")
+    p_service_stop.set_defaults(func=cmd_service_stop)
+
+    p_service_restart = service_sub.add_parser("restart", help="stop then start using the recorded service spec")
+    p_service_restart.add_argument("dir", nargs="?", default=".")
+    p_service_restart.add_argument("--name", default=None)
+    p_service_restart.add_argument("--json", action="store_true")
+    p_service_restart.set_defaults(func=cmd_service_restart)
+
+    p_service_logs = service_sub.add_parser("logs", help="show captured service logs (bounded tail)")
+    p_service_logs.add_argument("dir", nargs="?", default=".")
+    p_service_logs.add_argument("--name", default=None)
+    p_service_logs.add_argument("--lines", type=int, default=100)
+    p_service_logs.add_argument("--json", action="store_true")
+    p_service_logs.set_defaults(func=cmd_service_logs)
+
+    p_service_health = service_sub.add_parser("health", help="run the configured live health check")
+    p_service_health.add_argument("dir", nargs="?", default=".")
+    p_service_health.add_argument("--name", default=None)
+    p_service_health.add_argument("--timeout-ms", type=int, default=1000)
+    p_service_health.add_argument("--json", action="store_true")
+    p_service_health.set_defaults(func=cmd_service_health)
 
     p_internal = sub.add_parser(
         "internal", help="AI / acceptance pipeline (manifest, evidence, agent)"

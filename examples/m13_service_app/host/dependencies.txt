@@ -1,0 +1,1 @@
+# No third-party dependencies: this fixture only uses the Python standard library.

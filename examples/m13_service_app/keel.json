@@ -1,0 +1,8 @@
+{
+  "schema": "keel.project.v1",
+  "name": "m13_service_app",
+  "host": {
+    "entry": "host/main.py",
+    "dependencies": "host/dependencies.txt"
+  }
+}
