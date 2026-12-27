@@ -124,6 +124,7 @@ class _Supervisor:
         self._watchdog_fd: int | None = None
         self.port = int(self.spec["port"])
         self.restart_count = 0
+        self.healthy_since: float | None = None
         self.phase = "starting"
         self.started_at = utc_now_iso()
         self.child_started_at = time.monotonic()
@@ -540,11 +541,13 @@ class _Supervisor:
             self._write_state(status="running", pid=self._state_pid(), exit_code=None)
         else:
             self.phase = "starting"
+            self.healthy_since = None
             self._write_state(status="starting", pid=self._state_pid(), exit_code=None)
         health_interval = max(0.05, int(self.spec.get("health_interval_ms", 300)) / 1000.0)
-        # Give the Host a short startup window before the first probe so a
-        # fixture that binds then exits almost immediately is observed as
-        # crashed instead of being reported ready during a microsecond race.
+        # Give the Host a short startup window before the first probe and
+        # require the first healthy observation to stay up briefly before
+        # reporting ready; a process that exits right after binding is then
+        # deterministically reported as crashed rather than ready.
         next_health = time.monotonic() + min(0.2, health_interval)
         try:
             while True:
@@ -580,6 +583,7 @@ class _Supervisor:
                     ):
                         self.restart_count += 1
                         self.phase = "restarting"
+                        self.healthy_since = None
                         self._write_state(
                             status="restarting",
                             pid=None,
@@ -620,6 +624,14 @@ class _Supervisor:
                     return 0
 
                 now = time.monotonic()
+                if (
+                    self.health_spec is not None
+                    and self.phase != "running"
+                    and self.healthy_since is not None
+                    and now - self.healthy_since >= 0.18
+                ):
+                    self.phase = "running"
+                    self._write_state(status="running", pid=self._state_pid(), exit_code=None)
                 if self.wall_ms is not None and (now - self.child_started_at) * 1000.0 > self.wall_ms:
                     return self._finish_limit_exceeded("wall", force=False)
                 if self.mem_mb is not None and now >= self.next_mem_check:
@@ -643,7 +655,10 @@ class _Supervisor:
                         "error": result["error"],
                     }
                     if result["ok"]:
-                        self.phase = "running"
+                        if self.healthy_since is None:
+                            self.healthy_since = now
+                    else:
+                        self.healthy_since = None
                     status = "running" if self.phase == "running" else self.phase
                     self._write_state(status=status, pid=self._state_pid(), exit_code=None)
                     next_health = now + health_interval
