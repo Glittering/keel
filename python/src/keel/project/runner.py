@@ -89,6 +89,9 @@ def _run_sandboxed(
             writable_dir=tmp_dir,
             allow_network=policy.network == "allow",
             allow_workspace_write=policy.workspace == "rw",
+            read_paths=policy.read_paths,
+            write_paths=policy.write_paths,
+            allow_subprocess=policy.subprocess == "allow",
         )
         env = os.environ.copy()
         env.update(

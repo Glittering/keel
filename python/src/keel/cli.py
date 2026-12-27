@@ -181,6 +181,7 @@ def _project_policy(args: argparse.Namespace):
             kwargs[attr] = value
     if getattr(args, "long_running", False):
         kwargs["long_running"] = True
+    kwargs.update(_capability_kwargs(args))
     return Policy(**kwargs)
 
 
@@ -281,6 +282,12 @@ def cmd_service_start(args: argparse.Namespace) -> int:
             log_max_bytes=int(args.log_max_bytes),
             log_backups=int(args.log_backups),
             args=forwarded,
+            read_paths=tuple(getattr(args, "allow_read", None) or ()),
+            write_paths=tuple(getattr(args, "allow_write", None) or ()),
+            network_targets=tuple(getattr(args, "network_target", None) or ()),
+            ports=tuple(getattr(args, "allow_port", None) or ()),
+            subprocess=getattr(args, "subprocess", None) or "deny",
+            dependency_sources=tuple(getattr(args, "dependency_source", None) or ("local",)),
         )
     except (ServiceError, ProjectError) as exc:
         return _print_service_error(exc)
@@ -456,6 +463,26 @@ def cmd_core_build(args: argparse.Namespace) -> int:
     return cmd_build(build_args)
 
 
+def _capability_kwargs(args: argparse.Namespace):
+    kwargs = {}
+    network_targets = tuple(getattr(args, "network_target", None) or ())
+    ports = tuple(getattr(args, "allow_port", None) or ())
+    read_paths = tuple(getattr(args, "allow_read", None) or ())
+    write_paths = tuple(getattr(args, "allow_write", None) or ())
+    subprocess = getattr(args, "subprocess", None)
+    if read_paths:
+        kwargs["read_paths"] = read_paths
+    if write_paths:
+        kwargs["write_paths"] = write_paths
+    if network_targets:
+        kwargs["network_targets"] = network_targets
+    if ports:
+        kwargs["ports"] = ports
+    if subprocess is not None:
+        kwargs["subprocess"] = subprocess
+    return kwargs
+
+
 def _policy_from_args(args: argparse.Namespace):
     from .policy import Policy
 
@@ -465,8 +492,9 @@ def _policy_from_args(args: argparse.Namespace):
     wall_ms = getattr(args, "wall_ms", None)
     cpu_ms = getattr(args, "cpu_ms", None)
     mem_mb = getattr(args, "mem_mb", None)
+    capabilities = _capability_kwargs(args)
     if long_running and wall_ms is None and cpu_ms is None:
-        base = Policy(network=network, workspace=workspace, long_running=True)
+        base = Policy(network=network, workspace=workspace, long_running=True, **capabilities)
         return base.with_quota(mem_mb=mem_mb)
     if long_running:
         # Explicit --wall-ms/--cpu-ms can still cap a long-running profile;
@@ -477,8 +505,9 @@ def _policy_from_args(args: argparse.Namespace):
             wall_ms=wall_ms,
             cpu_ms=cpu_ms,
             mem_mb=512 if mem_mb is None else mem_mb,
+            **capabilities,
         )
-    return Policy(network=network, workspace=workspace).with_quota(
+    return Policy(network=network, workspace=workspace, **capabilities).with_quota(
         wall_ms=wall_ms,
         cpu_ms=cpu_ms,
         mem_mb=mem_mb,
@@ -866,6 +895,45 @@ def _add_quota_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="service mode: no wall/CPU quota (memory quota still applies); e.g. web servers",
     )
+    _add_capability_args(parser)
+
+
+def _add_capability_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--allow-read",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="capability: additional filesystem path allowed for reads (repeatable)",
+    )
+    parser.add_argument(
+        "--allow-write",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="capability: additional filesystem path allowed for writes (repeatable)",
+    )
+    parser.add_argument(
+        "--subprocess",
+        choices=("deny", "allow"),
+        default=None,
+        help="capability: whether the sandboxed process may fork/spawn subprocesses (default: deny)",
+    )
+    parser.add_argument(
+        "--allow-port",
+        action="append",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="capability: allowed listen port (repeatable; service runtime admission)",
+    )
+    parser.add_argument(
+        "--network-target",
+        action="append",
+        default=None,
+        metavar="HOST",
+        help="capability: allowed network target host (repeatable; service runtime admission)",
+    )
 
 
 def _add_manifest_parser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
@@ -1162,6 +1230,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_project_run.add_argument("--cpu-ms", type=int, default=None)
     p_project_run.add_argument("--mem-mb", type=int, default=None)
     p_project_run.add_argument("--long-running", action="store_true")
+    _add_capability_args(p_project_run)
     p_project_run.add_argument("args", nargs="*", help="arguments forwarded to the Host entry (use -- before them)")
     p_project_run.set_defaults(func=cmd_project_run)
 
@@ -1175,6 +1244,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_project_test.add_argument("--cpu-ms", type=int, default=None)
     p_project_test.add_argument("--mem-mb", type=int, default=None)
     p_project_test.add_argument("--long-running", action="store_true")
+    _add_capability_args(p_project_test)
     p_project_test.set_defaults(func=cmd_project_test)
 
     p_service = sub.add_parser(
@@ -1202,6 +1272,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_service_start.add_argument("--max-restarts", type=int, default=0)
     p_service_start.add_argument("--log-max-bytes", type=int, default=1_000_000)
     p_service_start.add_argument("--log-backups", type=int, default=2)
+    _add_capability_args(p_service_start)
+    p_service_start.add_argument(
+        "--dependency-source",
+        action="append",
+        choices=("local", "pypi", "git", "url"),
+        default=None,
+        help="capability: allowed dependency provenance (repeatable; default local; no auto-install)",
+    )
     p_service_start.add_argument("--json", action="store_true")
     p_service_start.add_argument("service_args", nargs="*", help="arguments forwarded to the Host entry (use -- before them)")
     p_service_start.set_defaults(func=cmd_service_start)

@@ -41,3 +41,27 @@
   - `keel run --long-running` / `keel project run --long-running` 为兼容 M10 旧测试仍保留，不具备 Service Runtime 的 state/日志/健康/重启管理；测试确认 Batch 路径不会创建 `.keel/services` 状态；Service Runtime 是受管长驻服务的唯一生命周期入口；
   - 服务无 TLS/鉴权/持久化（示例与 Runtime 基础能力范围）；Linux `.so`/`bwrap` 尚未实机验证；
   - 长稳、重启循环、孤儿进程清理、内存限制、端口占用后重启等留待 P4.3 专项覆盖；能力白名单（读写路径/网络目标/监听端口/子进程）留待 P4.2。
+
+## P4.2 能力权限模型与平台隔离测试（已完成）
+
+- **红测**：先提交 `tests/test_m13_capabilities.py`（`c60cec1 test(m13-p4.2): 能力权限模型与真实隔离红测`），8 项测试覆盖 Policy 能力默认/校验、macOS/旧 profile 兼容、macOS/Linux `build_sandbox` argv、真实 macOS 路径读写隔离、默认拒绝子进程与显式允许、真实网络 deny/allow、Service 端口白名单/冲突、Service 网络目标准入与能力记录。红测阶段在功能未实现时失败（`/tmp/m13_p42_red.log`）；实现后 8 项全部通过（`/tmp/m13_p42_run4.log`，3.041s）。
+- **实现内容**：
+  - `python/src/keel/policy.py`：`Policy` 新增 `read_paths`、`write_paths`、`network_targets`、`ports`、`subprocess`、`dependency_sources` 字段与校验；默认 `read_paths=()`、`write_paths=()`、`network_targets=()`、`ports=()`、`subprocess=deny`、`dependency_sources=("local",)`；保留旧 `to_dict()` 形状兼容既有报告/测试，新增 `capabilities_dict()` 返回完整能力字段；`with_quota()`/`with_permissions()` 保留新字段。
+  - `python/src/keel/sandbox.py`：`macos_profile` 新增 `read_paths/write_paths/read_deny_roots/allow_subprocess`，默认参数保持旧 M1 profile 字符串兼容；`build_sandbox` 新增 `read_paths/write_paths/allow_subprocess`，默认参数保持旧 argv 兼容；Linux 新增 restricted `bwrap` argv 构造（`--tmpfs /` + `--ro-bind` 可读根白名单 + `--bind` 可写白名单 + `--proc`/`--dev` + `--unshare-net`）。
+  - `python/src/keel/{runner.py,project/runner.py}`：调用 `build_sandbox` 时传入策略能力字段，Batch `keel run`/`keel project run` 默认最小权限生效。
+  - `python/src/keel/cli.py`：新增能力参数 `--allow-read`、`--allow-write`、`--subprocess deny|allow`、`--allow-port`、`--network-target`，接入 `run/build/optimize` 配额参数入口、`project run/test`、`service start`；`service start` 额外支持 `--dependency-source`。
+  - `python/src/keel/service/runtime.py` 与 `_supervisor.py`：`service start` 校验并记录完整能力字段到 `spec.json`/`state.json`；`--allow-port` 非空时只允许白名单端口（`--port 0` 从白名单选空闲端口；指定非白名单端口报 `service.port_not_allowed`；白名单均占用/指定占用报 `service.port_conflict`）；`--network-target` 必须同时 `--network allow`，健康检查目标 host 不在白名单报 `service.network_target_not_allowed`（回环 `127.0.0.1`/`localhost`/`::1` 互认）；`restart` 沿用 spec 能力字段。
+- **平台实测与实现折中（必须如实看待）**：
+  - **macOS `sandbox-exec` 过滤式读规则限制**：本机 Darwin arm64 `/usr/bin/sandbox-exec` 上直接使用过滤式 `(allow file-read* (subpath ...))` 会 SIGABRT（实验见 `(allow file-read* (subpath ...))` 与 `file-read-data` 过滤式 allow 均崩溃），而 `(deny file-read* (subpath "/"))` 会导致 Python/exec 无法启动。因此 restricted `read_paths` 实现为：保留宽泛 `(allow file-read*)` 基础，随后对 workspace 父目录 `(deny file-read* (subpath ...))`，再对精确能力根（运行时根 + Keel 源码包根目录 `python/src`（editable/source 安装运行 `python -m keel...` 必需）+ workspace + writable_dir + 显式读写路径，含 resolve 路径）逐条 `(allow file-read* (subpath ...))`；并为被拒绝祖先目录内的允许根补充 `(allow file-read-metadata (literal <ancestor>))` 仅用于路径穿越。
+  - **隔离范围声明**：该 macOS 实现**不是完整文件系统白名单**，不能宣称等同于“仅允许读白名单目录”。真实测试验证的是 workspace 父目录树内 secret sibling 读取/写入被拒、允许的额外读写路径可访问、默认项目运行拒绝额外读路径和写入项目目录；workspace 父目录树之外的其他系统路径仍受宽泛基础读规则影响。该限制源于当前 macOS `sandbox-exec` 平台行为，不是测试门槛降低，已在 `sandbox.py`/`policy.py` 与本文档明确标注。
+  - **路径穿越回归修复**：首次实现 restricted read 后旧 9 模块回归中 `tests.test_m5_cli_surface.test_run_summary_is_compact_and_verbose_has_details` 失败（`/tmp/m13_p42_old_reg.log`）：workspace 位于仓库内，被拒绝的仓库父目录同时是 `.venv` 祖先目录，Python 启动时对 `.venv/bin/` 的 realpath/元数据访问报 `Operation not permitted`。修复为对被拒绝祖先目录补充 literal metadata 允许（只允许遍历/元数据，不放开文件内容读取），修复后该回归通过（`/tmp/m13_p42_old_reg2.log`）；未修改旧测试门槛。
+  - **子进程限制**：macOS restricted profile 使用 `(deny process-fork)`（保留启动解释器所需的 `(allow process-exec)`）；真实测试验证默认 `subprocess.run` 触发 `PermissionError`，显式 `--subprocess allow` 成功运行子进程。Linux 上 `allow_subprocess=False` 目前仅设置 warning，不宣称内核级强制。
+  - **网络与端口**：macOS 真实测试验证默认网络拒绝、`--network allow --network-target 127.0.0.1` 成功请求本地 HTTP；端口白名单与网络目标白名单为 **Service Runtime 运行时准入 + 状态记录**，macOS `sandbox-exec` 无端口/细粒度目标内核过滤，不宣称等价隔离。
+  - **Linux `bwrap`**：本机 macOS 无 `bwrap`，Linux restricted `bwrap` argv 仅通过单元测试断言（`--unshare-net`、`--tmpfs /`、不含 `--ro-bind / /`、包含 workspace/write pair）；**Linux 实机隔离测试未执行/未验证**，不伪造结果，待有 `bwrap` 的 Linux 环境安装后实测。
+  - **依赖来源**：`dependency_sources` 目前仅做 Policy 枚举校验与 Service spec/state 记录（`local` 默认，支持 `pypi/git/url` 枚举）；Keel 自身不下载/安装依赖，未实现来源下载隔离。
+- **测试结果**：
+  - `PYTHONPATH=python/src .venv/bin/python -m unittest tests.test_m13_capabilities -v`：**8 tests OK**（3.041s，`/tmp/m13_p42_run4.log`）。
+  - M13 回归（core_abi/project/host_apps/service/capabilities）：**84 tests OK**（34.969s，`/tmp/m13_p42_m13_reg2.log`）。
+  - 旧 9 模块回归（m10_permissions/m12_core_cli/m12_core1_array_boundary/m5_cli_surface/m9_core_cli/m9_core_data/m9_core_ir/m9_core_native/m9_core_types）：**79 tests OK**（37.108s，`/tmp/m13_p42_old_reg2.log`）。
+  - `tests.test_policy_sandbox`：**12 tests OK**（`/tmp/m13_p42_policy_reg.log`）。
+- **CI 与后续**：现有 `.github/workflows/ci.yml` 的六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）`python -m unittest discover -s tests` 已自动发现并运行 `tests.test_m13_capabilities`（macOS runner 执行真实 sandbox 测试；Linux runner 仅执行平台无关断言，macOS 真实分支会 Skip；Linux bwrap 实机能力测试尚未实现，故未新增独立作业以免伪造覆盖）；CI 实际运行结果待推送后由远端流水线验证。P4.3 继续做 Batch 全回归、长稳/崩溃/重启循环/内存限制/孤儿清理与 Phase 4 出口门。

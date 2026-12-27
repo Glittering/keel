@@ -450,6 +450,9 @@ def _run_core1_script(
             writable_dir=tmp_dir,
             allow_network=policy.network == "allow",
             allow_workspace_write=policy.workspace == "rw",
+            read_paths=policy.read_paths,
+            write_paths=policy.write_paths,
+            allow_subprocess=policy.subprocess == "allow",
         )
         sandbox_build_ms = (time.monotonic() - t_sandbox0) * 1000.0
         env = os.environ.copy()
@@ -757,6 +760,9 @@ def run_script(
             writable_dir=tmp_dir,
             allow_network=policy.network == "allow",
             allow_workspace_write=policy.workspace == "rw",
+            read_paths=policy.read_paths,
+            write_paths=policy.write_paths,
+            allow_subprocess=policy.subprocess == "allow",
         )
         sandbox_build_ms = (time.monotonic() - t_sandbox0) * 1000.0
 

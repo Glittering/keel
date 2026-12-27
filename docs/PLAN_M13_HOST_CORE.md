@@ -11,7 +11,7 @@
 - [x] **Phase 1：Host 与 Core-1 最小互操作**（已完成，2026-12-27，`docs/M13_PHASE1_RESULT.md`）
 - [x] Phase 2：Keel 双层项目结构（已完成，2026-12-27，`docs/M13_PHASE2_RESULT.md`）
 - [x] Phase 3：Host 应用开发能力（爬虫 / Web API / 混合计算）
-- [ ] Phase 4：Service Runtime 与能力授权（P4.1 已完成；P4.2–P4.3 待办）
+- [ ] Phase 4：Service Runtime 与能力授权（P4.1、P4.2 已完成；P4.3 待办）
 - [ ] Phase 5：AI 项目构建与优化工作流
 - [ ] Phase 6：完整回归、性能评估与三大真实任务总验收
 
@@ -43,7 +43,7 @@
 | M13-P3.2 | 3 | 纯 Host Web API 示例与生命周期验收 | `examples/m13_web_api/`、同上 | 已完成 |
 | M13-P3.3 | 3 | Host+Core-1 混合计算 API 示例与链路基准 | `examples/m13_mixed_analytics/`、同上 | 已完成 |
 | M13-P4.1 | 4 | 独立 Service Runtime 生命周期管理 | `tests/test_m13_service.py`、`examples/` 服务 fixture | 已完成 |
-| M13-P4.2 | 4 | 能力授权模型 + macOS/Linux 隔离测试 | `tests/test_m13_capabilities.py` | 待办 |
+| M13-P4.2 | 4 | 能力授权模型 + macOS/Linux 隔离测试 | `tests/test_m13_capabilities.py` | 已完成（Linux 实机未测，见 Phase 4 文档） |
 | M13-P4.3 | 4 | Batch 回归、崩溃/重启/端口/长稳测试 | `tests/test_m13_service.py`、旧测试 | 待办 |
 | M13-P5.1 | 5 | AI 工作流、项目模板、`skills/keel` 文档 | 文档检查测试、`examples/` 模板 | 待办 |
 | M13-P5.2 | 5 | AI 项目构建评测 harness 与真实指标 | `bench/m13_ai/`、`tests/test_m13_ai_workflow.py` | 待办 |
@@ -166,7 +166,7 @@ my_project/
   - 服务启动默认最小能力；不允许通过 Batch `keel run --long-running` 绕过 Service Runtime 的权限/管理。
 - **验收**：真实 HTTP 服务 fixture 覆盖启动、持续运行、多次请求、正常停止、优雅退出、异常退出/崩溃记录、重启、日志、端口冲突、子进程退出；状态/日志实时可观察；不破坏 Batch。
 
-### M13-P4.2 能力权限模型与平台隔离测试（待办）
+### M13-P4.2 能力权限模型与平台隔离测试（已完成）
 - **做什么**：在 `policy.py`/`sandbox.py` 增加能力字段：文件系统读写路径白名单（区分读/写）、网络能力/目标范围、监听端口白名单、子进程能力、资源配额、依赖允许来源；Batch 默认最小权限，Service 显式申请并记录在项目/服务配置；macOS `sandbox-exec` 与 Linux `bwrap` 实现/适配；对平台无法内核级精确限制的项（如 macOS 端口白名单/细粒度网络目标）做运行时准入 + 实测证明并如实文档化，不宣称等价隔离。
 - **验收**：路径越权读/写拒绝、网络拒绝/允许、端口越权/冲突、子进程越权拒绝在真实测试中验证；Batch 默认策略回归；分别记录 macOS 与 Linux 实机测试结果（Linux 无 bwrap 环境明确标记未测/安装后测试，不伪造）；CI 增加对应作业（如可行）。
 

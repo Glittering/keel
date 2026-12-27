@@ -172,6 +172,12 @@ class _Supervisor:
             "capabilities": {
                 "network": self.spec.get("network", "deny"),
                 "workspace": self.spec.get("workspace", "ro"),
+                "read_paths": list(self.spec.get("read_paths", [])),
+                "write_paths": list(self.spec.get("write_paths", [])),
+                "network_targets": list(self.spec.get("network_targets", [])),
+                "ports": list(self.spec.get("ports", [])),
+                "subprocess": self.spec.get("subprocess", "deny"),
+                "dependency_sources": list(self.spec.get("dependency_sources", ["local"])),
             },
             "stop_reason": stop_reason,
         }
@@ -208,6 +214,9 @@ class _Supervisor:
             writable_dir=self.tmp_dir,
             allow_network=self.spec.get("network", "deny") == "allow",
             allow_workspace_write=self.spec.get("workspace", "ro") == "rw",
+            read_paths=tuple(self.spec.get("read_paths", [])),
+            write_paths=tuple(self.spec.get("write_paths", [])),
+            allow_subprocess=self.spec.get("subprocess", "deny") == "allow",
         )
         return list(plan.argv)
 

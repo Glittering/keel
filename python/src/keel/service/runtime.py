@@ -6,9 +6,10 @@ import os
 import re
 import signal
 import socket
-import subprocess
+import subprocess as _subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -170,7 +171,14 @@ def start_service(
     log_backups: int = 2,
     args: list[str] | None = None,
     wait_ready: bool = True,
+    read_paths: list[str] | tuple[str, ...] = (),
+    write_paths: list[str] | tuple[str, ...] = (),
+    network_targets: list[str] | tuple[str, ...] = (),
+    ports: list[int] | tuple[int, ...] = (),
+    subprocess: str = "deny",
+    dependency_sources: list[str] | tuple[str, ...] = ("local",),
 ) -> dict[str, Any]:
+    from ..policy import Policy
     from ..project import build_project, discover_project
 
     root = Path(project_root).expanduser().resolve()
@@ -192,6 +200,55 @@ def start_service(
             "service.invalid_option",
             f"restart_policy 只能是 never 或 on-failure：{restart_policy!r}",
         )
+    try:
+        capability_policy = Policy(
+            network=network,
+            workspace=workspace,
+            read_paths=tuple(read_paths),
+            write_paths=tuple(write_paths),
+            network_targets=tuple(network_targets),
+            ports=tuple(ports),
+            subprocess=subprocess,
+            dependency_sources=tuple(dependency_sources),
+        )
+    except ValueError as exc:
+        raise ServiceError("service.invalid_option", f"能力配置不合法：{exc}") from exc
+    capability_policy = capability_policy.with_permissions(
+        network=network,
+        workspace=workspace,
+        read_paths=tuple(read_paths),
+        write_paths=tuple(write_paths),
+        network_targets=tuple(network_targets),
+        ports=tuple(ports),
+        subprocess=subprocess,
+        dependency_sources=tuple(dependency_sources),
+    )
+    if capability_policy.network_targets and network != "allow":
+        raise ServiceError(
+            "service.invalid_option",
+            "--network-target 需要同时显式 --network allow",
+            hint="显式开放网络并列出允许目标，或去掉 --network-target",
+        )
+    if capability_policy.network_targets and health_spec:
+        target_host: str | None = None
+        kind = health_spec.get("type")
+        if kind == "http":
+            target_host = urllib.parse.urlparse(str(health_spec.get("url", ""))).hostname
+        elif kind == "tcp":
+            host_text = str(health_spec.get("address", ""))
+            target_host = host_text.rsplit(":", 1)[0] or None
+        if target_host:
+            allowed_targets = set(capability_policy.network_targets)
+            loopback = {"127.0.0.1", "localhost", "::1"}
+            allowed = target_host in allowed_targets or (
+                target_host in loopback and bool(allowed_targets & loopback)
+            )
+            if not allowed:
+                raise ServiceError(
+                    "service.network_target_not_allowed",
+                    f"健康检查目标 {target_host} 不在允许网络目标白名单 {sorted(allowed_targets)} 中",
+                    hint="在 --network-target 中加入该主机，或修改健康检查地址",
+                )
     if int(max_restarts) < 0:
         raise ServiceError("service.invalid_option", "max_restarts 不能为负数")
     if int(log_max_bytes) < 128:
@@ -215,7 +272,33 @@ def start_service(
     requested_port = int(port or 0)
     if requested_port < 0 or requested_port > 65535:
         raise ServiceError("service.invalid_port", f"端口超出范围：{requested_port}")
-    if requested_port == 0:
+    allowed_ports = list(capability_policy.ports)
+    if allowed_ports:
+        if requested_port == 0:
+            allocated_port = 0
+            for candidate in allowed_ports:
+                try:
+                    _check_port_available(candidate)
+                except ServiceError:
+                    continue
+                allocated_port = candidate
+                break
+            if not allocated_port:
+                raise ServiceError(
+                    "service.port_conflict",
+                    f"允许端口白名单 {allowed_ports} 均被占用或无法监听",
+                    hint="释放白名单端口，或用 --allow-port 追加可用端口",
+                )
+        else:
+            if requested_port not in allowed_ports:
+                raise ServiceError(
+                    "service.port_not_allowed",
+                    f"端口 {requested_port} 不在允许端口白名单 {allowed_ports} 中",
+                    hint="用 --allow-port 显式放行该端口，或改用白名单内端口",
+                )
+            _check_port_available(requested_port)
+            allocated_port = requested_port
+    elif requested_port == 0:
         allocated_port = _allocate_free_port()
     else:
         _check_port_available(requested_port)
@@ -240,6 +323,12 @@ def start_service(
         "port": allocated_port,
         "network": network,
         "workspace": workspace,
+        "read_paths": list(capability_policy.read_paths or ()),
+        "write_paths": list(capability_policy.write_paths or ()),
+        "network_targets": list(capability_policy.network_targets or ()),
+        "ports": list(capability_policy.ports or ()),
+        "subprocess": capability_policy.subprocess,
+        "dependency_sources": list(capability_policy.dependency_sources or ()),
         "healthcheck": health_spec,
         "health_interval_ms": int(health_interval_ms),
         "start_timeout_ms": int(start_timeout_ms),
@@ -258,13 +347,13 @@ def start_service(
     existing_pythonpath = env.get("PYTHONPATH")
     env["PYTHONPATH"] = python_src + ((os.pathsep + existing_pythonpath) if existing_pythonpath else "")
     try:
-        proc = subprocess.Popen(
+        proc = _subprocess.Popen(
             [sys.executable, "-m", "keel.service._supervisor", str(spec_path)],
             cwd=str(project.root),
             env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdin=_subprocess.DEVNULL,
+            stdout=_subprocess.DEVNULL,
+            stderr=_subprocess.DEVNULL,
             start_new_session=True,
             close_fds=True,
         )
@@ -414,6 +503,12 @@ def restart_service(project_root: str | Path, name: str | None = None) -> dict[s
         log_max_bytes=int(spec.get("log_max_bytes", 1_000_000)),
         log_backups=int(spec.get("log_backups", 2)),
         args=list(spec.get("args", [])),
+        read_paths=list(spec.get("read_paths", [])),
+        write_paths=list(spec.get("write_paths", [])),
+        network_targets=list(spec.get("network_targets", [])),
+        ports=list(spec.get("ports", [])),
+        subprocess=str(spec.get("subprocess", "deny")),
+        dependency_sources=list(spec.get("dependency_sources", ["local"])),
     )
 
 
