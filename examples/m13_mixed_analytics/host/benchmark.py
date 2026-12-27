@@ -40,14 +40,14 @@ def make_values(n: int) -> list[float]:
     return [math.sin(i * 0.001) * 100.0 + (i % 17) * 0.1 for i in range(n)]
 
 
-def _measure(fn, repeats: int, warmup: int) -> list[float]:
+def _measure(fn, repeats: int, warmup: int, *, clock=time.perf_counter) -> list[float]:
     for _ in range(warmup):
         fn()
     samples: list[float] = []
     for _ in range(repeats):
-        started = time.perf_counter()
+        started = clock()
         fn()
-        samples.append((time.perf_counter() - started) * 1000.0)
+        samples.append((clock() - started) * 1000.0)
     return samples
 
 
@@ -111,8 +111,15 @@ def benchmark(
             py_result = service.analyze({"values": values, "engine": "python"})
             diff = _max_abs_diff(core_result, py_result)
 
-            py_samples = _measure(lambda: pure_python_summarize(values), repeats, warmup)
-            core_samples = _measure(lambda: service.core1_metrics(values), repeats, warmup)
+            # Compute-only timing uses process CPU time so scheduling stalls on a
+            # shared runner cannot skew the pure-Python vs Core-1 comparison.
+            # Service and HTTP measurements still use wall-clock latency.
+            py_samples = _measure(
+                lambda: pure_python_summarize(values), repeats, warmup, clock=time.process_time
+            )
+            core_samples = _measure(
+                lambda: service.core1_metrics(values), repeats, warmup, clock=time.process_time
+            )
             py_summary = _summary(py_samples)
             core_summary = _summary(core_samples)
 
@@ -196,6 +203,7 @@ def benchmark(
             "cpu_count": os.cpu_count(),
         },
         "sizes": [int(s) for s in sizes],
+        "compute_clock": "process_time",
         "repeats": repeats,
         "warmup": warmup,
         "results": results,
