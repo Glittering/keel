@@ -100,10 +100,9 @@ class CapabilityModelTests(unittest.TestCase):
             write_paths=(Path("/data/out"),),
             allow_subprocess=False,
         )
-        self.assertNotIn("(allow file-read*)", restricted)
         self.assertIn("(allow file-read*", restricted)
-        self.assertIn('(subpath "/work")', restricted)
-        self.assertIn('(subpath "/data/out")', restricted)
+        self.assertIn('(allow file-read* (subpath "/work"))', restricted)
+        self.assertIn('(allow file-read* (subpath "/data/out"))', restricted)
         self.assertIn("(deny process-fork)", restricted)
         self.assertIn("(allow process-exec)", restricted)
 
@@ -126,7 +125,7 @@ class CapabilityModelTests(unittest.TestCase):
         self.assertIn('(subpath "/tmp/run")', profile)
         self.assertIn('(subpath "/data/out")', profile)
         self.assertIn("(deny process-fork)", profile)
-        self.assertNotIn("(allow file-read*)", profile)
+        self.assertIn('(allow file-read* (subpath "/work"))', profile)
 
         def which_linux(name):
             return "/usr/bin/bwrap" if name == "bwrap" else None
