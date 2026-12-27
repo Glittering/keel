@@ -31,6 +31,7 @@ SCHEMA = "keel.m6.ir.v1"
 
 NUMERIC_TYPES = frozenset({"int", "float", "bool"})
 ALLOWED_GLOBALS = frozenset({"len", "range", "enumerate", "zip", "min", "int"})
+OBJECT_GLOBALS = frozenset({"math.log"})
 MAX_TUPLE = 4
 MAX_INLINE_DEPTH = 3
 MAX_HELPER_INSTRS = 64
@@ -70,7 +71,7 @@ BRANCHES = {
     "POP_JUMP_IF_TRUE": True,
 }
 
-LOAD_FASTS = frozenset({"LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_BORROW"})
+LOAD_FASTS = frozenset({"LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_BORROW", "LOAD_DEREF"})
 LOAD_FAST_PAIRS = frozenset({"LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"})
 
 
@@ -139,7 +140,7 @@ def _is_iter_type(type_name: Any) -> bool:
         or type_name == "range"
         or (type_name.startswith("enum<") and type_name.endswith(">"))
         or (type_name.startswith("zip<") and type_name.endswith(">"))
-        or type_name == "str_iter"
+        or type_name in ("str_iter", "obj_iter")
     )
 
 
@@ -284,9 +285,9 @@ def _record_layout_fields(
 
 
 class _SyntheticIns:
-    """Minimal dis.Instruction stand-in for rewritten comprehension loops."""
+    """Minimal dis.Instruction stand-in for rewritten loops."""
 
-    __slots__ = ("offset", "opname", "arg", "argval", "argrepr")
+    __slots__ = ("offset", "opname", "arg", "argval", "argrepr", "payload")
 
     def __init__(
         self,
@@ -296,12 +297,14 @@ class _SyntheticIns:
         arg: int | None = None,
         argval: Any = None,
         argrepr: str = "",
+        payload: Any = None,
     ) -> None:
         self.opname = opname
         self.offset = offset
         self.arg = arg
         self.argval = argval
         self.argrepr = argrepr
+        self.payload = payload
 
 
 def _skip_not_taken(instructions: list[Any], idx: int) -> int:
@@ -646,6 +649,266 @@ def _rewrite_inline_comprehensions(instructions: list[Any]) -> list[Any]:
     return result
 
 
+
+def _feedback_entry(name: str, module_globals: Any) -> dict[str, Any] | None:
+    import builtins
+    import math
+
+    value: Any = None
+    found = False
+    if isinstance(module_globals, Mapping) and name in module_globals:
+        value = module_globals[name]
+        found = True
+    elif hasattr(builtins, name):
+        value = getattr(builtins, name)
+        found = True
+    if not found:
+        return {"name": name, "type": "missing"}
+    if value is math.log:
+        return {"name": name, "type": "builtin_function_or_method", "module_func": "math.log"}
+    for bname in ("len", "range", "enumerate", "zip", "min", "max", "int", "str", "float", "bool"):
+        if value is getattr(builtins, bname, None):
+            return {"name": name, "type": type(value).__name__, "builtin": bname}
+    return {"name": name, "type": type(value).__name__}
+
+
+def _rewrite_genexpr_max(
+    instructions: list[Any],
+    module_globals: Any,
+) -> tuple[list[Any], dict[str, str], dict[str, dict[str, Any]], bool]:
+    """Inline ``max(<generator expression>)`` into a native object loop.
+
+    This covers the reduction shape emitted by CPython for
+    ``max(log(...) - logtotal + route[x + 1][0], x) for x in DAG[idx])``:
+    a closure tuple + generator code object, one loop over the iterable and a
+    tuple-valued maximum reduction.  Anything outside this exact shape is left
+    untouched so the normal front-end reports the original opcode.
+    """
+    if not instructions:
+        return instructions, {}, {}, False
+    max_offset = max(ins.offset for ins in instructions)
+    next_offset = max_offset + 32
+
+    def fresh() -> int:
+        nonlocal next_offset
+        off = next_offset
+        next_offset += 2
+        return off
+
+    result: list[Any] = []
+    extra_locals: dict[str, str] = {}
+    extra_feedback: dict[str, dict[str, Any]] = {}
+    rewritten = False
+    idx = 0
+    while idx < len(instructions):
+        ins = instructions[idx]
+        if not (ins.opname == "LOAD_GLOBAL" and ins.argval == "max"):
+            result.append(ins)
+            idx += 1
+            continue
+        # Match: max; <closure value loads>; BUILD_TUPLE k;
+        # LOAD_CONST <genexpr>; MAKE_FUNCTION; SET_FUNCTION_ATTRIBUTE 8;
+        # <iterable>; GET_ITER; CALL 0; CALL 1.
+        j = idx + 1
+        closure_names: list[str] = []
+        while j < len(instructions) and instructions[j].opname in ("LOAD_FAST", "LOAD_DEREF"):
+            closure_names.append(instructions[j].argval)
+            j += 1
+        if (
+            j + 4 >= len(instructions)
+            or instructions[j].opname != "BUILD_TUPLE"
+            or instructions[j + 1].opname != "LOAD_CONST"
+            or not isinstance(instructions[j + 1].argval, types.CodeType)
+            or instructions[j + 2].opname != "MAKE_FUNCTION"
+            or instructions[j + 3].opname != "SET_FUNCTION_ATTRIBUTE"
+        ):
+            result.append(ins)
+            idx += 1
+            continue
+        k_tuple = instructions[j].argval
+        gen_code = instructions[j + 1].argval
+        if (
+            not isinstance(k_tuple, int)
+            or k_tuple != len(closure_names)
+            or k_tuple != len(gen_code.co_freevars)
+            or gen_code.co_name != "<genexpr>"
+        ):
+            result.append(ins)
+            idx += 1
+            continue
+        free_map = dict(zip(gen_code.co_freevars, closure_names))
+        j += 4
+        iter_start = j
+        while j < len(instructions) and instructions[j].opname != "GET_ITER":
+            if instructions[j].opname in JUMPS or instructions[j].opname in BRANCHES:
+                break
+            j += 1
+        if (
+            j + 2 >= len(instructions)
+            or instructions[j].opname != "GET_ITER"
+            or instructions[j + 1].opname != "CALL" or instructions[j + 1].arg not in (0, None)
+            or instructions[j + 2].opname != "CALL" or instructions[j + 2].arg != 1
+        ):
+            result.append(ins)
+            idx += 1
+            continue
+        iterable = instructions[iter_start:j]
+
+        # Locate the single FOR_ITER in the nested generator and its body up
+        # to YIELD_VALUE.
+        gen_ins = list(dis.get_instructions(gen_code))
+        for_idx = None
+        for gi, g in enumerate(gen_ins):
+            if g.opname == "FOR_ITER":
+                for_idx = gi
+                break
+        if for_idx is None or for_idx + 2 >= len(gen_ins):
+            result.append(ins)
+            idx += 1
+            continue
+        g_store = gen_ins[for_idx + 1]
+        if g_store.opname == "STORE_FAST_LOAD_FAST":
+            g_names = g_store.argval
+            if not isinstance(g_names, tuple) or len(g_names) != 2:
+                result.append(ins)
+                idx += 1
+                continue
+            loop_var = g_names[0]
+            body_start = for_idx + 1
+            body_prefix = [g_store]
+        elif g_store.opname == "STORE_FAST":
+            loop_var = g_store.argval
+            body_start = for_idx + 2
+            body_prefix = []
+        else:
+            result.append(ins)
+            idx += 1
+            continue
+        yield_idx = None
+        for gi in range(body_start, len(gen_ins)):
+            if gen_ins[gi].opname == "YIELD_VALUE":
+                yield_idx = gi
+                break
+            if gen_ins[gi].opname in ("RETURN_VALUE", "RETURN_CONST"):
+                break
+        if yield_idx is None:
+            result.append(ins)
+            idx += 1
+            continue
+        body = gen_ins[body_start:yield_idx]
+        # If loop var was stored+loaded fused, skip the fused load too; the
+        # prefix instruction is replaced by a plain STORE_FAST later.
+        body_clean: list[Any] = []
+        for b in body:
+            if b is g_store:
+                continue
+            body_clean.append(b)
+        if g_store.opname == "STORE_FAST_LOAD_FAST":
+            # STORE_FAST_LOAD_FAST stores then loads loop var: our loop body
+            # starts with LOAD_FAST hidden_x in the first expression, so keep
+            # the load semantics by prepending it.
+            if body_clean:
+                body_clean.insert(0, _SyntheticIns("LOAD_FAST", fresh(), argval=loop_var))
+        # Find simple `x or default` branch sequence in the body.
+        processed_body: list[Any] = []
+        bi = 0
+        while bi < len(body_clean):
+            b = body_clean[bi]
+            if (
+                b.opname == "COPY"
+                and bi + 7 < len(body_clean)
+                and body_clean[bi + 1].opname == "TO_BOOL"
+                and body_clean[bi + 2].opname == "POP_JUMP_IF_TRUE"
+                and body_clean[bi + 3].opname == "POP_TOP"
+                and body_clean[bi + 4].opname == "LOAD_CONST"
+            ):
+                target = body_clean[bi + 2].argval
+                default_const = body_clean[bi + 4].argval
+                # Find target index (instruction after target offset).
+                target_pos = None
+                for bj in range(bi + 5, len(body_clean)):
+                    if body_clean[bj].offset == target:
+                        target_pos = bj
+                        break
+                if target_pos is not None:
+                    processed_body.append(
+                        _SyntheticIns("KEEL_OBJ_OR", fresh(), payload=default_const)
+                    )
+                    bi = target_pos
+                    continue
+            processed_body.append(b)
+            bi += 1
+
+        # Build hidden locals and emitted bytecode.
+        serial = next_offset
+        acc_name = f"__keel_max_acc_{serial}"
+        x_name = f"__keel_max_x_{serial}"
+        extra_locals[acc_name] = "pobj"
+        extra_locals[x_name] = "pobj"
+        header_off = fresh()
+        done_off = fresh()
+
+        # Re-emit iterable expression with fresh offsets (no closure semantics
+        # needed in parent after normalization handled in main builder).
+        for it in iterable:
+            result.append(
+                _SyntheticIns(
+                    it.opname, fresh(), arg=it.arg if isinstance(it.arg, int) else None,
+                    argval=it.argval, argrepr=getattr(it, "argrepr", ""),
+                )
+            )
+        result.append(_SyntheticIns("KEEL_NULL", fresh(), argval=acc_name))
+        result.append(_SyntheticIns("GET_ITER", fresh()))
+        result.append(_SyntheticIns("FOR_ITER", header_off, argval=done_off))
+        result.append(_SyntheticIns("STORE_FAST", fresh(), argval=x_name))
+        for b in processed_body:
+            if b.opname == "LOAD_DEREF":
+                result.append(_SyntheticIns("LOAD_DEREF", fresh(), argval=free_map.get(b.argval, b.argval)))
+            elif b.opname == "LOAD_FAST":
+                nm = b.argval
+                if nm in free_map:
+                    # Free variables are parent locals in the inlined loop.
+                    result.append(_SyntheticIns("LOAD_FAST", fresh(), argval=free_map[nm]))
+                elif nm == loop_var:
+                    result.append(_SyntheticIns("LOAD_FAST", fresh(), argval=x_name))
+                elif nm == ".0":
+                    result.append(_SyntheticIns("LOAD_FAST", fresh(), argval=x_name))
+                else:
+                    result.append(_SyntheticIns("LOAD_FAST", fresh(), argval=nm))
+            elif b.opname in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
+                names = b.argval
+                if not isinstance(names, tuple) or len(names) != 2:
+                    raise NotCompilable(f"unsupported fused load inside generator at {b.offset}")
+                for nm in names:
+                    mapped = free_map.get(nm, nm)
+                    if mapped == loop_var:
+                        mapped = x_name
+                    result.append(_SyntheticIns("LOAD_FAST", fresh(), argval=mapped))
+            elif b.opname == "LOAD_GLOBAL":
+                off = fresh()
+                entry = _feedback_entry(b.argval, module_globals)
+                extra_feedback[str(off)] = entry
+                result.append(_SyntheticIns("LOAD_GLOBAL", off, argval=b.argval))
+            elif b.opname == "KEEL_OBJ_OR":
+                result.append(_SyntheticIns("KEEL_OBJ_OR", fresh(), payload=b.payload))
+            elif b.opname == "BINARY_SLICE" and False:
+                pass
+            else:
+                result.append(
+                    _SyntheticIns(
+                        b.opname, fresh(), arg=b.arg if isinstance(b.arg, int) else None,
+                        argval=b.argval, argrepr=getattr(b, "argrepr", ""),
+                    )
+                )
+        result.append(_SyntheticIns("KEEL_MAX_UPDATE", fresh(), argval=acc_name))
+        result.append(_SyntheticIns("JUMP_BACKWARD", fresh(), argval=header_off))
+        result.append(_SyntheticIns("END_FOR", done_off))
+        result.append(_SyntheticIns("KEEL_MAX_RESULT", fresh(), argval=acc_name))
+        rewritten = True
+        idx = j + 3
+    return result, extra_locals, extra_feedback, rewritten
+
+
 def build_pipeline_ir(
     source_path: "str | Path", function: str, line: int
 ) -> dict[str, Any] | None:
@@ -883,6 +1146,14 @@ def build_ir(
     if not instructions:
         raise NotCompilable("empty code object")
     instructions = _rewrite_inline_comprehensions(instructions)
+    instructions, extra_obj_locals, extra_obj_fb, generic_tuples = _rewrite_genexpr_max(
+        instructions, module_globals
+    )
+    if extra_obj_locals:
+        var_types.update(extra_obj_locals)
+    if extra_obj_fb:
+        global_feedback = dict(global_feedback)
+        global_feedback.update(extra_obj_fb)
     # Locals that receive a string slice must hold a real Python str object
     # (not an int32 codepoint), because slices can flow into dict keys /
     # membership tests and other Python object operations.
@@ -1194,7 +1465,7 @@ def build_ir(
                 tname = "dict"
             elif vtype == "none":
                 tname = var_types.get(name)
-                if tname not in ("intvec", "dict", "ostr"):
+                if tname not in ("intvec", "dict", "ostr", "pobj", "pyobj"):
                     raise NotCompilable(
                         f"unsupported local type {vtype!r} for {name!r} at offset {offset}"
                     )
@@ -1249,13 +1520,76 @@ def build_ir(
                     idx += 1
                     continue
 
-            if op in ("RESUME", "NOP", "EXTENDED_ARG", "CACHE", "NOT_TAKEN"):
+            if op in ("RESUME", "NOP", "EXTENDED_ARG", "CACHE", "NOT_TAKEN", "MAKE_CELL"):
+                idx += 1
+                continue
+
+            if op == "KEEL_NULL":
+                instrs_out.append({"op": "obj_null_set", "dst": ins.argval, "type": "none"})
+                idx += 1
+                continue
+            if op == "KEEL_OBJ_OR":
+                src = pop(offset)
+                if src.get("type") in ("int", "float", "bool") and "name" in src:
+                    # numeric truthiness can be resolved natively in codegen;
+                    # object path is the generic fallback
+                    pass
+                dst = new_temp("t", "pobj")
+                instrs_out.append(
+                    {
+                        "op": "obj_or_default",
+                        "dst": dst,
+                        "src": operand(src, offset),
+                        "src_type": src.get("type"),
+                        "default": ins.payload,
+                        "type": "pobj",
+                    }
+                )
+                stack.append({"name": dst, "type": "pobj"})
+                idx += 1
+                continue
+            if op == "KEEL_MAX_UPDATE":
+                val = pop(offset)
+                instrs_out.append(
+                    {
+                        "op": "obj_max_update",
+                        "acc": ins.argval,
+                        "val": operand(val, offset),
+                        "val_type": val.get("type"),
+                        "type": "none",
+                    }
+                )
+                idx += 1
+                continue
+            if op == "KEEL_MAX_RESULT":
+                stack.append({"name": ins.argval, "type": "pobj"})
                 idx += 1
                 continue
 
             if op == "LOAD_CONST":
-                ctype = _type_of_const(ins.argval, offset)
-                stack.append({"const": ins.argval, "type": ctype})
+                if isinstance(ins.argval, tuple) and 1 <= len(ins.argval) <= MAX_TUPLE:
+                    args_ops = []
+                    obj_arg_types = []
+                    for elem in ins.argval:
+                        et = _type_of_const(elem, offset)
+                        if et not in NUMERIC_TYPES and et != "str":
+                            raise NotCompilable(f"unsupported tuple constant element {et!r} at offset {offset}")
+                        args_ops.append({"const": elem})
+                        obj_arg_types.append(et)
+                    dst = new_temp("t", "pobj")
+                    instrs_out.append(
+                        {
+                            "op": "obj_tuple_new",
+                            "dst": dst,
+                            "args": args_ops,
+                            "arg_types": obj_arg_types,
+                            "type": "pobj",
+                        }
+                    )
+                    stack.append({"name": dst, "type": "pobj"})
+                else:
+                    ctype = _type_of_const(ins.argval, offset)
+                    stack.append({"const": ins.argval, "type": ctype})
             elif op == "LOAD_SMALL_INT":
                 value = ins.argval if isinstance(ins.argval, int) else ins.arg
                 ctype = _type_of_const(value, offset)
@@ -1307,10 +1641,26 @@ def build_ir(
                         if guard not in global_guards:
                             global_guards.append(guard)
                         stack.append({"builtin": builtin_name, "type": "builtin"})
+                    elif (
+                        isinstance(feedback, Mapping)
+                        and feedback.get("name") == name
+                        and feedback.get("module_func") == "math.log"
+                    ):
+                        guard = {"name": name, "kind": "module_func", "module": "math", "attr": "log"}
+                        if guard not in global_guards:
+                            global_guards.append(guard)
+                        stack.append({"builtin": "math.log", "type": "builtin"})
                     else:
-                        raise NotCompilable(
-                            f"unsupported global {name!r} at offset {offset}"
-                        )
+                        inferred = _feedback_entry(name, module_globals)
+                        if inferred and inferred.get("module_func") == "math.log":
+                            guard = {"name": name, "kind": "module_func", "module": "math", "attr": "log"}
+                            if guard not in global_guards:
+                                global_guards.append(guard)
+                            stack.append({"builtin": "math.log", "type": "builtin"})
+                        else:
+                            raise NotCompilable(
+                                f"unsupported global {name!r} at offset {offset}"
+                            )
             elif op == "CALL":
                 nargs = ins.arg if isinstance(ins.arg, int) else ins.argval
                 if not isinstance(nargs, int) or nargs < 0 or nargs > 4:
@@ -1417,11 +1767,51 @@ def build_ir(
                     )
                     idx += 1
                     continue
+                if target.get("type") == "obj_method":
+                    method = target.get("method")
+                    if method not in ("get", "append") or nargs not in (0, 1, 2):
+                        raise NotCompilable(
+                            f"unsupported object method {method!r}/{nargs} at offset {offset}"
+                        )
+                    args_ops = [operand(arg, offset) for arg in args]
+                    obj_arg_types = [arg.get("type") for arg in args]
+                    dst = new_temp("t", "pobj")
+                    instrs_out.append(
+                        {
+                            "op": "obj_method_call",
+                            "dst": dst,
+                            "receiver": target.get("receiver"),
+                            "receiver_type": target.get("receiver_type"),
+                            "method": method,
+                            "args": args_ops,
+                            "arg_types": obj_arg_types,
+                            "type": "pobj",
+                        }
+                    )
+                    stack.append({"name": dst, "type": "pobj"})
+                    idx += 1
+                    continue
                 if nargs < 1 or nargs > 4:
                     raise NotCompilable(
                         f"unsupported CALL with {nargs} args at offset {offset}"
                     )
                 builtin = target.get("builtin") if target.get("type") == "builtin" else None
+                if builtin == "math.log":
+                    if nargs != 1:
+                        raise NotCompilable(f"math.log expects 1 argument at offset {offset}")
+                    dst = new_temp("t", "float")
+                    instrs_out.append(
+                        {
+                            "op": "math_log",
+                            "dst": dst,
+                            "src": operand(args[0], offset),
+                            "src_type": args[0].get("type"),
+                            "type": "float",
+                        }
+                    )
+                    stack.append({"name": dst, "type": "float"})
+                    idx += 1
+                    continue
                 if builtin not in ALLOWED_GLOBALS:
                     raise NotCompilable(
                         f"unsupported CALL to {builtin!r} at offset {offset}"
@@ -1522,23 +1912,28 @@ def build_ir(
                         }
                     )
                     stack.append({"name": dst, "type": ztype})
-                elif builtin == "range" and nargs == 2:
-                    range_start, range_stop = args
-                    for arg in (range_start, range_stop):
+                elif builtin == "range" and nargs in (2, 3):
+                    range_start, range_stop = args[0], args[1]
+                    range_step = args[2] if nargs == 3 else None
+                    check_args = [range_start, range_stop] + ([range_step] if range_step is not None else [])
+                    for arg in check_args:
                         if arg.get("type") not in ("int", "bool") or "values" in arg or "builtin" in arg:
                             raise NotCompilable(
                                 f"range() expects int arguments at offset {offset}: {arg.get('type')!r}"
                             )
+                    if range_step is not None and range_step.get("const") == 0:
+                        raise NotCompilable(f"range() step cannot be zero at offset {offset}")
                     dst = new_temp("rg", "range")
-                    instrs_out.append(
-                        {
-                            "op": "range_init",
-                            "dst": dst,
-                            "start": operand(range_start, offset),
-                            "stop": operand(range_stop, offset),
-                            "type": "range",
-                        }
-                    )
+                    range_instr = {
+                        "op": "range_init",
+                        "dst": dst,
+                        "start": operand(range_start, offset),
+                        "stop": operand(range_stop, offset),
+                        "type": "range",
+                    }
+                    if range_step is not None:
+                        range_instr["step"] = operand(range_step, offset)
+                    instrs_out.append(range_instr)
                     stack.append({"name": dst, "type": "range"})
                 elif nargs != 1:
                     raise NotCompilable(
@@ -1635,7 +2030,7 @@ def build_ir(
                             }
                         )
                         stack.append({"name": dst, "type": f"enum<{elem}>"})
-            elif op == "STORE_FAST":
+            elif op in ("STORE_FAST", "STORE_DEREF"):
                 value = pop(offset)
                 dst_name = ins.argval
                 # Python 3.12 emits separate STORE_FAST instructions for
@@ -1803,6 +2198,35 @@ def build_ir(
                         )
                     stack.append({"name": dst, "type": "intvec"})
                 else:
+                    target_t = "float" if (lt == "float" or rt == "float") else "int"
+                    if lt in ("pobj", "pyobj"):
+                        if "name" not in left:
+                            raise NotCompilable(f"object operand requires a local at offset {offset}")
+                        cvt = new_temp("t", target_t)
+                        instrs_out.append(
+                            {
+                                "op": "obj_to_float" if target_t == "float" else "obj_to_int",
+                                "dst": cvt,
+                                "src": left["name"],
+                                "type": target_t,
+                            }
+                        )
+                        left = {"name": cvt, "type": target_t}
+                        lt = target_t
+                    if rt in ("pobj", "pyobj"):
+                        if "name" not in right:
+                            raise NotCompilable(f"object operand requires a local at offset {offset}")
+                        cvt = new_temp("t", target_t)
+                        instrs_out.append(
+                            {
+                                "op": "obj_to_float" if target_t == "float" else "obj_to_int",
+                                "dst": cvt,
+                                "src": right["name"],
+                                "type": target_t,
+                            }
+                        )
+                        right = {"name": cvt, "type": target_t}
+                        rt = target_t
                     left_op = operand(left, offset)
                     right_op = operand(right, offset)
                     rtype = _result_type(kind, lt, rt, offset)
@@ -2017,6 +2441,25 @@ def build_ir(
                             }
                         )
                         stack.append({"name": it_name, "type": f"iter<{elem}>"})
+                elif ctype in ("pobj", "pyobj"):
+                    if idx + 1 >= len(instructions) or instructions[idx + 1].opname != "FOR_ITER":
+                        raise NotCompilable(
+                            f"unsupported loop shape after GET_ITER at offset {offset}"
+                        )
+                    if "name" not in container:
+                        raise NotCompilable(
+                            f"object loop requires a local container at offset {offset}"
+                        )
+                    it_name = new_temp("it", "obj_iter")
+                    instrs_out.append(
+                        {
+                            "op": "obj_iter_init",
+                            "dst": it_name,
+                            "src": operand(container, offset),
+                            "type": "obj_iter",
+                        }
+                    )
+                    stack.append({"name": it_name, "type": "obj_iter"})
                 else:
                     raise NotCompilable(
                         f"unsupported iterator container type {ctype!r} at offset {offset}"
@@ -2052,6 +2495,19 @@ def build_ir(
                         "elem": elem,
                     }
                     elem_value = {"name": dst, "type": elem}
+                    enqueue(target, list(stack))
+                    enqueue(next_offset, list(stack) + [dict(iterator), elem_value])
+                elif itype == "obj_iter":
+                    dst = new_temp("t", "pobj")
+                    term = {
+                        "op": "obj_iter_next",
+                        "dst": dst,
+                        "iter": iterator["name"],
+                        "if_done": label(target),
+                        "continue": label(next_offset),
+                        "elem": "pobj",
+                    }
+                    elem_value = {"name": dst, "type": "pobj"}
                     enqueue(target, list(stack))
                     enqueue(next_offset, list(stack) + [dict(iterator), elem_value])
                 elif itype == "range":
@@ -2163,7 +2619,7 @@ def build_ir(
                         raise NotCompilable(
                             f"dict store key must be int/str at offset {offset}: {itype!r}"
                         )
-                    if vtype not in ("intvec", "ostr", "str", "int", "bool"):
+                    if vtype not in ("intvec", "ostr", "str", "int", "bool", "pobj", "pyobj"):
                         raise NotCompilable(
                             f"unsupported dict store value at offset {offset}: {vtype!r}"
                         )
@@ -2212,27 +2668,57 @@ def build_ir(
                 if not isinstance(count, int) or count < 1 or count > MAX_TUPLE:
                     raise NotCompilable(f"unsupported BUILD_TUPLE size {count!r} at {offset}")
                 items = [pop(offset) for _ in range(count)][::-1]
-                elem_types: list[str] = []
-                values: list[Any] = []
-                for item in items:
-                    if (
-                        "values" in item
-                        or "builtin" in item
-                        or ("const" not in item and "name" not in item)
-                        or item.get("type") not in NUMERIC_TYPES
-                    ):
-                        raise NotCompilable(
-                            f"unsupported tuple element type {item.get('type')!r} at {offset}"
-                        )
-                    elem_types.append(item["type"])
-                    values.append(_operand(item))
-                stack.append(
-                    {
-                        "values": values,
-                        "types": elem_types,
-                        "type": "tuple<" + ",".join(elem_types) + ">",
-                    }
+                make_object_tuple = generic_tuples or any(
+                    (item.get("type") not in NUMERIC_TYPES) or "values" in item for item in items
                 )
+                if make_object_tuple:
+                    args_ops = []
+                    obj_arg_types = []
+                    for item in items:
+                        if (
+                            "values" in item
+                            or "builtin" in item
+                            or "helper" in item
+                            or ("const" not in item and "name" not in item)
+                        ):
+                            raise NotCompilable(
+                                f"unsupported object tuple element ({item.get('type')!r}) at {offset}"
+                            )
+                        args_ops.append(_operand(item))
+                        obj_arg_types.append(item.get("type"))
+                    dst = new_temp("t", "pobj")
+                    instrs_out.append(
+                        {
+                            "op": "obj_tuple_new",
+                            "dst": dst,
+                            "args": args_ops,
+                            "arg_types": obj_arg_types,
+                            "type": "pobj",
+                        }
+                    )
+                    stack.append({"name": dst, "type": "pobj"})
+                else:
+                    elem_types = []
+                    values = []
+                    for item in items:
+                        if (
+                            "values" in item
+                            or "builtin" in item
+                            or ("const" not in item and "name" not in item)
+                            or item.get("type") not in NUMERIC_TYPES
+                        ):
+                            raise NotCompilable(
+                                f"unsupported tuple element type {item.get('type')!r} at {offset}"
+                            )
+                        elem_types.append(item["type"])
+                        values.append(_operand(item))
+                    stack.append(
+                        {
+                            "values": values,
+                            "types": elem_types,
+                            "type": "tuple<" + ",".join(elem_types) + ">",
+                        }
+                    )
             elif op == "UNPACK_SEQUENCE":
                 count = ins.arg if isinstance(ins.arg, int) else ins.argval
                 seq = pop(offset)
@@ -2274,7 +2760,7 @@ def build_ir(
                     and "name" not in cond
                     and cond.get("type") in ("none", "bool", "int", "float")
                 )
-                if not const_cond and cond.get("type") in ("intvec", "pyobj", "ostr", "dict"):
+                if not const_cond and cond.get("type") in ("intvec", "pyobj", "pobj", "ostr", "dict"):
                     if "values" in cond or "builtin" in cond:
                         raise NotCompilable(f"unsupported branch operand at offset {offset}")
                     dst = new_temp("t", "bool")
@@ -2315,7 +2801,7 @@ def build_ir(
                 break
             elif op == "RETURN_CONST":
                 ctype = _type_of_const(ins.argval, offset)
-                if ctype not in NUMERIC_TYPES:
+                if ctype not in NUMERIC_TYPES and ctype != "none":
                     raise NotCompilable(
                         f"unsupported return type {ctype!r} at offset {offset}"
                     )
@@ -2339,11 +2825,11 @@ def build_ir(
                         raise NotCompilable(
                             f"unsupported return value at offset {offset}"
                         )
-                    if value["type"] not in NUMERIC_TYPES and value["type"] not in ("dict", "ostr"):
+                    if value["type"] not in NUMERIC_TYPES and value["type"] not in ("dict", "ostr", "pobj"):
                         raise NotCompilable(
                             f"unsupported return type {value['type']!r} at offset {offset}"
                         )
-                    if value["type"] in ("dict", "ostr") and "name" not in value:
+                    if value["type"] in ("dict", "ostr", "pobj") and "name" not in value:
                         raise NotCompilable(
                             f"object return requires a local at offset {offset}"
                         )
@@ -2367,6 +2853,26 @@ def build_ir(
                         f"unsupported string method {attr_name}() "
                         f"({op}) at offset {offset}"
                     )
+                if stack and stack[-1].get("type") in ("dict", "self_dict", "pobj", "pyobj") and attr_name in ("get", "append"):
+                    receiver = pop(offset)
+                    if "name" not in receiver:
+                        raise NotCompilable(
+                            f"object method {attr_name} requires a local receiver at offset {offset}"
+                        )
+                    if attr_name == "append" and receiver.get("type") not in ("pobj", "pyobj"):
+                        raise NotCompilable(f"unsupported append receiver at offset {offset}")
+                    if attr_name == "get" and receiver.get("type") == "pobj" and receiver.get("type") != "dict":
+                        pass
+                    stack.append(
+                        {
+                            "type": "obj_method",
+                            "method": attr_name,
+                            "receiver": receiver["name"],
+                            "receiver_type": receiver.get("type"),
+                        }
+                    )
+                    idx += 1
+                    continue
                 if stack and stack[-1].get("type") == "intvec" and attr_name == "append":
                     container = pop(offset)
                     if "name" not in container:
@@ -2406,6 +2912,19 @@ def build_ir(
                                 "method": attr_name,
                             }
                         )
+                    elif (attr_types or {}).get(attr_name) in ("int", "float"):
+                        nt = (attr_types or {})[attr_name]
+                        dst = new_temp("t", nt)
+                        instrs_out.append(
+                            {
+                                "op": "self_attr_get",
+                                "dst": dst,
+                                "receiver": receiver.get("name"),
+                                "attr": attr_name,
+                                "type": nt,
+                            }
+                        )
+                        stack.append({"name": dst, "type": nt})
                     elif (attr_types or {}).get(attr_name) == "dict":
                         cvar = self_dict_cache_var(receiver.get("name"), attr_name)
                         instrs_out.append(
@@ -2547,6 +3066,24 @@ def _lower_subscr(
         }
         instrs_out.append(instr)
         stack.append({"name": dst, "type": "pyobj"})
+        return
+    if ctype in ("pobj", "pyobj"):
+        if "name" not in container or "values" in index or "builtin" in index:
+            raise NotCompilable(f"object subscript requires a local container at offset {offset}")
+        if index.get("type") not in ("int", "bool", "str", "ostr"):
+            raise NotCompilable(f"object subscript key unsupported at offset {offset}: {index.get('type')!r}")
+        dst = new_temp("t", "pobj")
+        instrs_out.append(
+            {
+                "op": "obj_get_item",
+                "dst": dst,
+                "container": container["name"],
+                "key": _operand(index),
+                "key_type": index.get("type"),
+                "type": "pobj",
+            }
+        )
+        stack.append({"name": dst, "type": "pobj"})
         return
     if "values" in container or "builtin" in container or "name" not in container:
         raise NotCompilable(f"subscript requires a list/tuple/str variable at offset {offset}")

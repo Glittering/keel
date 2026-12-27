@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import sys
 import shutil
 import tempfile
 import types
@@ -101,6 +102,47 @@ def _container_spec(value: list | tuple, tname: str) -> dict[str, Any]:
     return spec
 
 
+def _snapshot_small(value: Any, budget: list[int]) -> tuple[bool, Any]:
+    """Copy small JSON-safe values (preserving int dict keys as list pairs)."""
+    budget[0] -= 1
+    if budget[0] < 0:
+        return False, None
+    if value is None or isinstance(value, (bool, int, float)):
+        return True, value
+    if isinstance(value, str):
+        if len(value) > 2048 or budget[0] - len(value) < 0:
+            return False, None
+        budget[0] -= len(value)
+        return True, value
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            ok, snap = _snapshot_small(item, budget)
+            if not ok:
+                return False, None
+            out.append(snap)
+        return True, out
+    if isinstance(value, dict):
+        out = []
+        for k, v in value.items():
+            if not isinstance(k, (str, int, bool)):
+                return False, None
+            ok1, ks = _snapshot_small(k, budget)
+            if not ok1:
+                return False, None
+            ok2, vs = _snapshot_small(v, budget)
+            if not ok2:
+                return False, None
+            out.append([ks, vs])
+        return True, {"__d__": out}
+    return False, None
+
+
+def _make_sample(value: Any) -> Any:
+    ok, snap = _snapshot_small(value, [4000])
+    return snap if ok else None
+
+
 def describe_args(args: tuple) -> list[dict[str, Any]]:
     """JSON-safe description of call arguments for verification/benchmark."""
     specs: list[dict[str, Any]] = []
@@ -112,6 +154,12 @@ def describe_args(args: tuple) -> list[dict[str, Any]]:
             specs.append({"type": tname, "value": value})
         elif tname == "str":
             specs.append({"type": "str", "len": len(value)})
+        elif tname == "dict":
+            spec = {"type": "dict", "len": len(value)}
+            snap = _make_sample(value)
+            if snap is not None:
+                spec["items"] = snap
+            specs.append(spec)
         else:
             specs.append({"type": tname})
     return specs
@@ -123,13 +171,25 @@ def _library_self_spec(instance: Any, code: Any = None) -> dict[str, Any] | None
     cls = type(instance)
     attrs: dict[str, dict[str, Any]] = {}
     attr_types: dict[str, str] = {}
+    attr_values: dict[str, Any] = {}
     names: list[str] = []
     if code is not None:
         import dis
+        import types
 
-        for ins in dis.get_instructions(code):
-            if ins.opname in ("LOAD_ATTR", "LOAD_METHOD") and isinstance(ins.argval, str):
-                names.append(ins.argval)
+        pending_codes = [code]
+        seen_codes: set[int] = set()
+        while pending_codes:
+            current = pending_codes.pop()
+            if id(current) in seen_codes:
+                continue
+            seen_codes.add(id(current))
+            for ins in dis.get_instructions(current):
+                if ins.opname in ("LOAD_ATTR", "LOAD_METHOD") and isinstance(ins.argval, str):
+                    names.append(ins.argval)
+            for const in current.co_consts:
+                if isinstance(const, types.CodeType):
+                    pending_codes.append(const)
     else:
         names = ["test_func"]
     for attr in dict.fromkeys(names):
@@ -159,12 +219,16 @@ def _library_self_spec(instance: Any, code: Any = None) -> dict[str, Any] | None
             }
         elif type(value) is dict:
             attr_types[attr] = "dict"
+        elif type(value) in (int, float) and isinstance(getattr(instance, "__dict__", None), dict) and attr in instance.__dict__:
+            attr_types[attr] = "float" if type(value) is float else "int"
+            attr_values[attr] = value
     return {
         "type": "self",
         "class": cls.__name__,
         "module": cls.__module__,
         "attrs": attrs,
         "attr_types": attr_types,
+        "attr_values": attr_values,
     }
 
 
@@ -184,6 +248,13 @@ def trace_call(
     """
     from . import bytecode_trace
 
+    pre_snapshots: list[Any] = []
+    for index, value in enumerate(args):
+        if index == 0 and scope == "library":
+            pre_snapshots.append(None)
+            continue
+        ok, snap = _snapshot_small(value, [4000])
+        pre_snapshots.append(snap if ok else None)
     result, trace = bytecode_trace.trace_call(fn, tuple(args), kwargs or None)
     compact_trace = {
         key: trace.get(key)
@@ -216,6 +287,17 @@ def trace_call(
         "arg_spec": specs,
     }
     if scope == "library" and args:
+        for index in range(1, len(args)):
+            if index < len(specs) and isinstance(specs[index], dict):
+                snap = pre_snapshots[index] if index < len(pre_snapshots) else None
+                if specs[index].get("type") == "str":
+                    if isinstance(snap, str):
+                        specs[index]["sample"] = snap
+                elif specs[index].get("type") == "dict":
+                    if isinstance(snap, dict) and "__d__" in snap:
+                        specs[index]["items"] = snap
+                    else:
+                        specs[index].pop("items", None)
         self_spec = _library_self_spec(args[0], getattr(fn, "__code__", None))
         if self_spec is not None:
             job["self_spec"] = self_spec
@@ -403,6 +485,24 @@ def _select_job(
                     first_match = job
     if first_match is not None:
         return first_match
+    # Profile top-N can omit a fast but repeatedly-called library helper
+    # (e.g. jieba.Tokenizer.calc sits just below the top five). After the
+    # profiled candidates, still allow complete, opcode-clean library jobs so
+    # multi-plan builds can compile every hot helper that was traced.
+    for job in jobs:
+        trace = job.get("trace") or {}
+        if job.get("scope") != "library" or trace.get("unsupported_ops"):
+            continue
+        if trace.get("truncated"):
+            loop = trace.get("loop")
+            if not (isinstance(loop, dict) and int(loop.get("iterations") or 0) >= 1):
+                continue
+        self_spec = job.get("self_spec")
+        if not isinstance(self_spec, dict) or not (
+            self_spec.get("attrs") or self_spec.get("attr_types")
+        ):
+            continue
+        return job
     # Shared-runner wall-clock noise can push the only user function out of
     # cProfile top-N. A single truncated trace from the entry script still
     # carries an exact reason; surface it instead of masking it as no_hotspot.
@@ -447,9 +547,13 @@ def _arg_spec_issue(arg_spec: list[dict[str, Any]]) -> str | None:
                 ):
                     return f"arg{index}: malformed self.{attr_name} spec"
             for attr_name, attr_type in attr_types.items():
-                if not isinstance(attr_name, str) or attr_type not in ("dict",):
+                if not isinstance(attr_name, str) or attr_type not in ("dict", "int", "float"):
                     return f"arg{index}: malformed self.{attr_name} type spec"
             continue
+        if kind == "dict":
+            if isinstance(spec.get("items"), (list, dict)):
+                continue
+            return f"arg{index}: dict argument missing observed sample snapshot"
         if kind in ("list", "tuple"):
             elem = spec.get("elem")
             if elem in _SCALAR_KINDS or elem == "str":
@@ -500,6 +604,7 @@ def cold_optimization(
         return {"attempted": False}
     remaining = list(bytecode_traces)
     best_failure: dict[str, Any] | None = None
+    prepared: list[dict[str, Any]] = []
     while remaining:
         job = _select_job(record, remaining, entry_abs)
         if job is None:
@@ -514,10 +619,17 @@ def cold_optimization(
             and isinstance(opt, dict)
             and opt.get("status") == "prepared"
         ):
-            return result
-        if best_failure is None and isinstance(result, dict) and result.get("attempted"):
+            prepared.append(result)
+        elif best_failure is None and isinstance(result, dict) and result.get("attempted"):
             best_failure = result
         remaining = [item for item in remaining if item is not job and item != job]
+    if prepared:
+        primary = prepared[0]
+        if len(prepared) > 1:
+            primary["additional_optimizations"] = [
+                item["optimization"] for item in prepared[1:]
+            ]
+        return primary
     if best_failure is not None:
         return best_failure
     return {"attempted": False}
@@ -572,7 +684,7 @@ def _cold_optimization_job(
         kind = spec.get("type") if isinstance(spec, dict) else None
         if kind == "self" and index == 0 and scope == "library":
             continue
-        if kind not in ("list", "tuple", "str") and kind not in _SCALAR_KINDS:
+        if not (scope == "library" and kind == "dict") and kind not in ("list", "tuple", "str") and kind not in _SCALAR_KINDS:
             return {
                 "attempted": True,
                 "optimization": _opt(
@@ -628,7 +740,39 @@ def _cold_optimization_job(
         if scope == "library":
             assert library_file is not None
             code = _function_code(library_file, function, line)
-            ir = bytecode_ir.build_ir(code, trace, library_method=library_method)
+            module_globals = None
+            mod_name = trace.get("module")
+            if isinstance(mod_name, str) and mod_name:
+                import importlib
+                try:
+                    module_globals = vars(importlib.import_module(mod_name))
+                except Exception:
+                    module_globals = None
+                if module_globals is None:
+                    # App scripts may add a local site-packages directory at
+                    # runtime; mirror that search root while resolving globals.
+                    try:
+                        lib_path = Path(library_file).resolve()
+                        search_root = (
+                            lib_path.parent.parent
+                            if lib_path.name == "__init__.py"
+                            else lib_path.parent
+                        )
+                        inserted = False
+                        if str(search_root) not in sys.path:
+                            sys.path.insert(0, str(search_root))
+                            inserted = True
+                        try:
+                            module_globals = vars(importlib.import_module(mod_name))
+                        finally:
+                            if inserted:
+                                try:
+                                    sys.path.remove(str(search_root))
+                                except ValueError:
+                                    pass
+                    except Exception:
+                        module_globals = None
+            ir = bytecode_ir.build_ir(code, trace, library_method=library_method, module_globals=module_globals)
         else:
             pipeline_ir = bytecode_ir.build_pipeline_ir(entry_abs, function, line)
             if pipeline_ir is not None:

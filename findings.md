@@ -731,3 +731,8 @@
 - **参考/测试事实**：`tests/test_m11_s4b_object_ir.py` 3/3（Python 3.12.13 / 3.13.15 / 3.14.11），覆盖 fake `get_DAG` build→warm 端到端（含 `cache.load_plans` 重载缓存验证、库文件 SHA256 不变、runtime 计数器）、`FREQ` 类属性/替换与 `check_initialized` 替换的守卫负例、短字符串基准长度回归；干净 HEAD 工作树上重跑该测试为 1 failure + 1 error（红测证据）。
 - **过程/口径**：原型先于正式测试，偏离“红测独立提交”已记 D075；基准短字符串口径从 5 字 ASCII 随机串改为 min 24 字中文固定语料，阈值 1.2x 未变，差分仍覆盖观测长度/空串；warm 真实负载 49988 次全部内核执行验证有效。
 - **结论与下一步**：S4b 完成（`get_DAG` 编译/输出一致/公平热运行 0.76x）；S4 最终 ≥2x 门槛未达，不宣称 S4 验收；S4c 继续 `calc`/`viterbi` 的闭包/生成器/对象 IR。
+
+
+## F066（2026-12-27，S4c）
+- jieba 公平热运行 0.89x：calc/get_DAG 均已编译并无 fallback，但短块（3–6 字）上 ABI v3 通用对象 helper 固定开销使单调用加速不足；零守卫直接调用两内核全负载也仅 ~1.08x。结论：仅靠叶函数 `get_DAG/calc` 无法达成 2x，需要优化对象内核固定开销（减少 box/unbox、tuple 分配、通用 helper 分支）并编译 `viterbi` 或更大外层热路径。
+- 修复 `code_fingerprint` 嵌套 code object 地址不稳定导致 warm 库方法指纹不匹配；dict 参数快照必须在 trace 调用前采集（route 原地突变）；验证必须比较参数突变。

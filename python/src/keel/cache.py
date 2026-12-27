@@ -161,7 +161,7 @@ def _valid_arg_spec(value: Any) -> bool:
                 ):
                     return False
             for attr_name, attr_type in attr_types.items():
-                if not isinstance(attr_name, str) or attr_type not in ("dict",):
+                if not isinstance(attr_name, str) or attr_type not in ("dict", "int", "float"):
                     return False
             continue
         if kind == "str":
@@ -196,6 +196,10 @@ def _valid_arg_spec(value: Any) -> bool:
                     return False
                 continue
             return False
+        elif kind == "dict":
+            if not isinstance(spec.get("items"), (list, dict)):
+                return False
+            continue
         elif kind not in scalars:
             return False
     return True

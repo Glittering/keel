@@ -114,6 +114,105 @@ typedef struct {
     double* proj_vals[KEEL_SHADOW_MAX_COLS]; /* owned, 64-byte aligned */
 } KeelShadow;
 
+/* ---- M11-S4c generic object helpers (owned refs, GIL held) ---- */
+static int keel_obj_unbox_f(PyObject* o, double* out) {
+    if (o == NULL) return 0;
+    if (PyFloat_CheckExact(o)) { *out = PyFloat_AS_DOUBLE(o); return 1; }
+    if (PyLong_CheckExact(o)) {
+        double d = PyLong_AsDouble(o);
+        if (d == -1.0 && PyErr_Occurred()) { PyErr_Clear(); return 0; }
+        *out = d; return 1;
+    }
+    PyErr_Clear();
+    return 0;
+}
+static int keel_obj_truthy(PyObject* o, int64_t* out) {
+    if (o == NULL) return 0;
+    int r = PyObject_IsTrue(o);
+    if (r < 0) { PyErr_Clear(); return 0; }
+    *out = r ? 1 : 0;
+    return 1;
+}
+static int keel_obj_or_default(PyObject* v, PyObject* dflt, PyObject** out) {
+    if (v == NULL) return 0;
+    int r = PyObject_IsTrue(v);
+    if (r < 0) { PyErr_Clear(); return 0; }
+    PyObject* chosen = r ? v : dflt;
+    Py_INCREF(chosen);
+    *out = chosen;
+    return 1;
+}
+static int keel_obj_pack_tuple(int64_t n, PyObject** items, PyObject** out) {
+    PyObject* t = PyTuple_New((Py_ssize_t)n);
+    if (!t) {
+        for (int64_t i = 0; i < n; i++) Py_XDECREF(items[i]);
+        PyErr_Clear();
+        return 0;
+    }
+    for (int64_t i = 0; i < n; i++) PyTuple_SET_ITEM(t, (Py_ssize_t)i, items[i]);
+    *out = t;
+    return 1;
+}
+static int keel_obj_get_item(PyObject* c, PyObject* key, PyObject** out) {
+    if (c == NULL || key == NULL) return 0;
+    PyObject* r = PyObject_GetItem(c, key);
+    if (!r) { PyErr_Clear(); return 0; }
+    *out = r;
+    return 1;
+}
+static int keel_obj_set_item(PyObject* c, PyObject* key, PyObject* val) {
+    if (c == NULL || key == NULL || val == NULL) return 0;
+    if (PyObject_SetItem(c, key, val) < 0) { PyErr_Clear(); return 0; }
+    return 1;
+}
+static int keel_obj_max_update(PyObject** acc, PyObject* val) {
+    if (acc == NULL || val == NULL) return 0;
+    if (*acc == NULL || *acc == Py_None) {
+        Py_INCREF(val);
+        Py_XDECREF(*acc);
+        *acc = val;
+        return 1;
+    }
+    int gt = PyObject_RichCompareBool(val, *acc, Py_GT);
+    if (gt < 0) { PyErr_Clear(); return 0; }
+    if (gt) {
+        Py_INCREF(val);
+        Py_XDECREF(*acc);
+        *acc = val;
+    }
+    return 1;
+}
+static int keel_obj_dict_get(PyObject* obj, PyObject* key, PyObject* dflt, PyObject** out) {
+    if (obj == NULL || !PyDict_CheckExact(obj) || key == NULL) return 0;
+    PyObject* v = PyDict_GetItemWithError(obj, key);
+    if (v == NULL) {
+        if (PyErr_Occurred()) { PyErr_Clear(); return 0; }
+        if (dflt == NULL) {
+            Py_INCREF(Py_None);
+            *out = Py_None;
+        } else {
+            Py_INCREF(dflt);
+            *out = dflt;
+        }
+        return 1;
+    }
+    Py_INCREF(v);
+    *out = v;
+    return 1;
+}
+static int keel_obj_list_append(PyObject* obj, PyObject* val) {
+    if (obj == NULL || !PyList_CheckExact(obj) || val == NULL) return 0;
+    if (PyList_Append(obj, val) < 0) { PyErr_Clear(); return 0; }
+    return 1;
+}
+static int keel_obj_unbox_i(PyObject* o, int64_t* out) {
+    if (o == NULL || !PyLong_CheckExact(o)) return 0;
+    int overflow = 0;
+    long long v = PyLong_AsLongLongAndOverflow(o, &overflow);
+    if (overflow || (v == -1 && PyErr_Occurred())) { PyErr_Clear(); return 0; }
+    *out = (int64_t)v;
+    return 1;
+}
 typedef struct {
     const KeelShadow* shadow;
     int64_t row;
@@ -241,6 +340,7 @@ typedef struct {
 typedef struct {
     int64_t cur;
     int64_t stop;
+    int64_t step;
 } KeelRange;
 
 typedef struct {
@@ -1353,16 +1453,23 @@ static int keel_float_to_int(double x, int64_t* out) {
 static void keel_range_init_from(KeelRange* r, int64_t start, int64_t stop) {
     r->cur = start;
     r->stop = stop;
+    r->step = 1;
 }
 
+static void keel_range_init_step(KeelRange* r, int64_t start, int64_t stop, int64_t step) {
+    r->cur = start;
+    r->stop = stop;
+    r->step = step;
+}
 static void keel_range_init(KeelRange* r, int64_t stop) {
     r->cur = 0;
     r->stop = stop;
+    r->step = 1;
 }
 static int keel_range_next(KeelRange* r, int64_t* out) {
-    if (r->cur >= r->stop) return 0;
+    if (r->step > 0 ? (r->cur >= r->stop) : (r->cur <= r->stop)) return 0;
     *out = r->cur;
-    r->cur += 1;
+    r->cur += r->step;
     return 1;
 }
 
@@ -1616,6 +1723,20 @@ def _literal(value: Any, type_name: str | None = None) -> str:
     raise BCCompileError(f"unsupported constant {value!r}")
 
 
+def _type_of_py_const(value: Any) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    raise BCCompileError(f"unsupported constant {value!r}")
+
+
 def _const_type(value: Any) -> str:
     if isinstance(value, bool):
         return "bool"
@@ -1658,6 +1779,8 @@ def _ctype(type_name: str) -> str:
         return "KeelIter"
     if type_name.startswith("zip<"):
         return "KeelZip"
+    if type_name in ("pobj", "obj_iter"):
+        return "PyObject*"
     if type_name == "range":
         return "KeelRange"
     raise BCCompileError(f"unsupported IR type {type_name!r}")
@@ -1685,6 +1808,42 @@ def _truth(operand: Any, vars_table: Mapping[str, str]) -> str:
     if _is_double(operand, vars_table):
         return f"keel_truth_f({_expr(operand)})"
     return f"keel_truth_i({_expr(operand)})"
+
+
+def _c_string_bytes(value: str) -> tuple[str, int]:
+    raw = value.encode("utf-8")
+    body = "".join("\\x%02x" % b for b in raw)
+    return '"' + body + '"', len(raw)
+
+
+def _box_lines(operand: Any, otype: str | None, var: str, vars_table: Mapping[str, str]) -> list[str]:
+    """Emit C lines assigning an owned PyObject* named `var`."""
+    if isinstance(operand, Mapping) and "const" in operand:
+        val = operand["const"]
+        if val is None:
+            return [f"    PyObject* {var} = Py_None; Py_INCREF({var});"]
+        if isinstance(val, bool):
+            return [f"    PyObject* {var} = PyLong_FromLong({1 if val else 0}); if (!{var}) KEEL_RET(1);"]
+        if isinstance(val, int):
+            return [f"    PyObject* {var} = PyLong_FromLongLong((long long)INT64_C({val})); if (!{var}) KEEL_RET(1);"]
+        if isinstance(val, float):
+            return [f"    PyObject* {var} = PyFloat_FromDouble({_literal(val)}); if (!{var}) KEEL_RET(1);"]
+        if isinstance(val, str):
+            lit, n = _c_string_bytes(val)
+            return [f"    PyObject* {var} = PyUnicode_FromStringAndSize({lit}, {n}); if (!{var}) KEEL_RET(1);"]
+        raise BCCompileError(f"unsupported object constant {val!r}")
+    expr = _cname(operand) if isinstance(operand, str) else None
+    if expr is None:
+        raise BCCompileError(f"invalid object operand {operand!r}")
+    if otype in ("pobj", "pyobj", "ostr", "str", "dict", "self_dict", "self", "list", "tuple"):
+        return [f"    PyObject* {var} = (PyObject*)({expr}); Py_XINCREF({var});"]
+    if otype in ("int", "bool"):
+        return [f"    PyObject* {var} = PyLong_FromLongLong((long long)({expr})); if (!{var}) KEEL_RET(1);"]
+    if otype == "float":
+        return [f"    PyObject* {var} = PyFloat_FromDouble((double)({expr})); if (!{var}) KEEL_RET(1);"]
+    if otype == "char":
+        return [f"    PyObject* {var} = PyUnicode_FromOrdinal((int)({expr})); if (!{var}) KEEL_RET(1);"]
+    raise BCCompileError(f"cannot box operand type {otype!r}")
 
 
 def _assign(dst: str, src: str, dst_type: str, src_type: str) -> str:
@@ -1725,10 +1884,23 @@ def _gen_guard(index: int, arg_obj: str, name: str, type_name: str) -> list[str]
             f"    if (!PyBool_Check({arg_obj})) KEEL_RET(1);",
             f"    {var} = ({arg_obj} == Py_True) ? 1 : 0;",
         ]
-    if type_name == "str":
+    if type_name in ("str", "ostr"):
         return [
             f"    if (!PyUnicode_CheckExact({arg_obj})) KEEL_RET(1);",
-            f"    {var} = {arg_obj};",
+            f"    {var} = {arg_obj};" + (" Py_INCREF(" + var + ");" if type_name == "ostr" else ""),
+        ]
+    if type_name == "dict":
+        return [
+            f"    if (!PyDict_CheckExact({arg_obj})) KEEL_RET(1);",
+            f"    {var} = {arg_obj}; Py_INCREF({var});",
+        ]
+    if type_name == "pobj":
+        return [
+            f"    {var} = {arg_obj}; Py_INCREF({var});",
+        ]
+    if type_name == "obj_iter":
+        return [
+            f"    {var} = PyObject_GetIter({arg_obj}); if (!{var}) {{ PyErr_Clear(); KEEL_RET(1); }}",
         ]
     raise BCCompileError(f"unsupported argument type {type_name!r} for {name}")
 
@@ -3267,7 +3439,7 @@ def generate_c(
         for block in blocks
         if (block.get("term") or {}).get("op") == "return"
     }
-    object_return = any(t in ("dict", "ostr", "pyobj") for t in return_types)
+    object_return = any(t in ("dict", "ostr", "pyobj", "pobj", "none", "obj_iter") for t in return_types)
     abi = (
         ABI_V3
         if object_return
@@ -3303,7 +3475,8 @@ def generate_c(
             )
             lines.append("")
     owned_vars = [
-        n for n, t in vars_table.items() if t in ("dict", "ostr", "self_dict_cache")
+        n for n, t in vars_table.items()
+        if t in ("dict", "ostr", "self_dict_cache", "pobj", "obj_iter")
     ]
     intvec_vars = [n for n, t in vars_table.items() if t == "intvec"]
     if abi == ABI_V3:
@@ -3349,7 +3522,7 @@ def generate_c(
             lines.append(f"    int64_t {_cname(name)} = 0;")
         elif tname == "char":
             lines.append(f"    int32_t {_cname(name)} = 0;")
-        elif tname in ("list", "tuple", "str", "ostr", "dict", "self_dict_cache", "pyobj", "self"):
+        elif tname in ("list", "tuple", "str", "ostr", "dict", "self_dict_cache", "pyobj", "self", "pobj", "obj_iter"):
             lines.append(f"    PyObject* {_cname(name)} = NULL;")
         elif tname == "intvec":
             lines.append(
@@ -3377,7 +3550,7 @@ def generate_c(
         elif tname == "range":
             lines.append(
                 f"    KeelRange {_cname(name)}; {_cname(name)}.cur = 0; "
-                f"{_cname(name)}.stop = 0;"
+                f"{_cname(name)}.stop = 0; {_cname(name)}.step = 1;"
             )
         else:
             raise BCCompileError(f"unsupported variable type {tname!r} for {name!r}")
@@ -3465,7 +3638,7 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
                 f"cannot move {src_type!r} into intvec local {dst!r}"
             )
         src_expr = _expr(src)
-        if dst_type in ("ostr", "dict", "self_dict_cache"):
+        if dst_type in ("ostr", "dict", "self_dict_cache", "pobj", "obj_iter"):
             return [
                 f"    if ({src_expr} != {_cname(dst)}) {{",
                 f"        PyObject* _tmp_{dst} = {src_expr}; Py_XINCREF(_tmp_{dst});",
@@ -3640,6 +3813,10 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
     if op == "range_init":
         dst = _cname(instr["dst"])
         stop = _expr(instr["stop"])
+        if "step" in instr:
+            start = _expr(instr["start"])
+            step = _expr(instr["step"])
+            return [f"    keel_range_init_step(&{dst}, {start}, {stop}, {step});"]
         if "start" in instr:
             start = _expr(instr["start"])
             return [f"    keel_range_init_from(&{dst}, {start}, {stop});"]
@@ -3789,8 +3966,168 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
         return [
             f"    if (!keel_self_call_void({receiver}, \"{attr}\")) KEEL_RET(1);",
         ] + ([f"    {invalidation}"] if invalidation else [])
+    if op == "self_attr_get":
+        dst = _cname(instr["dst"])
+        recv = _cname(instr["receiver"])
+        attr = instr["attr"]
+        if instr.get("type") == "float":
+            return [
+                f"    {{ PyObject* _sa = keel_getattr_name((PyObject*)({recv}), \"{attr}\");",
+                "      if (!_sa) KEEL_RET(1);",
+                "      double _sd = 0.0;",
+                "      int _ok = keel_obj_unbox_f(_sa, &_sd);",
+                "      Py_DECREF(_sa);",
+                f"      if (!_ok) KEEL_RET(1); {dst} = _sd; }}",
+            ]
+        return [
+            f"    {{ PyObject* _sa = keel_getattr_name((PyObject*)({recv}), \"{attr}\");",
+            "      if (!_sa) KEEL_RET(1);",
+            "      int _ok = keel_obj_unbox_i(_sa, &" + dst + ");",
+            "      Py_DECREF(_sa);",
+            "      if (!_ok) KEEL_RET(1); }",
+        ]
     if op == "unary":
         return _gen_unary(instr, vars_table)
+    if op == "obj_null_set":
+        dst = _cname(instr["dst"])
+        return [f"    Py_XDECREF({dst}); {dst} = NULL;"]
+    if op == "obj_or_default":
+        dst = _cname(instr["dst"])
+        dflt = instr.get("default")
+        dtype = _type_of_py_const(dflt)
+        lines = ["    {"]
+        lines += _box_lines(instr["src"], instr.get("src_type"), "_v", vars_table)
+        lines += _box_lines({"const": dflt}, dtype, "_d", vars_table)
+        lines += [
+            "      PyObject* _r = NULL;",
+            "      if (!keel_obj_or_default(_v, _d, &_r)) { Py_XDECREF(_v); Py_XDECREF(_d); KEEL_RET(1); }",
+            "      Py_XDECREF(_v); Py_XDECREF(_d);",
+            f"      Py_XDECREF({dst}); {dst} = _r;",
+            "    }",
+        ]
+        return lines
+    if op == "obj_max_update":
+        acc = _cname(instr["acc"])
+        lines = ["    {"]
+        lines += _box_lines(instr["val"], instr.get("val_type"), "_v", vars_table)
+        lines += [
+            f"      int _ok = keel_obj_max_update(&{acc}, _v);",
+            "      Py_XDECREF(_v);",
+            "      if (!_ok) KEEL_RET(1);",
+            "    }",
+        ]
+        return lines
+    if op == "obj_tuple_new":
+        dst = _cname(instr["dst"])
+        args = list(instr.get("args") or [])
+        types = list(instr.get("arg_types") or [])
+        lines = ["    {"]
+        names = []
+        for i, (a, t) in enumerate(zip(args, types)):
+            v = f"_o{i}"
+            names.append(v)
+            lines += _box_lines(a, t, v, vars_table)
+        lines.append(f"      PyObject* _items[{len(names)}] = {{{', '.join(names)}}};")
+        lines.append("      PyObject* _t = NULL;")
+        lines.append(
+            f"      if (!keel_obj_pack_tuple({len(names)}, _items, &_t)) KEEL_RET(1);"
+        )
+        lines.append(f"      Py_XDECREF({dst}); {dst} = _t;")
+        lines.append("    }")
+        return lines
+    if op == "obj_get_item":
+        dst = _cname(instr["dst"])
+        container = _cname(instr["container"])
+        lines = ["    {"]
+        lines += _box_lines(instr["key"], instr.get("key_type"), "_k", vars_table)
+        lines += [
+            "      PyObject* _r = NULL;",
+            "      int _ok = keel_obj_get_item((PyObject*)(" + container + "), _k, &_r);",
+            "      Py_XDECREF(_k);",
+            f"      if (!_ok) KEEL_RET(1);",
+            f"      Py_XDECREF({dst}); {dst} = _r;",
+            "    }",
+        ]
+        return lines
+    if op == "obj_method_call":
+        dst = _cname(instr["dst"])
+        recv = _cname(instr["receiver"])
+        method = instr["method"]
+        args = list(instr.get("args") or [])
+        types = list(instr.get("arg_types") or [])
+        lines = ["    {"]
+        names = []
+        for i, (a, t) in enumerate(zip(args, types)):
+            v = f"_a{i}"
+            names.append(v)
+            lines += _box_lines(a, t, v, vars_table)
+        dec = " ".join(f"Py_XDECREF({n});" for n in names)
+        if method == "get":
+            key = names[0] if names else "NULL"
+            dflt = names[1] if len(names) > 1 else "NULL"
+            lines += [
+                "      PyObject* _r = NULL;",
+                f"      int _ok = keel_obj_dict_get((PyObject*)({recv}), (PyObject*)({key}), (PyObject*)({dflt}), &_r);",
+                f"      {dec}",
+                "      if (!_ok) KEEL_RET(1);",
+                f"      Py_XDECREF({dst}); {dst} = _r;",
+            ]
+        elif method == "append":
+            if len(names) != 1:
+                raise BCCompileError("list.append expects 1 argument")
+            lines += [
+                f"      int _ok = keel_obj_list_append((PyObject*)({recv}), (PyObject*)({names[0]}));",
+                f"      {dec}",
+                "      if (!_ok) KEEL_RET(1);",
+                f"      Py_XDECREF({dst}); {dst} = Py_None; Py_INCREF({dst});",
+            ]
+        else:
+            raise BCCompileError(f"unsupported object method {method!r}")
+        lines.append("    }")
+        return lines
+    if op == "obj_iter_init":
+        dst = _cname(instr["dst"])
+        src = _expr(instr["src"])
+        return [
+            f"    {{ PyObject* _it = PyObject_GetIter((PyObject*)({src}));",
+            f"      if (!_it) {{ PyErr_Clear(); KEEL_RET(1); }}",
+            f"      Py_XDECREF({dst}); {dst} = _it; }}",
+        ]
+    if op == "obj_to_int":
+        dst = _cname(instr["dst"])
+        src = _cname(instr["src"]) if isinstance(instr["src"], str) else _expr(instr["src"])
+        return [
+            "    { int64_t _i = 0;",
+            f"      if (!keel_obj_unbox_i((PyObject*)({src}), &_i)) KEEL_RET(1);",
+            f"      {dst} = _i; }}",
+        ]
+    if op == "obj_to_float":
+        dst = _cname(instr["dst"])
+        src = _cname(instr["src"]) if isinstance(instr["src"], str) else _expr(instr["src"])
+        return [
+            "    { double _d = 0.0;",
+            f"      if (!keel_obj_unbox_f((PyObject*)({src}), &_d)) KEEL_RET(1);",
+            f"      {dst} = _d; }}",
+        ]
+    if op == "math_log":
+        dst = _cname(instr["dst"])
+        st = instr.get("src_type")
+        src = instr["src"]
+        if st == "float":
+            getv = [f"      double _x = (double)({_expr(src)});"]
+        elif st in ("int", "bool"):
+            getv = [f"      double _x = (double)({_expr(src)});"]
+        else:
+            snexpr = _cname(src) if isinstance(src, str) else None
+            getv = [
+                "      double _x = 0.0;",
+                f"      if (!keel_obj_unbox_f((PyObject*)({snexpr}), &_x)) KEEL_RET(1);",
+            ]
+        return ["    {"] + getv + [
+            "      if (!(_x > 0.0)) KEEL_RET(1);",
+            f"      {dst} = log(_x);",
+            "    }",
+        ]
     raise BCCompileError(f"unsupported IR instruction {op!r}")
 
 
@@ -3862,7 +4199,7 @@ def _gen_unary(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
     kind = instr["kind"]
     src = instr["src"]
     stype = _operand_type(src, vars_table)
-    if kind in ("bool", "not") and stype in ("intvec", "pyobj", "ostr", "dict"):
+    if kind in ("bool", "not") and stype in ("intvec", "pyobj", "pobj", "ostr", "dict"):
         if kind == "not":
             if stype == "intvec":
                 return [f"    {dst} = !({_cname(src)}.len != 0);"]
@@ -3952,6 +4289,20 @@ def _gen_term(
             f"if (_r == 0) goto {term['if_done']}; }}",
             f"    goto {cont};",
         ]
+    if op == "obj_iter_next":
+        it = _cname(term["iter"])
+        dst = _cname(term["dst"])
+        cont = term.get("continue")
+        if cont is None:
+            cont = blocks[index + 1]["label"] if index + 1 < len(blocks) else None
+        if cont is None:
+            raise BCCompileError("obj_iter_next has no continue target")
+        return [
+            f"    {{ PyObject* _nx = PyIter_Next((PyObject*)({it}));",
+            f"      if (!_nx) {{ if (PyErr_Occurred()) {{ PyErr_Clear(); KEEL_RET(1); }} goto {term['if_done']}; }}",
+            f"      Py_XDECREF({dst}); {dst} = _nx; }}",
+            f"    goto {cont};",
+        ]
     if op == "range_next":
         it = _cname(term["iter"])
         dst = _cname(term["dst"])
@@ -4019,8 +4370,17 @@ def _gen_term(
     if op == "return":
         rtype = term.get("type")
         if abi == ABI_V3:
-            if rtype not in ("dict", "ostr", "pyobj"):
+            if rtype not in ("dict", "ostr", "pyobj", "pobj", "none", "obj_iter"):
                 raise BCCompileError(f"keel-bc-v3 cannot return type {rtype!r}")
+            if rtype == "none":
+                lines = ["    PyObject* _keel_ret = Py_None; Py_INCREF(_keel_ret);"]
+                for name, tname in vars_table.items():
+                    if tname in ("dict", "ostr", "self_dict_cache", "pobj", "obj_iter"):
+                        lines.append(f"    Py_XDECREF({_cname(name)});")
+                    elif tname == "intvec":
+                        lines.append(f"    keel_intvec_clear(&{_cname(name)});")
+                lines.append("    return _keel_ret;")
+                return lines
             value = term.get("value")
             if not isinstance(value, str):
                 raise BCCompileError("keel-bc-v3 return requires a local PyObject*")
@@ -4032,7 +4392,7 @@ def _gen_term(
             for name, tname in vars_table.items():
                 if name == value:
                     continue
-                if tname in ("dict", "ostr", "self_dict_cache"):
+                if tname in ("dict", "ostr", "self_dict_cache", "pobj", "obj_iter"):
                     lines.append(f"    Py_XDECREF({_cname(name)});")
                 elif tname == "intvec":
                     lines.append(f"    keel_intvec_clear(&{_cname(name)});")

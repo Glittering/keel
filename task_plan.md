@@ -156,3 +156,7 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - 关键修复：缓存校验支持 attrs/attr_types self spec（warm 加载）；候选按 profile 重试（`gen_pfdict` 失败后落到 `get_DAG`，同时 M8 `call_chain` 保持内联编译）；生成 C 辅助函数白名单兼容（M6 AI c-kernel 通过）；旧夹具字典阻塞改为 `DELETE_SUBSCR` 保留诊断覆盖。
 - 验证：`test_m11_s4b_object_ir` 3/3（3.12/3.13/3.14）；定向 M11 13/13；M6 AI、M6 IR、M8 callchain 通过；全量 488 tests 中 485 通过 + 2 skipped，1 项为既有环境敏感 `test_m7_strings.text_clean`（HEAD 同机亦失败 1.75x），阈值不降低。
 - 状态：**S4b 完成；S4 最终 ≥2x 门槛未达，不验收**。下一步 S4c：闭包/生成器表达式/`max` 归约 + viterbi 对象 IR，编译 `calc`/`viterbi`，复跑同一基准冲击 jieba ≥2x。文档 D075/F065/PLAN_M11/OSS_BENCHMARK_M11 第 10 节/README/SKILL 已同步。
+
+
+- [x] M11-S4c 闭包/max 生成器对象 IR 编译 calc、多 plan/缓存、dict 参数验证与参数突变差分、快速库派发、正式测试
+- [ ] M11-S4c 后续：对象内核短路径优化 + viterbi 对象堆 IR + 复跑 jieba ≥2x（门槛不变）

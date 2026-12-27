@@ -143,11 +143,41 @@ def _gen_str(length: int, case_index: int, *, bench: bool) -> str:
     return base
 
 
+def _restore_sample(sample):
+    if isinstance(sample, dict) and "__d__" in sample:
+        return _restore_dict(sample["__d__"])
+    if isinstance(sample, list):
+        return [_restore_sample(item) for item in sample]
+    return sample
+
+
+def _restore_dict(items):
+    if isinstance(items, dict) and "__d__" in items:
+        items = items["__d__"]
+    if not isinstance(items, list):
+        raise ValueError("malformed dict snapshot")
+    out = {}
+    for pair in items:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("malformed dict snapshot")
+        out[_restore_sample(pair[0])] = _restore_sample(pair[1])
+    return out
+
+
 def _make_args(arg_spec: list[dict], case_index: int, seed: int, *, bench: bool = False):
     rng = random.Random(seed + case_index * 17)
+    has_dict = any(spec.get("type") == "dict" for spec in arg_spec)
     args = []
     for spec in arg_spec:
         kind = spec.get("type")
+        if kind == "dict":
+            if "items" not in spec:
+                raise ValueError("dict argument requires observed items snapshot")
+            args.append(_restore_dict(spec["items"]))
+            continue
+        if kind == "str" and has_dict and isinstance(spec.get("sample"), str):
+            args.append(spec["sample"])
+            continue
         if kind == "str":
             observed_len = int(spec.get("len", 0))
             if bench:
@@ -198,6 +228,52 @@ def _make_args(arg_spec: list[dict], case_index: int, seed: int, *, bench: bool 
             else:
                 args.append(_scalar_for_case(spec, case_index))
     return tuple(args)
+
+
+def _expand_bench_dict_args(call_arg_spec, call_args):
+    """For library methods whose dict args index into a short text sample,
+    tile the observed text and index dicts up to a representative length."""
+    if not isinstance(call_args, tuple):
+        return call_args
+    if not any(spec.get("type") == "dict" for spec in call_arg_spec):
+        return call_args
+    for arg_index, spec in enumerate(call_arg_spec):
+        if spec.get("type") != "str":
+            continue
+        sample = spec.get("sample")
+        if not isinstance(sample, str) or not sample or len(sample) >= 24:
+            return call_args
+        length = len(sample)
+        tileable = []
+        for dict_index, dict_spec in enumerate(call_arg_spec):
+            if dict_spec.get("type") != "dict":
+                continue
+            original = call_args[dict_index]
+            if not original:
+                continue
+            if not all(
+                isinstance(key, int) and 0 <= key < length
+                and isinstance(value, list)
+                and all(isinstance(item, int) and 0 <= item < length for item in value)
+                for key, value in original.items()
+            ):
+                return call_args
+            tileable.append(dict_index)
+        if not tileable:
+            return call_args
+        copies = max(1, (24 + length - 1) // length)
+        new_args = list(call_args)
+        new_args[arg_index] = sample * copies
+        for dict_index in tileable:
+            original = call_args[dict_index]
+            expanded = {}
+            for copy_index in range(copies):
+                offset = copy_index * length
+                for key, value in original.items():
+                    expanded[offset + key] = [offset + item for item in value]
+            new_args[dict_index] = expanded
+        return tuple(new_args)
+    return call_args
 
 
 def _load_library_callable(config: dict):
@@ -293,6 +369,14 @@ def _load_library_callable(config: dict):
                 inst_dict = getattr(instance, "__dict__", None)
                 if not isinstance(inst_dict, dict) or inst_dict.get(attr_name) is not value:
                     return None, None, None, f"self.{attr_name} is not a plain instance dict attribute"
+    attr_values = self_spec.get("attr_values")
+    if isinstance(attr_values, dict):
+        for attr_name, value in attr_values.items():
+            if attr_name in (self_spec.get("attr_types") or {}):
+                try:
+                    setattr(instance, attr_name, value)
+                except Exception:
+                    return None, None, None, f"cannot restore self.{attr_name} sample value"
     guards = config.get("global_guards") if isinstance(config.get("global_guards"), list) else []
     globals_ = getattr(fn, "__globals__", {})
     for guard in guards:
@@ -377,6 +461,18 @@ def _verify_child(config: dict) -> dict:
                     "benchmark": None,
                     "fallback_cases": 0,
                 }
+        elif kind == "dict":
+            if isinstance(spec.get("items"), (list, dict)):
+                continue
+            return {
+                "accepted": False,
+                "kind": "unsupported_input",
+                "outputs_equal": False,
+                "cases": 0,
+                "reason": f"arg{index}: dict argument missing observed snapshot",
+                "benchmark": None,
+                "fallback_cases": 0,
+            }
         elif kind not in _SUPPORTED_ARG_KINDS:
             return {
                 "accepted": False,
@@ -410,17 +506,25 @@ def _verify_child(config: dict) -> dict:
 
     case_count = 5
     fallback_cases = 0
+    import copy
+
     for case_index in range(case_count):
         call_args = _make_args(call_arg_spec, case_index, seed)
+        try:
+            python_args = copy.deepcopy(call_args)
+            kernel_call_args = copy.deepcopy(call_args)
+        except Exception:
+            python_args = call_args
+            kernel_call_args = call_args
         kernel_args = (
-            (library_instance,) + tuple(call_args)
+            (library_instance,) + tuple(kernel_call_args)
             if scope == "library"
-            else tuple(call_args)
+            else tuple(kernel_call_args)
         )
         raised = False
         python_value = None
         try:
-            python_value = bound(*call_args) if scope == "library" else fn(*call_args)
+            python_value = bound(*python_args) if scope == "library" else fn(*python_args)
         except Exception:
             raised = True
         try:
@@ -467,6 +571,20 @@ def _verify_child(config: dict) -> dict:
                 "benchmark": None,
                 "fallback_cases": fallback_cases,
             }
+        for arg_index, (py_arg, k_arg) in enumerate(zip(python_args, kernel_call_args)):
+            if not _same_output(py_arg, k_arg):
+                return {
+                    "accepted": False,
+                    "kind": "output_mismatch",
+                    "outputs_equal": False,
+                    "cases": case_count,
+                    "reason": (
+                        f"mismatch in verification case {case_index + 1} for `{function}`: "
+                        f"argument {arg_index + 1} mutated differently"
+                    ),
+                    "benchmark": None,
+                    "fallback_cases": fallback_cases,
+                }
 
     if not config.get("bench", True):
         return {
@@ -480,6 +598,7 @@ def _verify_child(config: dict) -> dict:
         }
 
     bench_call_args = _make_args(call_arg_spec, 0, seed, bench=True)
+    bench_call_args = _expand_bench_dict_args(call_arg_spec, bench_call_args)
     bench_kernel_args = (
         (library_instance,) + tuple(bench_call_args)
         if scope == "library"

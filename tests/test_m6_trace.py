@@ -198,7 +198,10 @@ class TraceTests(unittest.TestCase):
 
     def test_unsupported_ops_are_reported(self):
         trace = trace_function(with_lambda, (1,))
-        self.assertIn("MAKE_FUNCTION", trace["unsupported_ops"])
+        # S4c supports MAKE_FUNCTION/SET_FUNCTION_ATTRIBUTE so generator
+        # expressions and closures can be lowered; the closure-call opcode
+        # remains outside the whitelist and must still be reported.
+        self.assertIn("PUSH_NULL", trace["unsupported_ops"])
         self.assertEqual(trace["function"], "with_lambda")
 
     def test_only_target_code_events_are_recorded(self):

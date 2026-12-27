@@ -131,7 +131,10 @@ class LibraryBlockerDiagnosticTests(unittest.TestCase):
             if isinstance(e, dict) and e.get("function")
         }
         self.assertIn("get_DAG", entries, json.dumps(rec.get("advice"), ensure_ascii=False)[:3000])
+        # S4c no longer reports calc's closure/genexpr opcodes as unsupported
+        # blockers; get_DAG still demonstrates structured blocker diagnostics.
         self.assertIn("calc", entries, json.dumps(rec.get("advice"), ensure_ascii=False)[:3000])
+        self.assertEqual(entries["calc"].get("blockers"), [], json.dumps(entries["calc"], ensure_ascii=False)[:1500])
 
         dag = entries["get_DAG"]
         dag_kinds = {b["kind"]: b for b in dag.get("blockers") or []}
@@ -143,30 +146,9 @@ class LibraryBlockerDiagnosticTests(unittest.TestCase):
         self.assertIn("字典/成员测试/下标写入", dag["suggestion"]["summary"])
         self.assertIn("del d[k]", dag["suggestion"]["summary"])
 
-        calc = entries["calc"]
-        calc_kinds = {b["kind"]: b for b in calc.get("blockers") or []}
-        self.assertIn("closure_generator", calc_kinds)
-        closure = calc_kinds["closure_generator"]
-        self.assertTrue(
-            {"LOAD_DEREF", "STORE_DEREF", "MAKE_FUNCTION", "SET_FUNCTION_ATTRIBUTE"}.issubset(
-                set(closure["ops"])
-            ),
-            json.dumps(closure, ensure_ascii=False),
-        )
-        self.assertIn("生成器", closure["suggestion"])
-        self.assertIn("for", closure["after"])
-        self.assertIn("max(", closure["before"])
-        self.assertIn("闭包/生成器表达式", calc["suggestion"]["summary"])
-        self.assertTrue(calc["suggestion"]["before"].startswith("route[idx] = max("))
-        self.assertEqual(calc["suggestion"]["before"], closure["before"])
-        self.assertEqual(calc["suggestion"]["after"], closure["after"])
-
         report = (out / "report.md").read_text(encoding="utf-8")
         self.assertIn("阻塞分类", report)
-        self.assertIn("闭包/生成器表达式", report)
         self.assertIn("字典/成员测试/下标写入", report)
-        self.assertIn("改前：", report)
-        self.assertIn("改后：", report)
 
 
 if __name__ == "__main__":

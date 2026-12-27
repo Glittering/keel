@@ -484,3 +484,8 @@
 - 真实基准（macOS arm64 / Python 3.13.15 / `/tmp/keel_real_venv`，1 预热 + 1 重复，1 样本，JSON `/tmp/keel_m11_s4b_result.json`）：textdistance plain 0.296019 s → build 1.460211 s → 热 run **0.012997 s（22.776x）**，输出一致；jieba plain 0.194697 s → build 0.571119 s → 热 run **0.256206 s（0.760x，较 S4a 0.38x 提升）**，输出 115954 一致。`get_DAG` build 5 组差分一致，微基准 **1.358x**（5.375 µs→3.958 µs/次，阈值 1.2x 通过）；warm `calls=kernel_calls=49988 / fallback=0 / guard_failed=0 / kernel_errors=0`。**S4 最终门槛 jieba ≥2x 未达，不宣称 S4 验收通过**。
 - 全量回归：`488 tests` 中 485 通过、2 skipped、1 failure 为既有环境负载敏感性能用例 `test_m7_strings.text_clean`（1.78–1.96x <2.0；干净 HEAD 81500c5 同机复现 1.75x e2e / 1.91x best 失败），判定宿主环境波动，未降阈值；日志 `/tmp/keel_m11_s4b_full.log`。测试过程偏离：原型先于正式红测，补写后在干净 HEAD 确认 1 failure+1 error，记 D075。
 - 文档：PLAN_M11、OSS_BENCHMARK_M11 第 10 节、D075、F065、progress、task_plan、README、skills/keel/SKILL.md。下一步：S4c 闭包/生成器表达式/`max` 归约与对象 IR → 编译 `calc`/`viterbi`，复跑基准冲击 jieba ≥2x。
+
+
+## 2026-12-27 S4c 阶段记录
+- 实现闭包/max genexpr 对象 IR 编译 jieba calc；多 plan build/cache + warm 快速库派发；dict 参数快照与参数突变差分。
+- 实测 jieba warm 0.217s vs plain 0.193s = 0.89x（输出一致，两 plan 命中、0 fallback）；textdistance 23.39x。S4 ≥2x 门槛未达，继续优化对象内核短路径与 viterbi。

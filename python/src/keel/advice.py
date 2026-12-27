@@ -976,6 +976,7 @@ def _explain_hotspot(
             "unsupported constant type code",
             "unsupported string method",
             "zip() expects",
+            "accumulator initial value must be a numeric literal",
         )
     ):
         base["category"] = "unsupported_bytecode"

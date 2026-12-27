@@ -39,6 +39,16 @@ SUPPORTED_OPS = frozenset(
         "LOAD_FAST_LOAD_FAST",
         "LOAD_FAST_BORROW",
         "LOAD_FAST_BORROW_LOAD_FAST_BORROW",
+        "LOAD_DEREF",
+        "STORE_DEREF",
+        "LOAD_FAST_AND_CLEAR",
+        "MAKE_CELL",
+        "MAKE_FUNCTION",
+        "SET_FUNCTION_ATTRIBUTE",
+        "BUILD_MAP",
+        "BUILD_LIST",
+        "LIST_APPEND",
+        "SWAP",
         "LOAD_SMALL_INT",
         "LOAD_GLOBAL",
         "CALL",
@@ -176,16 +186,32 @@ def _builtin_identity(value: Any) -> str | None:
     return None
 
 
-def code_fingerprint(code) -> str:
-    """Stable hash of the code object's executable content (not its address)."""
-    parts = [
+def _fingerprint_parts(code) -> list[object]:
+    import types
+
+    consts: list[object] = []
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            consts.append(["code", _fingerprint_parts(const)])
+        else:
+            consts.append(repr(const))
+    return [
         code.co_code.hex() if isinstance(code.co_code, (bytes, bytearray)) else repr(code.co_code),
-        repr(code.co_consts),
-        repr(code.co_names),
-        repr(code.co_varnames),
-        repr(code.co_argcount),
+        consts,
+        list(code.co_names),
+        list(code.co_varnames),
+        int(code.co_argcount),
     ]
-    return hashlib.sha256("|".join(parts).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def code_fingerprint(code) -> str:
+    """Stable hash of the code object's executable content (not its address).
+
+    Nested code objects (genexpr / comprehensions / closures) are represented
+    recursively so their runtime memory addresses never leak into the hash.
+    """
+    payload = repr(_fingerprint_parts(code)).encode("utf-8", "surrogatepass")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _instructions(fn: Callable) -> dict[int, Any]:
@@ -412,6 +438,7 @@ def trace_call(
                     "LOAD_FAST",
                     "LOAD_FAST_CHECK",
                     "LOAD_FAST_BORROW",
+                    "LOAD_DEREF",
                 ):
                     name = ins.argval
                     if name in frame.f_locals:

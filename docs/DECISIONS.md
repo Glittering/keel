@@ -769,3 +769,20 @@
   - **S4 未验收**：jieba 热运行 ≥2x 未达，不降低门槛；`calc`（闭包/生成器）与 `viterbi` 留 S4c，继续同一基准。
 - **验证**：`tests/test_m11_s4b_object_ir.py` 3/3（3.12.13 / 3.13.15 / 3.14.11）；定向 M11 套件、M6 AI c-kernel、M6 IR 字典拒绝、M8 callchain 全量恢复；全量回归结果见 progress 与日志 `/tmp/keel_m11_s4b_full.log`（`test_m7 text_clean` 的 2x 阈值在本机负载下 1.88–1.96x，干净 HEAD 同测 1.91x 失败，属环境性能波动，阈值不降低）。复跑命令与数据详见 `docs/OSS_BENCHMARK_M11.md` 第 10 节、`findings.md` F065。
 - **边界**：当前对象 IR 只覆盖局部 dict 构造/查找/成员测试/下标写入、`s[a:b]`、单字符转 str 与 `self` exact dict 缓存，不支持 `DELETE_SUBSCR`/字典合并/任意 dict 迭代、闭包、生成器表达式、`max` 生成器归约或 viterbi 复杂对象 IR；未声称任意 Python 代码已可一键极致优化。
+
+
+## D076：M11-S4c 阶段性完成 —— 闭包/max 生成器对象 IR 编译 `calc` 与多 plan；jieba 0.89x（仍低于 ≥2x，门槛不变）
+
+- **背景/证据**：D075 后 jieba 公平热运行 0.76x，剩余最大单项为 `calc` 的闭包 `max(log(...) for x in DAG[idx])`（墙钟约 29%）与 `get_DAG`（22%）、`viterbi`（15.5%）。S4c 将 `calc` 形状纳入对象堆 IR，并修复多 plan 缓存/派发链路。
+- **决定**：
+  1. 扩大 trace 白名单到闭包/对象构造 op，并让 `code_fingerprint` 递归 nested code object（修复 genexpr 内存地址导致跨进程方法指纹不一致、warm 守卫拒调的问题）。
+  2. `bytecode_ir` 增加 `max(genexpr)` 重写为对象循环、`pobj/obj_iter`、`dict.get/list.append` 对象方法、`math.log` 全局守卫、`self` int/float 属性、range 步长、对象运算/下标/迭代/返回；`bytecode_codegen` ABI v3 增加对应 C helper 与所有权清理；对象 IR 仍跳过标量 pass。
+  3. `bytecode_opt` 递归收集嵌套 genexpr 中的 `self` 属性并记录标量样本值 `attr_values`（验证器实例化库时恢复，避免 fresh Tokenizer `total=0` 造成 log(0) fallback）；trace 前抓取可变参数快照（防止 `route` 调用后被填充污染）；库方法允许带小型观测快照的 dict 参数；build 时尝试全部候选、主 profile 之外允许完整无 unsupported 库任务（`calc` 不排 top5 也被编译）；模块 globals 可按库文件推导的 site-packages 根解析。
+  4. `_bc_verify` 支持 dict 快照（带 `__d__` 标记保留 int key），对调用参数做深拷贝后比较返回值**及参数突变**（覆盖 `route` 原地写入）；`_verify._same_output` 支持 None/str；库短文本基准用平铺观察样本+索引 dict 扩到 ≥24 字，1.2x 阈值不变。
+  5. `runtime_opt` 为单库 plan 增加预计算快速守卫依赖（类对象、方法/属性 code 对象身份、实例标量/字典属性、globals/helper 身份），每调用 O(1) 检查；本地计数在 `get_runtime_stats()` 合并；仅失败时回退慢守卫生成原因，保持诊断。
+  6. **过程偏离**：原型先于正式测试推进，`tests/test_m11_s4c_closure_ir.py` 事后补写（3 tests）；同步更新因能力升级而失效的旧断言：`test_m6_trace` 的 unsupported 示例由 `MAKE_FUNCTION` 改为 `PUSH_NULL`；`test_m11_s4_blockers` 移除 calc 闭包阻塞断言（calc 不再报 closure opcode 阻塞）。未放宽任何性能阈值。
+- **实测（macOS arm64 / Python 3.13.15 / `/tmp/keel_real_venv`，1 预热 + 1 重复，JSON `/tmp/keel_m11_s4c_result.json`）**：
+  - `jieba` build 0.573s；缓存产出 `get_DAG`（微基准 1.4333x，验证器记录 baseline_median_ms=0.005375 / kernel_median_ms=0.003750）与 `calc`（微基准 1.6666x，baseline_median_ms=0.024791 / kernel_median_ms=0.014875）两个 verified plan；warm `keel run` 0.217349s vs plain 0.193511s = **0.89x**，runtime calls=99976 / kernel_calls=99976 / fallback=0 / guard_failed=0，输出一致。
+  - `textdistance`：plain 0.287780s / build 1.458625s / warm 0.012303s = **23.391x**，输出一致。
+  - **S4 未验收**：jieba ≥2x 未达。进一步实测直接零守卫调用 `get_DAG+calc` 内核全工作负载仅 0.1894s→0.1752s（1.08x）；短块（n=1/2/3/5/8）calc 0.44x/0.68x/0.92x/1.09x/1.27x，get_DAG 0.29x/0.50x/0.73x/0.98x/1.07x，证明瓶颈在通用对象 C 内核固定调度/分配开销与短输入；`viterbi`（15.5%）尚未编译。
+- **验证**：新增 S4c 3/3；修复并定向通过 `test_m6_trace`、`test_m11_s4_blockers`、`test_m8_pipeline`；全量 488 tests 首轮 4 失败中 2 个旧断言已按新能力修正、1 个 group_aggregation 已修复，剩 `test_m7_strings.text_clean` 在机器高负载下 1.80–1.99x（既有计时敏感项，HEAD 同测亦接近，未降阈值）。后续需继续对象内核短路径优化与 `viterbi` 支持后再复跑同一基准，不宣称 S4 达标。

@@ -189,3 +189,15 @@ S2 不改变自动加速结果（仍 0 加速），只补齐“为什么没加�
 - S4a 采样 JSON：`/tmp/keel_m11_s4a_result.json`
 - S4b 测试：`tests/test_m11_s4b_object_ir.py`（3 tests）
 - S4b 采样 JSON：`/tmp/keel_m11_s4b_result.json`
+
+### 第 11 节：S4c calc 对象 IR / 多 plan 真实复跑（2026-12-27）
+
+命令：`rm -rf /tmp/keel_m11_s4c_run /tmp/keel_m11_s4c_result.json && PYTHONPATH=python/src /tmp/keel_real_venv/bin/python bench/oss_m11/run_real_lib_bench.py --work-dir /tmp/keel_m11_s4c_run --out /tmp/keel_m11_s4c_result.json --repeats 1 --warmup 1`
+
+| 库 | plain 脚本 | keel build | keel run 热 | plain/keel | 输出一致 | 编译计划 |
+|---|---:|---:|---:|---:|---|---|
+| textdistance | 0.287780 s | 1.458625 s | 0.012303 s | **23.391x** | True | `_cycled` |
+| jieba | 0.193511 s | 0.573258 s | 0.217349 s | **0.885x** | True | `get_DAG`（1.4333x）、`calc`（1.6666x） |
+
+- jieba warm runtime：calls=99976、kernel_calls=99976、fallback_calls=0、guard_failed=0、kernel_errors=0。
+- 结论：S4 硬门槛 jieba ≥2x **未达到**（仍 0.89x），不降低阈值。短块对象 C 内核固定开销 + 未覆盖 `viterbi` 是主要差距；下一步优化对象内核热点路径并补齐 viterbi/外层热路径。

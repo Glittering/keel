@@ -35,6 +35,8 @@ def _timed_ms(callable_obj) -> float:
 
 
 def _same_output(python_value, kernel_value) -> bool:
+    if python_value is None or kernel_value is None:
+        return python_value is None and kernel_value is None
     if isinstance(python_value, dict) or isinstance(kernel_value, dict):
         if not isinstance(python_value, dict) or not isinstance(kernel_value, dict):
             return False
@@ -50,6 +52,8 @@ def _same_output(python_value, kernel_value) -> bool:
         if len(python_value) != len(kernel_value):
             return False
         return all(_same_output(a, b) for a, b in zip(python_value, kernel_value))
+    if isinstance(python_value, str) or isinstance(kernel_value, str):
+        return isinstance(python_value, str) and isinstance(kernel_value, str) and python_value == kernel_value
     if isinstance(python_value, (int, bool)) or isinstance(kernel_value, (int, bool)):
         try:
             return int(python_value) == int(kernel_value)

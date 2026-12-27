@@ -19,6 +19,7 @@ _NP = None
 _KERNEL_CACHE: dict = {}
 _CONFIG = None
 _STATS = None
+_FAST_STAT_GROUPS: list = []
 _OBSERVATION: dict = {}
 _BC_TRACES: list = []
 _BC_TRACED: set = set()
@@ -224,6 +225,13 @@ def _bytecode_guard(fn, args: tuple, plan: dict, fp_cache: dict | None = None):
                 inst_dict = getattr(instance, "__dict__", None)
                 if not isinstance(inst_dict, dict) or inst_dict.get(attr_name) is not value:
                     return False, f"self.{attr_name} is not a plain instance dict attribute"
+            elif expected_type in ("int", "float"):
+                expected_cls = int if expected_type == "int" else float
+                if type(value) is not expected_cls:
+                    return False, f"self.{attr_name} is no longer {expected_type}"
+                inst_dict = getattr(instance, "__dict__", None)
+                if not isinstance(inst_dict, dict) or attr_name not in inst_dict:
+                    return False, f"self.{attr_name} is not a plain instance attribute"
             else:
                 return False, f"unsupported self attr type guard {expected_type!r}"
     guards = plan.get("global_guards")
@@ -246,6 +254,17 @@ def _bytecode_guard(fn, args: tuple, plan: dict, fp_cache: dict | None = None):
                 target = getattr(builtins, builtin_name, None) if isinstance(builtin_name, str) else None
                 if target is None or globals_.get(name, target) is not target:
                     return False, f"library global {name!r} is no longer builtins.{builtin_name}"
+            if guard.get("kind") == "module_func":
+                mod_name = guard.get("module")
+                attr = guard.get("attr")
+                try:
+                    import importlib
+                    mod = importlib.import_module(mod_name) if isinstance(mod_name, str) else None
+                except Exception:
+                    mod = None
+                target = getattr(mod, attr, None) if mod is not None and isinstance(attr, str) else None
+                if target is None or globals_.get(name) is not target:
+                    return False, f"library global {name!r} is no longer {mod_name}.{attr}"
     return True, None
 
 
@@ -329,9 +348,246 @@ def _plan_observed_small(plan) -> bool:
     return True
 
 
+def _prepare_fast_library_plan(fn, plan: dict):
+    """Precompute cheap per-call checks for a single library bytecode plan."""
+    if not isinstance(plan, dict) or plan.get("scope") != "library":
+        return None
+    if plan.get("plan_kind") != "bytecode" and plan.get("backend") != "bytecode-c":
+        return None
+    if plan.get("nargs") is None:
+        return None
+    from .bytecode_trace import code_fingerprint
+
+    fn_code = getattr(fn, "__code__", None)
+    if fn_code is None:
+        return None
+    expected_method_sha = plan.get("method_code_sha")
+    if isinstance(expected_method_sha, str) and expected_method_sha:
+        if code_fingerprint(fn_code) != expected_method_sha:
+            return None
+    self_spec = plan.get("self_spec")
+    if not isinstance(self_spec, dict):
+        return None
+    module_name = self_spec.get("module")
+    cls_name = self_spec.get("class")
+    try:
+        import importlib
+        module = importlib.import_module(module_name) if isinstance(module_name, str) else None
+        expected_cls = getattr(module, cls_name) if module is not None and isinstance(cls_name, str) else None
+    except Exception:
+        expected_cls = None
+    if not isinstance(expected_cls, type):
+        return None
+
+    attr_codes = []
+    attrs = self_spec.get("attrs")
+    if isinstance(attrs, dict):
+        for attr_name, expected_attr in attrs.items():
+            if not isinstance(expected_attr, dict):
+                return None
+            raw = getattr(expected_cls, attr_name, None)
+            orig = raw
+            seen = set()
+            while orig is not None and id(orig) not in seen and getattr(orig, "__wrapped__", None) is not None:
+                seen.add(id(orig))
+                orig = getattr(orig, "__wrapped__", None)
+            func_obj = getattr(orig, "__func__", orig)
+            code = getattr(func_obj, "__code__", None)
+            if code is None or code_fingerprint(code) != expected_attr.get("code_sha"):
+                return None
+            attr_codes.append((attr_name, code))
+
+    attr_checks = []
+    attr_types = self_spec.get("attr_types")
+    if isinstance(attr_types, dict):
+        for attr_name, expected_type in attr_types.items():
+            if expected_type == "dict":
+                attr_checks.append((attr_name, dict, True))
+            elif expected_type == "int":
+                attr_checks.append((attr_name, int, False))
+            elif expected_type == "float":
+                attr_checks.append((attr_name, float, False))
+            else:
+                return None
+
+    globals_ = getattr(fn, "__globals__", None)
+    if not isinstance(globals_, dict):
+        return None
+    global_checks = []
+    guards = plan.get("global_guards")
+    if isinstance(guards, list):
+        import builtins
+        import importlib
+        for guard in guards:
+            if not isinstance(guard, dict):
+                return None
+            gname = guard.get("name")
+            if not isinstance(gname, str) or not gname:
+                return None
+            kind = guard.get("kind")
+            if kind == "none":
+                target = None
+            elif kind == "builtin":
+                target = getattr(builtins, guard.get("builtin", ""), None)
+                if target is None:
+                    return None
+            elif kind == "module_func":
+                try:
+                    mod = importlib.import_module(guard.get("module"))
+                    target = getattr(mod, guard.get("attr"))
+                except Exception:
+                    return None
+            else:
+                return None
+            global_checks.append((gname, target))
+
+    helper_checks = []
+    helpers = plan.get("inlined_helpers")
+    if isinstance(helpers, list):
+        for item in helpers:
+            if not isinstance(item, dict):
+                return None
+            hname = item.get("name")
+            hsha = item.get("code_sha")
+            current = globals_.get(hname) if isinstance(hname, str) else None
+            current_code = getattr(current, "__code__", None)
+            if current_code is None or code_fingerprint(current_code) != hsha:
+                return None
+            helper_checks.append((hname, current_code))
+
+    try:
+        kernel = _get_bytecode_kernel(plan["kernel_path"])
+        kernel_call = kernel.call
+    except Exception:
+        return None
+    return {
+        "expected_cls": expected_cls,
+        "fn_code": fn_code,
+        "attr_codes": attr_codes,
+        "attr_checks": attr_checks,
+        "global_checks": global_checks,
+        "globals": globals_,
+        "helper_checks": helper_checks,
+        "nargs": int(plan["nargs"]),
+        "kernel_call": kernel_call,
+    }
+
+
+def _build_fast_library_wrapper(fn, plan: dict, stats: dict):
+    prep = _prepare_fast_library_plan(fn, plan)
+    if prep is None:
+        return None
+    expected_cls = prep["expected_cls"]
+    fn_code = prep["fn_code"]
+    attr_codes = prep["attr_codes"]
+    attr_checks = prep["attr_checks"]
+    global_checks = prep["global_checks"]
+    globals_ = prep["globals"]
+    helper_checks = prep["helper_checks"]
+    nargs = prep["nargs"]
+    kernel_call = prep["kernel_call"]
+    # counters: calls, kernel_calls, fallback_calls, guard_passed, guard_failed, kernel_errors
+    counts = [0, 0, 0, 0, 0, 0]
+    reasons = {}
+    _FAST_STAT_GROUPS.append((stats, counts, reasons))
+    sentinel = object()
+
+    def wrapper(*args, **kwargs):
+        counts[0] += 1
+        if kwargs or len(args) != nargs:
+            ok, reason = _bytecode_guard(fn, args, plan)
+            counts[2] += 1
+            counts[4] += 1
+            reason = reason or "argument count mismatch"
+            reasons[reason] = int(reasons.get(reason, 0)) + 1
+            return fn(*args, **kwargs)
+        instance = args[0]
+        if type(instance) is not expected_cls or fn.__code__ is not fn_code:
+            ok, reason = _bytecode_guard(fn, args, plan)
+            counts[2] += 1
+            counts[4] += 1
+            reason = reason or "library guard failed"
+            reasons[reason] = int(reasons.get(reason, 0)) + 1
+            return fn(*args, **kwargs)
+        for attr_name, expected_code in attr_codes:
+            value = getattr(instance, attr_name, None)
+            orig = value
+            seen = set()
+            while orig is not None and id(orig) not in seen and getattr(orig, "__wrapped__", None) is not None:
+                seen.add(id(orig))
+                orig = getattr(orig, "__wrapped__", None)
+            func_obj = getattr(orig, "__func__", orig)
+            if getattr(func_obj, "__code__", None) is not expected_code:
+                ok, reason = _bytecode_guard(fn, args, plan)
+                counts[2] += 1
+                counts[4] += 1
+                reason = reason or "self attribute code fingerprint mismatch"
+                reasons[reason] = int(reasons.get(reason, 0)) + 1
+                return fn(*args, **kwargs)
+        inst_dict = getattr(instance, "__dict__", None)
+        for attr_name, expected_type, require_dict_attr in attr_checks:
+            value = getattr(instance, attr_name, None)
+            if type(value) is not expected_type:
+                ok, reason = _bytecode_guard(fn, args, plan)
+                counts[2] += 1
+                counts[4] += 1
+                reason = reason or "self attribute type mismatch"
+                reasons[reason] = int(reasons.get(reason, 0)) + 1
+                return fn(*args, **kwargs)
+            if not isinstance(inst_dict, dict) or inst_dict.get(attr_name, sentinel) is not value:
+                ok, reason = _bytecode_guard(fn, args, plan)
+                counts[2] += 1
+                counts[4] += 1
+                reason = reason or "self attribute is not a plain instance attribute"
+                reasons[reason] = int(reasons.get(reason, 0)) + 1
+                return fn(*args, **kwargs)
+        for gname, target in global_checks:
+            if globals_.get(gname, sentinel) is not target:
+                ok, reason = _bytecode_guard(fn, args, plan)
+                counts[2] += 1
+                counts[4] += 1
+                reason = reason or "library global guard failed"
+                reasons[reason] = int(reasons.get(reason, 0)) + 1
+                return fn(*args, **kwargs)
+        for hname, expected_code in helper_checks:
+            current = globals_.get(hname)
+            if getattr(current, "__code__", None) is not expected_code:
+                ok, reason = _inlined_helpers_ok(fn, plan, {})
+                counts[2] += 1
+                counts[4] += 1
+                reason = reason or "inlined helper guard failed"
+                reasons[reason] = int(reasons.get(reason, 0)) + 1
+                return fn(*args, **kwargs)
+        counts[3] += 1
+        try:
+            ok, result = kernel_call(*args)
+        except Exception as exc:
+            counts[5] += 1
+            counts[2] += 1
+            counts[4] += 1
+            reason = f"kernel error: {type(exc).__name__}: {exc}"
+            reasons[reason] = int(reasons.get(reason, 0)) + 1
+            return fn(*args, **kwargs)
+        if not ok:
+            counts[2] += 1
+            counts[4] += 1
+            reason = "bytecode kernel rejected input (type/overflow/domain mismatch)"
+            reasons[reason] = int(reasons.get(reason, 0)) + 1
+            return fn(*args, **kwargs)
+        counts[1] += 1
+        return result
+
+    _copy_metadata(wrapper, fn, getattr(fn, "__name__", "<library>"))
+    return wrapper
+
+
 def wrap_with_kernel(fn, name: str, plans: list, stats: dict):
     """Wrap `fn` with guarded dispatch to zero or more cached kernels."""
     plan_list = [p for p in plans if isinstance(p, dict)]
+    if len(plan_list) == 1 and _is_bytecode_plan(plan_list[0]) and plan_list[0].get("scope") == "library":
+        fast = _build_fast_library_wrapper(fn, plan_list[0], stats)
+        if fast is not None:
+            return fast
     if plan_list and all(_is_bytecode_plan(p) for p in plan_list) and all(
         _plan_observed_small(p) for p in plan_list
     ):
@@ -591,7 +847,30 @@ def get_observation() -> dict:
     return _OBSERVATION
 
 
+def _flush_fast_stats() -> None:
+    if _STATS is None or not _FAST_STAT_GROUPS:
+        return
+    stats = _STATS
+    for group, counts, reasons in list(_FAST_STAT_GROUPS):
+        # groups may be cleared after merge to keep repeated reads idempotent
+        if counts[0] == 0 and counts[1] == 0 and counts[2] == 0 and counts[4] == 0 and counts[5] == 0:
+            continue
+        stats["calls"] = int(stats.get("calls", 0)) + counts[0]
+        stats["guard_checks"] = int(stats.get("guard_checks", 0)) + counts[0]
+        stats["kernel_calls"] = int(stats.get("kernel_calls", 0)) + counts[1]
+        stats["fallback_calls"] = int(stats.get("fallback_calls", 0)) + counts[2]
+        stats["guard_passed"] = int(stats.get("guard_passed", 0)) + counts[3]
+        stats["guard_failed"] = int(stats.get("guard_failed", 0)) + counts[4]
+        stats["kernel_errors"] = int(stats.get("kernel_errors", 0)) + counts[5]
+        target_reasons = stats.setdefault("reasons", {})
+        for reason, count in reasons.items():
+            target_reasons[reason] = int(target_reasons.get(reason, 0)) + int(count)
+        counts[0] = counts[1] = counts[2] = counts[3] = counts[4] = counts[5] = 0
+        reasons.clear()
+
+
 def get_runtime_stats():
+    _flush_fast_stats()
     return _STATS
 
 
