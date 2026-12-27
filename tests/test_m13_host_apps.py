@@ -925,6 +925,7 @@ class MixedAnalyticsExampleTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         report = json.loads(proc.stdout)
         self.assertEqual(report["schema"], "keel.m13.mixed_bench.v1")
+        self.assertEqual(report["compute_clock"], "process_time")
         results = {item["values"]: item for item in report["results"]}
         self.assertEqual(sorted(results), [16, 200000])
         for size, item in results.items():
