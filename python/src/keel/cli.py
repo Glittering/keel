@@ -171,6 +171,48 @@ def cmd_core_run(args: argparse.Namespace) -> int:
     return cmd_run(run_args)
 
 
+def cmd_project_build(args: argparse.Namespace) -> int:
+    from .project import ProjectError, build_project
+
+    try:
+        result = build_project(
+            args.dir or ".",
+            out_dir=args.out,
+            clean=bool(args.clean),
+        )
+    except ProjectError as exc:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "code": exc.code,
+                        "message": exc.message,
+                        "hint": exc.hint,
+                        "kernel": exc.kernel,
+                        "source": exc.source,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"{exc.code}: {exc.message}", file=sys.stderr)
+            if exc.hint:
+                print(f"改法: {exc.hint}", file=sys.stderr)
+        return 2
+    payload = result.to_dict()
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    print(f"项目 {result.project.name} 构建完成：{len(result.kernels)} 个内核 -> {result.build_dir}")
+    for kernel in result.kernels:
+        print(
+            f"  - {kernel.name} [{kernel.cache_status}] {kernel.source.name} "
+            f"-> {Path(kernel.manifest_path).parent}"
+        )
+    return 0
+
+
 def cmd_core_build(args: argparse.Namespace) -> int:
     failed = _core_validate_for_exec(args, "build")
     if failed is not None:
@@ -892,6 +934,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow multi-core kernels (default: single-thread vs clang -O3 reference)",
     )
     p_bench.set_defaults(func=cmd_bench)
+
+    p_project = sub.add_parser(
+        "project", help="build/run/test a Keel Host + Core-1 project (keel.json/keel.toml)"
+    )
+    project_sub = p_project.add_subparsers(dest="project_command", required=True)
+    p_project_build = project_sub.add_parser(
+        "build", help="discover kernels and build ABI v1 shared libraries with cache"
+    )
+    p_project_build.add_argument("dir", nargs="?", default=".", help="project directory (default: .)")
+    p_project_build.add_argument("--out", default=None, help="build output directory (default: <root>/.keel/project-build)")
+    p_project_build.add_argument("--clean", action="store_true", help="remove build dir and rebuild kernels from source")
+    p_project_build.add_argument("--json", action="store_true", help="emit machine-readable JSON build manifest/error")
+    p_project_build.set_defaults(func=cmd_project_build)
 
     p_internal = sub.add_parser(
         "internal", help="AI / acceptance pipeline (manifest, evidence, agent)"

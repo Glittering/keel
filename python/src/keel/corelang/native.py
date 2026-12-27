@@ -280,6 +280,11 @@ def compile_core_library(
     else:
         flags = ["-std=c11", "-O3"]
     flags.extend(["-fPIC", "-shared", "-fvisibility=hidden", "-ffp-contract=off", *extra_flags])
+    if sys.platform == "darwin":
+        # Keep LC_ID_DYLIB independent of the build directory so identical
+        # source/flags produce byte-identical libraries and cached copies can
+        # be compared across clean builds.
+        flags.append("-Wl,-install_name,@rpath/libkeelcore1.dylib")
     cmd = [compiler, *flags, str(c_path), "-o", str(library_path), "-lm"]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)

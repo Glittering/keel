@@ -489,13 +489,16 @@ class ProjectBuildTests(unittest.TestCase):
     def test_build_unsupported_enum_signature_is_abi_mismatch(self):
         api = _api()
         src = """\
-class Color:
-    Red: int
-    Blue: int
+class Shape:
+    class Circle:
+        radius: float
+    class Rect:
+        width: float
 
 
-def pick(c: Color) -> Color:
-    return c
+def pick(s: Shape) -> Shape:
+    out: Shape = s
+    return out
 
 
 def main() -> int:
