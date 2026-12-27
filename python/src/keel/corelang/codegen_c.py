@@ -296,6 +296,27 @@ static inline CoreListI core_new_list_i(int64_t n, const int64_t *items) {
     return out;
 }
 
+static inline CoreListI core_borrow_list_i(const int64_t *items, int64_t n) {
+    CoreListI out;
+    out.data = (int64_t *)items;
+    out.len = n;
+    return out;
+}
+
+static inline CoreListF core_borrow_list_f(const double *items, int64_t n) {
+    CoreListF out;
+    out.data = (double *)items;
+    out.len = n;
+    return out;
+}
+
+static inline CoreListB core_borrow_list_b(const uint8_t *items, int64_t n) {
+    CoreListB out;
+    out.data = (uint8_t *)items;
+    out.len = n;
+    return out;
+}
+
 static inline CoreListF core_new_list_f(int64_t n, const double *items) {
     CoreListF out;
     out.len = n;
@@ -1301,7 +1322,9 @@ def _gen_abi_wrapper(info: dict) -> str:
             call_args.append(f"arg{idx}")
         else:
             suffix = _ABI_LIST_SUFFIX[param["element"]]
-            call_args.append(f"core_new_list_{suffix}(arg{idx}_len, arg{idx})")
+            # Core-1 param arrays are readonly; borrow the Host buffer directly
+            # instead of copying it into the per-call arena.
+            call_args.append(f"core_borrow_list_{suffix}(arg{idx}, arg{idx}_len)")
     joined = ", ".join(call_args)
     if ret["shape"] == "scalar":
         lines.append(f"        *out = core_fn_{name}({joined});")

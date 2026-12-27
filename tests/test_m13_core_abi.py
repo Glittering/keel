@@ -476,6 +476,48 @@ class CoreAbiLifecycleTests(unittest.TestCase):
         self.assertEqual(results, [("ok", 1), ("ok", 2), ("ok", 3), ("ok", 4)])
 
 
+class CoreAbiPerformanceTests(unittest.TestCase):
+    def test_in_process_abi_faster_than_subprocess_text_for_large_array(self):
+        import statistics
+        import time
+        from keel.corelang import compile_core, run_native
+
+        lib = _get_lib()
+        perf_source = """\
+def sum_ints(xs: list[int]) -> int:
+    total: int = 0
+    for i in range(len(xs)):
+        total += xs[i]
+    return total
+
+
+def main() -> int:
+    n: int = input_int()
+    xs: list[int] = input_int_array(n)
+    return sum_ints(xs)
+"""
+        artifact = compile_core(perf_source, out_dir=str(Path(tempfile.mkdtemp(prefix="keel-m13-perf-"))))
+        values = [1] * 100000
+        input_text = "100000\n" + " ".join(str(v) for v in values) + "\n"
+        # Warm both paths.
+        self.assertEqual(run_native(artifact, input_text=input_text, timeout=30).value, 100000)
+        self.assertEqual(lib.sum_ints(values), 100000)
+        subprocess_ms = []
+        abi_ms = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            res = run_native(artifact, input_text=input_text, timeout=30)
+            subprocess_ms.append((time.perf_counter() - t0) * 1000.0)
+            self.assertEqual(res.value, 100000)
+            t0 = time.perf_counter()
+            self.assertEqual(lib.sum_ints(values), 100000)
+            abi_ms.append((time.perf_counter() - t0) * 1000.0)
+        sub_med = statistics.median(subprocess_ms)
+        abi_med = statistics.median(abi_ms)
+        print(f"\n[M13-P1.4] 100k int array median: subprocess-text={sub_med:.3f}ms, in-process-ABI={abi_med:.3f}ms")
+        self.assertLess(abi_med, sub_med)
+
+
 class CoreAbiSanitizerTests(unittest.TestCase):
     def test_sanitizer_c_harness_runs_clean(self):
         api = _load_api()
@@ -491,6 +533,7 @@ class CoreAbiSanitizerTests(unittest.TestCase):
                 """\
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "core1.h"
 int main(void) {
     int64_t out = 0;
@@ -502,6 +545,16 @@ int main(void) {
     if (keel_core1_fn_make_pair(7, 8, pair, 1, &n) != 3 || n != 2) return 3;
     if (keel_core1_fn_make_pair(7, 8, pair, 2, &n) != 0 || n != 2 || pair[0] != 7 || pair[1] != 8) return 4;
     if (keel_core1_fn_sum_ints(xs, 3, NULL) != 2) return 5;
+    if (keel_core1_fn_sum_ints(xs, -1, &out) != 2) return 6;
+    if (strcmp(keel_core1_last_error_code(), "core.abi.invalid_argument") != 0) return 7;
+    if (keel_core1_fn_sum_ints(NULL, 1, &out) != 2) return 8;
+    if (strcmp(keel_core1_last_error_code(), "core.abi.null_argument") != 0) return 9;
+    if (keel_core1_fn_make_pair(1, 2, NULL, 0, &n) != 3 || n != 2) return 10;
+    if (strcmp(keel_core1_last_error_code(), "core.abi.buffer_too_small") != 0) return 11;
+    if (keel_core1_fn_make_pair(1, 2, pair, -1, &n) != 2) return 12;
+    if (keel_core1_fn_make_pair(1, 2, pair, 2, NULL) != 2) return 13;
+    if (keel_core1_fn_add(2, 3, NULL) != 2) return 14;
+    if (strcmp(keel_core1_last_error_code(), "core.abi.null_argument") != 0) return 15;
     return 0;
 }
 """,

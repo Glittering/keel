@@ -7,6 +7,7 @@ codes + thread-local error details into structured Python exceptions.
 
 from __future__ import annotations
 
+import array as _array
 import ctypes
 import hashlib
 import json
@@ -326,19 +327,34 @@ class CoreLibrary:
             raise CoreAbiTypeError(f"{label} 期望一维数组 list/tuple，得到 {type(value).__name__}")
         type_name = meta["type"]
         elem = meta["element"]
-        ctype = _ARRAY_ELEM_CTYPES[type_name]
-        values = []
-        for idx, item in enumerate(value):
-            item_label = f"{label}[{idx}]"
-            if elem == "int":
-                values.append(self._check_int(item, item_label))
-            elif elem == "float":
-                values.append(self._check_float(item, item_label))
-            else:
-                values.append(1 if self._check_bool(item, item_label) else 0)
-        arr = (ctype * len(values))(*values)
-        ptr = ctypes.cast(arr, ctypes.c_void_p) if len(values) > 0 else None
-        return ptr, ctypes.c_int64(len(values)), arr
+        n = len(value)
+        if elem == "int":
+            if n > 0 and set(map(type, value)) != {int}:
+                raise CoreAbiTypeError(f"{label} 期望元素全部为 int（严格拒绝 bool/float/字符串等）")
+            try:
+                arr = _array.array("q", value)
+            except OverflowError as exc:
+                raise CoreAbiTypeError(f"{label} 存在超出 int64 范围的元素") from exc
+            if n == 0:
+                return None, ctypes.c_int64(0), arr
+            ptr_value = arr.buffer_info()[0]
+            return ctypes.c_void_p(ptr_value), ctypes.c_int64(len(arr)), arr
+        if elem == "float":
+            if n > 0 and set(map(type, value)) != {float}:
+                raise CoreAbiTypeError(f"{label} 期望元素全部为 float（严格拒绝 int/bool/字符串等）")
+            arr = _array.array("d", value)
+            if n == 0:
+                return None, ctypes.c_int64(0), arr
+            ptr_value = arr.buffer_info()[0]
+            return ctypes.c_void_p(ptr_value), ctypes.c_int64(len(arr)), arr
+        if n > 0 and set(map(type, value)) != {bool}:
+            raise CoreAbiTypeError(f"{label} 期望元素全部为 bool（严格拒绝 0/1 整型）")
+        # Already validated: bool is an int subclass, so bytes() packs 0/1 quickly.
+        byte_values = bytearray(bytes(value))
+        if n == 0:
+            return None, ctypes.c_int64(0), byte_values
+        arr = (ctypes.c_uint8 * n).from_buffer(byte_values)
+        return ctypes.cast(arr, ctypes.c_void_p), ctypes.c_int64(n), (arr, byte_values)
 
     def _last_error(self) -> tuple[str, str]:
         code_raw = self._dll.keel_core1_last_error_code()
