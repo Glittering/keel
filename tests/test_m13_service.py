@@ -670,17 +670,22 @@ class ServiceRuntimeTests(unittest.TestCase):
             blocked = run_keel(["service", "restart", str(self.root), "--name", NAME, "--json"], timeout=20)
         finally:
             listener.close()
-        # macOS may briefly keep the port unavailable after close; wait until it is bindable.
+        # Wait until the released port is bindable with SO_REUSEADDR (macOS may
+        # keep TIME_WAIT sockets briefly after the previous service/health checks).
+        bound = False
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 probe.bind(("127.0.0.1", port))
+                bound = True
                 probe.close()
                 break
             except OSError:
                 probe.close()
                 time.sleep(0.05)
+        self.assertTrue(bound, f"端口 {port} 释放后应可重新绑定")
         self.assertEqual(blocked.returncode, 2)
         self.assertIn("service.port_conflict", blocked.stderr)
         self.assertNotIn("Traceback", blocked.stderr)

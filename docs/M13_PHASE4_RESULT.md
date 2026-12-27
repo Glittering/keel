@@ -89,6 +89,7 @@
   - Batch 权限/配额/隔离/run 回归 8 模块（policy_sandbox/quotas/isolation/kernel_guard/m10_permissions/run_basic/m5_cli_surface/m2_integration）：**60 tests OK**（24.460s，`/tmp/m13_p43_batch_reg.log`）。
   - CI 基准门禁：`PYTHON=.venv/bin/python KEEL_BENCH_OUT=/tmp/m13_p43_bench.json bash bench/run_ci.sh` 通过（`/tmp/m13_p43_bench.log`）：5/5 编译覆盖率 100%，回退率 0%，几何平均 vs Python 25.29x、vs C 1.54x，冷启动中位数 152ms→热启动 49ms。
   - 测试后进程检查：无残留 `keel.service._supervisor` / `keel.service._watchdog` / `m13_service_app` 进程。
+  - 回归中补充修复：M13 全回归曾出现端口恢复用例偶发 `service.port_conflict`（`/tmp/m13_p51_m13_reg.log`），根因是停止后的服务端口仍有 `TIME_WAIT`，而 `_check_port_available` 未设置 `SO_REUSEADDR`，将已释放端口误判为占用；已为探测/自动分配 socket 设置 `SO_REUSEADDR`（活动监听仍会报冲突，实测 `bind` 仍返回 EADDRINUSE），测试等待端口可绑定时也使用 `SO_REUSEADDR` 并断言成功；修复后 `tests.test_m13_service` 17 tests OK（18.617s，`/tmp/m13_p43_service_fix.log`）。
 - **限制说明**：
   - `--mem-mb` 是监督进程周期采样（约 0.1s）后 SIGKILL，不是内核 RLIMIT 硬限制，采样间隙内可能有短暂超调；`--wall-ms` 按当前 Host 进程实例从启动起的壁钟计算，重启后重新计时；触发任一限制直接终态 `stopped`，不触发 on-failure 自动重启。
   - `_watchdog.py` 与 supervisor 同属控制面，运行在 Batch 沙箱之外；若 watchdog 自身被外部强杀则失去父死保护；暂未记录 watchdog pid 到 state。
