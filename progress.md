@@ -496,3 +496,13 @@
 - 实测（`/tmp/keel_m11_s4c6_result.json`）：jieba 热 **1.011x**（0.195816→0.193653 s，输出一致，99976/99976 内核、0 fallback/0 guard_failed），calc 微基准 1.9141x、get_DAG 1.4041x；textdistance **25.393x**。S4 ≥2x 未达，不降门槛。
 - 全量回归 491 tests：489 通过 + 2 skipped + 2 失败均为既有高负载计时敏感（m6_ai c-kernel 1.028x、m7 text_clean 1.808x）；隔离复跑均通过（`/tmp/test_flaky.log`），未改阈值。
 - 关键发现 F067/D077：ABI v3 ctypes 最小调用地板 ~0.66 µs/次，99976 次调用边界成本 ~0.066 s（plain 0.196 s 的 1/3）；短块 C 内核已慢于 Python，叶函数路线无法达成整体 2x → 下一步 S4d 编译/融合外层块循环调用链。
+
+
+### M13-P6.2 三大真实任务总验收与发布收尾（完成）
+
+- 红测：`35b39b4`，`tests/test_m13_acceptance.py` 5 项中 2 项失败（混合 Web 服务自动端口启动超时；版本/文档未升 0.20.0），日志 `/tmp/m13_p62_red.log`。
+- 实现：修复 `examples/m13_mixed_analytics/host/main.py` 未指定 `--port` 时读取 `KEEL_SERVICE_PORT`（显式参数优先、非法值退出 2）；版本三处升 `0.20.0` 并同步旧版本断言；README/ARCHITECTURE/PROJECT_OVERVIEW/PROJECT_POSITIONING/PLAN_M13/M13_PHASE6_RESULT/RELEASE_v0.20.0 同步；清理旧包名元数据并重装 editable `keel-rt 0.20.0`。
+- 真实任务验证：爬虫真实子进程/外部 HTTP 3 页 0 错误；Web API 1.2s+ 持续健康检查/PID 稳定/优雅停止；混合 Web 自动端口 Core-1/Python `/analyze` 与参考值一致、非法输入 400、停止无残留；`test_m13_acceptance` 5/5（`/tmp/m13_p62_accept.log`）。
+- 构建/矩阵：wheel/sdist `twine check` PASSED；macOS 全新 venv Python 3.12/3.13/3.14 安装后 `--version/doctor/project build/project test` 全通过（`/tmp/m13_p62_matrix.log`）。
+- 全量回归：首轮 614 tests 有 12 项旧 warm-cache/AOT 用例因受限读根未含外部 `KEEL_CACHE_DIR`/AOT 目录报 `dlopen ... blocked by sandbox`（`/tmp/m13_p62_full.log`）；修复 `runner._sandbox_read_paths` 追加 Keel 已验证缓存/AOT 只读根后定向 65 tests OK（`/tmp/m13_p62_rerun12.log`），二次全量 **614 tests OK (skipped=2)**，510.446s（`/tmp/m13_p62_full2.log`）。
+- 发布/CI 状态：待推送后回填（本地构建/矩阵已完成）

@@ -1,7 +1,7 @@
 # Keel 项目总览与开发交接手册
 
 > 更新日期：2026-12-27（Asia/Shanghai）
-> 当前基线：`main` 分支，v0.19.0（PyPI `keel-rt 0.19.0`，Git tag `v0.19.0` 指向发布提交 `c8e2315`）
+> 当前基线：`main` 分支，v0.20.0（M13 P0–P6.2 完成；历史发布 `keel-rt 0.19.0` / tag `v0.19.0` 指向 `c8e2315`；v0.20.0 发布与远程状态见 `docs/RELEASE_v0.20.0.md`）
 > 本文是“项目全景 + 开发纪律 + 交接清单”。详细规范以 `docs/VISION.md`、`docs/ARCHITECTURE.md`、`docs/CORE1_SPEC.md`、各 `docs/PLAN_M*.md`、`docs/DECISIONS.md`、`findings.md` 为准。
 
 ---
@@ -62,13 +62,15 @@
 | M6 | **v0.9.0–v0.12.0** | 字节码特化引擎：追踪/类型化 IR/C 内联、控制流扩展、IR 优化 pass、容器列式布局、向量化/并行、AI 字节码优化闭环、`keel bench` 回归门禁 |
 | M7 | **v0.15.0** | 端到端可用性：真实负载与端到端度量、业务行投影列、嵌套循环/常见写法/字符串文本循环、`keel optimize` 多轮闭环、AOT/启动剖析、`keel doctor` 与 CI 矩阵 |
 | M8 | **v0.18.0** | 跨平台可靠性：Linux/GCC 兼容、CI 六矩阵可移植性、8 个真实负载 100% 编译（跨函数内联/过滤聚合/批量 I/O）、AOT 自动发现、optimize 一键配置、启动瘦身 |
+| M13 | **v0.20.0** | Host + Core-1 双层应用架构：`keel project build/test/run`、Service Runtime 生命周期、能力权限、爬虫/Web API/混合分析三真实示例与真实进程/外部 HTTP 总验收、Host/混合基准与 AI 评测 harness、发布与安装矩阵收尾 |
 | M9 | **v0.19.0** | Core-1 纵向：规范与语法/类型/别名/效应门禁、类型化 CFG IR 与参考解释器、C11 后端、`core1-native` 自动分发/缓存/沙箱、record/enum/Result/Option/match + 输入输出边界、Agent 门禁、旧 Python 热函数迁移原型、26 合法/47 非法语料、7 项基准门禁、CI 六矩阵 Core-1 检查与 v0.19.0 发布 |
 
-> 当前发布信息：GitHub `Glittering/keel`；PyPI `keel-rt`（旧名 `keel-runtime-py` 止于 0.4.0）；MIT。最新发布记录见 `docs/RELEASE_v0.19.0.md`（含产物 SHA-256、全新 venv 冒烟、CI run 与 PyPI/GitHub 发布证据）。
+> 当前发布信息：GitHub `Glittering/keel`；PyPI `keel-rt`（旧名 `keel-runtime-py` 止于 0.4.0）；MIT。最新发布记录见 `docs/RELEASE_v0.20.0.md`（v0.20.0 产物、安装矩阵与发布状态）；历史 v0.19.0 记录见 `docs/RELEASE_v0.19.0.md`。
 
-### 当前已验证数据（v0.19.0）
+### 当前已验证数据（v0.20.0 基线，含 v0.19.0 历史数据）
 
-- 本地全量回归：**447 tests OK（skipped=2）**，约 335 秒（54 个测试模块，标准库 unittest）。
+- v0.20.0：M13 真实任务验收 5 tests OK；全新 venv 安装矩阵 macOS Python 3.12/3.13/3.14 全通过；wheel/sdist `twine check` PASSED；全量回归结果见 `docs/M13_PHASE6_RESULT.md`。
+- v0.19.0 历史：本地全量回归 447 tests OK（skipped=2）。
 - Core-1 定向 M9 套件：75/75 通过。
 - Core-1 语料：`core corpus ok: legal=26 invalid=47 total=73`。
 - Core-1 原生冒烟：`backend=core1-native output=42`，生成 C 不含 `Python.h`。
@@ -93,8 +95,9 @@
 
 - 性能计时在共享/高负载机器上仍有噪声；Core-1 基准已改为每进程最小 CPU 时间 + CI repeats=5；普通 Python 部分计时用例在负载高时偶发抖动（冷却定向重跑通过，阈值不变）。
 - 沙箱：macOS 为 `sandbox-exec`（partial）；Linux `bwrap` 构造已实现，但 README 曾标注“尚未在 Linux 实机验证”，后续需补实机验证与强断言；Windows 不支持。
-- `keel optimize`/`build --fix` 不内置模型，需要外部 Agent 配置；AI 候选仍需通过证据门禁与人工/自动合并策略。
-- Core-1 目前是独立单文件脚本编译运行，尚未打通“Python 项目调用 Core-1 原生内核”的混合工程链路。
+- `keel optimize`/`build --fix` 不内置模型，需要外部 Agent 配置；AI 候选仍需通过证据门禁与人工/自动合并策略；M13 评测 fixture 不是真实 AI 成功率，真实 AI Agent 未测。
+- M13 的 macOS 隔离为 `sandbox-exec` partial、Linux `bwrap` 未在 M13 修订上实机验证；长驻服务/混合任务验收为单机本地回环真实进程测试，不等于生产级长期稳定性。
+- M13 已打通 Python Host 调用 Core-1 原生库的混合工程链路（`keel project build/test/run` + `keel.host.core_abi`）；Core-1 自身仍保持有限核心语言，不扩展任意 Python/IO 特性。
 - 文档较多且部分历史文件（如 `task_plan.md` 顶部旧状态、README 测试数量描述）存在陈旧风险；本文档作为当前全景入口，后续每阶段收尾应同步更新。
 
 ## 6. 当前成熟度与可用边界（判断“能不能上开发”）

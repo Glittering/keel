@@ -161,3 +161,8 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 - [x] M11-S4c 闭包/max 生成器对象 IR 编译 calc、多 plan/缓存、dict 参数验证与参数突变差分、快速库派发、正式测试
 - [x] M11-S4c 优化推进：常量 int 下标快速路径、数值对 fusion max、单库专用守卫派发（jieba 1.011x，calc 微基准 1.9141x，get_DAG 1.4041x；S4 门槛未达）
 - [ ] M11-S4d：编译/融合外层块循环调用链（`__cut_DAG`/`cut`/`lcut` 或等价融合内核），消除每块 Python↔C 边界，冲击 jieba ≥2x（门槛不变）
+
+
+## M13 计划（Host + Core-1 双层应用架构，v0.20.0）
+
+- 目标与步骤状态见 `docs/PLAN_M13_HOST_CORE.md`：P0–P6.1 已完成；**P6.2 完成**（红测 `35b39b4`；修复混合服务端口注入；版本 `0.20.0`；真实任务验收 5/5；wheel/sdist `twine check`；macOS 3.12/3.13/3.14 安装矩阵；全量回归与发布状态见 `docs/M13_PHASE6_RESULT.md` / `docs/RELEASE_v0.20.0.md`）。M13 全部完成。

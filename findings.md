@@ -759,3 +759,13 @@
 ## F070（2026-12-27，M12-S4）
 - 定位文档落地：`docs/PROJECT_POSITIONING.md` 明确“Core-1 主路径 + Python 胶水/I/O + 普通 Python 可选兼容”，含适合/不适合、使用方法、Numba/Cython/PyPy/CPython JIT 对比、近期/中长期前景、D077–D079 决策质量索引。
 - M12 四阶段验收：S1 三场景门禁 3/3（geomean 1.23x C / 39.38x Python），S2 数组边界 5/5（含 `array_pipeline` 三方差分），S3 core CLI 5/5，S4 文档契约 3/3；S2 全量 500 tests OK（skipped=2）；S4 最终全量 508 tests 中 2 项既有负载敏感计时测试首轮失败、隔离复跑 2/2 通过（`/tmp/test_full_m12_s4.log`、`/tmp/test_m12_s4_flaky.log`，未降阈值）。
+
+
+## F071（2026-12-27，M13-P6.2）
+- 混合 Web 示例 `examples/m13_mixed_analytics/host/main.py` 原 `--port` 默认硬编码 8090，未读取 Service Runtime 注入的 `KEEL_SERVICE_PORT`；自动端口 `service start` 实际监听 8090（或占用冲突）导致健康检查 5s 超时。修复为 `--port` 默认 None，显式参数优先，否则读取 env，非法值 `mixed.invalid_port` 退出 2。红测 `35b39b4` 失败、修复后 `FinalTaskAcceptanceTests` 3/3、`test_m13_acceptance` 5/5。
+- 发布收尾：版本三处 0.20.0；旧包名残留 `keel-py`/`keel-runtime`/`keel-runtime-py` 元数据清理后仅 `keel-rt 0.20.0`；macOS 3.12/3.13/3.14 全新 venv wheel 安装 `--version/doctor/project build/project test` 全通过；`twine check` 两产物 PASSED。
+
+
+## F072（2026-12-27，M13-P6.2 全量回归）
+- P4.2 默认 `Policy.read_paths=()` 将沙箱读根限制为 runtime+workspace+本次 tmp，但 warm 字节码/AOT/Core-1 内核位于 `KEEL_CACHE_DIR`/`KEEL_AOT_DIR`/`--aot` 指向的独立目录；首次全量 614 tests 中 12 项旧用例报 `dlopen(.../bytecode_kernel.dylib) (blocked by sandbox)`（`/tmp/m13_p62_full.log`，涉及 m5/m6/m7/m8/m11 的 warm cache 用例）。
+- 修复：`runner.py` 新增 `_sandbox_read_paths(policy, extra_paths)`，在受限策略下仅把 `cache_dir`、AOT 命中目录与 Core-1 `cached.cache_dir` 追加到只读根；不恢复宽读、不放宽写/网络/子进程权限。定向 10 模块 65 tests OK（`/tmp/m13_p62_rerun12.log`）；二次全量 614 tests OK (skipped=2)（`/tmp/m13_p62_full2.log`）。

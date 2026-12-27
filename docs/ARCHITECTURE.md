@@ -2,6 +2,16 @@
 
 > 状态（2026-12-25）：**M1、M2、M3 与 M4 已实现**。运行时采用 Python 标准库 runner（`python/src/keel/`，见 D011/D016）；M2 增加了自适应原生加速（热点分析 → clang/LLVM AOT C 内核 → 守卫/回退 → 沙箱验证/基准 → 缓存 → 报告）；M3 增加了自动证据与验收（已有测试 + 测试保护清单 → 差分/fuzz/守卫 → 同机中位基准 + 手动基准校验 → `EvidenceBundle` + `verdict` + markdown）；M4 增加了可选 Agent 闭环（报告诊断 → 外部 Agent 提案 → 校验/白名单 → 隔离 worktree 证据评估 → 本地 PR / 白名单 auto 合并与回滚 → 审计日志 → Skill）；Go daemon 仍为规划中的抽离形态（D016）。
 
+## 0. M13 双层应用架构（v0.20.0）
+
+M13 在原有普通 Python 加速器与 Core-1 编译器之上新增 Host 应用层与平台运行层：
+
+- **Host 层**（Python 标准库/成熟库）：负责 HTTP 服务、HTML/文件/数据库 I/O、业务编排；`keel project build/test/run` 统一发现项目清单并管理构建产物。
+- **Core-1 内核层**：只接收显式类型数值数组/固定 record，经 `keel.host.core_abi.CoreLibrary` ctypes ABI 调用原生库；不承担网络、文件与字符串生态。
+- **平台层**：能力权限（默认无网络/工作区只读，显式 `--network allow --network-target ...`、`--workspace rw`、`--long-running`）、沙箱/配额、`keel service start/status/logs/stop` Service Runtime（PID/状态/日志/健康检查/优雅停止），以及 `bench/m13_apps/` 基准与 `bench/m13_ai/` 评测 harness。
+- **示例**：`examples/m13_crawler`（Host 爬虫）、`examples/m13_web_api`（长驻 API）、`examples/m13_mixed_analytics`（Host JSON + Core-1 原生 `summarize` + HTTP `/analyze`）；模板在 `templates/m13_host_app`、`templates/m13_ai_project`。
+- **边界**：Core-1 仍主导计算内核，不允许为应用能力向 Core-1 填 I/O/网络/动态字符串；macOS 隔离为 partial，Linux `bwrap` 隔离实机验证仍属已知待办；详细验收数据与限制见 `docs/M13_PHASE6_RESULT.md`。
+
 ## 1. 分层总览
 
 ```text

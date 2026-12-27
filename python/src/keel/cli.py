@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import __version__
 
-STAGE = "M9 (Core-1 finite core language, native compilation, agent gate/migration, corpus/bench) — complete (v0.19.0)"
+STAGE = "M13 (Host + Core-1 double-layer architecture, project/service runtime, AI workflow) — complete (v0.20.0)"
 INTERNAL_COMMANDS = ("manifest", "evidence", "agent")
 # Mirrors evidence.SPEEDUP_THRESHOLD (kept local so `keel run/build` do not
 # import the heavy internal evidence/agent stack at startup).

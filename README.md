@@ -17,6 +17,8 @@ keel core migrate old.py --function sum_list  # 旧 Python 纯函数 -> Core-1 �
 
 **定位与边界（M12）**：Core-1 是主路径（显式受限核心语言、原生机器码、三方差分与门禁）；它适合中小型纯计算热核与 AI 生成核心热代码，不承诺任意 Python 包自动翻译。完整推演见 [docs/PROJECT_POSITIONING.md](docs/PROJECT_POSITIONING.md)（适合做什么 / 怎么用 / 未来前景 / 明确优势）。
 
+**状态（2026-12-27）：M13 Host + Core-1 双层应用架构完成（v0.20.0）** —— 新增 `keel project build/test/run` 统一项目管理、`keel service start/status/logs/stop` 服务生命周期与能力权限（网络/工作区/长驻）、爬虫/Web API/混合计算三个真实示例与总验收、Host/混合应用基准报告（`bench/m13_apps/run_app_bench.py`）和 AI 项目工作流/评测 harness（`bench/m13_ai/run_ai_eval.py`）。真实进程/外部 HTTP 验收通过：爬虫抓取 3 页写入校验结果、Web API 持续运行 1.2s+ 多次真实请求并优雅停止、混合 Web 应用自动端口 `POST /analyze` 的 Core-1 与 Python 结果/参考值一致；性能报告 A 类既有门槛全部首次通过，B 类五项 0 错误，C 类 size=200000 compute 2.26x 且 `max_abs_diff=0.0`（完整数据/限制见 [docs/M13_PHASE6_RESULT.md](docs/M13_PHASE6_RESULT.md) 与 [docs/RELEASE_v0.20.0.md](docs/RELEASE_v0.20.0.md)）。**边界**：macOS 隔离仍为 `sandbox-exec` partial，Linux `bwrap` 隔离尚未实机验证；AI 评测 fixture 不代表真实 AI 成功率，真实 AI Agent 未测；共享主机计时存在噪声，门槛/基线未降低。
+
 **状态（2026-12-26）：M9 Core-1 有限核心语言与原生编译完成（v0.19.0）** —— 新增 Core-1 v0（标量/数组/固定字段 record/enum/Result[T, E]/Option[T]/受限 match/循环/基础 print_* 与 input_* 边界），通过 `keel core check` 的文件由 `core1-native` 后端直接生成 C 固定布局与标签联合并编译为本机机器码，不再走 Python 热点追踪；`keel core migrate` 提供旧 Python 纯热函数的确定性迁移原型（默认不改源文件，`--apply` 需 git 干净+提案校验+备份/差异+原子写回）；Agent Core-1 门禁要求只输出 Core-1 且必须通过 `keel core check`；optimize 提示词/报告附带 Core-1 迁移引导；新增 26 条合法 + 47 条非法语料与 7 项 Core-1 基准门禁（含 S4 五基准 + record/enum 结构化基准）。**与普通 Python 的分界**：普通 Python 继续走沙箱 + 热点字节码/AOT 加速，Core-1 只覆盖有限核心语言，适合显式类型的热点纯计算与稳定数据布局，不追求任意 Python 包自动翻译。
 
 **状态（2026-12-26）：M8 跨平台可靠性与端到端性能层完成（v0.18.0）** —— Linux/GCC/OpenMP 编译兼容与 macOS/Ubuntu × Python 3.12/3.13/3.14 CI 矩阵已修通；真实负载扩到 8 个（新增 `call_chain` 跨函数调用链、`group_filter` 过滤/分组聚合、`io_batch` 批量文本 I/O），8/8 编译（100%），热几何约 3.0x、`mixed_io` 1.89x、`group_filter` 7.4x、`io_batch` 2.45x；`keel run` 自动发现 `.keel-aot`/`keel.aot` 预编译内核（`--no-aot` 可关）；`keel optimize` 自动读 `KEEL_AGENT_CMD`/`.keel/optimize.json`（显式 `--agent-cmd` 优先），无 Agent 给单行“下一步”中文指引，不可编译热点（如生成器表达式）的提示词带中文原因/类别/改前改后并支持源码改写走证据管线。主命令仍是三条：`keel run`（沙箱 + 配额运行，能加速的自动用 C 内核，缓存命中时跳过 cProfile，终端 4 行摘要）、`keel build`（热点分析 + 预编译 + 人话报告：`已加速` / `没加速（原因 + 改前改后代码 + 预计收益）`）与 `keel optimize`（多轮 AI 优化闭环：打包上下文给外部 Agent，逐轮验收候选，仅采用实测最快的内核并保留回滚命令）。除 M5 的 numpy 数值模式外，**普通 Python 的 list 循环（如 `for x in xs: total += x * x`）现在也会在 `keel build`/首次 `keel run` 时被字节码追踪、特化成原生 C 内核并缓存**，热启动直接命中缓存；M6-P1 已补齐 while/break/continue/if-else/min-max/索引循环/`range(len)`/`enumerate`/多返回/元组返回/嵌套循环等控制流（兼容 Python 3.13 与 3.14 字节码），并在生成 C 前执行 IR 优化 pass（常量折叠、复写传播、强度削减、LICM、可证明边界检查外提、DCE），优化内核实测无回退；**S7 容器特化**把 `list[dict]` 字段求和 / `list[tuple]` 解包自动编译成列式影子 SoA（实测业务函数 9.5x–34.1x，容器变更安全重打包）；**S8 向量化与并行**对大输入归约生成对齐/`restrict`/4-lane 向量化 C 并支持多核分片（相对 `clang -O3 -ffp-contract=off` 单线程 C 基准几何平均单线程 ~1.09x、多核 ~2.8x，`KEEL_PARALLEL=0` 可关并行，可用 `KEEL_PARALLEL_SHARDS` 调分片）；类型/元素/溢出不符时守卫自动回退纯 Python 并把原因写进报告。**S9 AI 字节码优化闭环**已完成：`keel build <script> --fix` 在字节码热点上把 trace + IR + `arg_spec` + 基准数据打包成提示词；无 `--agent-cmd` 时只写 `agent/prompt.md`（工作区零改动），加 `--agent-cmd "<命令>"` 则回收 `keel.m6.ai.v1` 候选包（IR pass 配置 / 新 C 内核 / 源码改写），经静态白名单 + 测试保护 + 沙箱差分/fuzz/基准证据门禁后采纳，多候选按实测加速比自动选最快，其余写 `not_selected` 原因；非白名单/不安全候选写 `candidate_rejected` 原因；内核候选只写缓存不改工作区（`ai_candidate`/`ai_context` + 审计事件），源码候选仍走 M4 证据与 PR/白名单合并。**S10 性能回归门禁与度量**（`keel bench`）已落地：5 类样例（纯数值 / `list[dict]` 业务 / 字符串 / 嵌套循环 / I/O 混合）+ 单线程 `clang -O3` C 参考，输出可复现 JSON 报告（几何平均加速比、编译覆盖率、回退率、冷/热启动、缓存命中），`--check bench/baseline.json` 与 `bench/run_ci.sh` 在加速回退、覆盖率下降、回退率升高、验证不一致或缓存失效时返回失败。完整计划与实现记录见 [docs/PLAN_M6.md](docs/PLAN_M6.md)；下一阶段规划见 [docs/PLAN_M7.md](docs/PLAN_M7.md)（M7 端到端可用性与性能补齐；S1–S8 已全部完成）。对 M5 数值热点（numpy），`--fix` 仍生成原 M5 提示词并让 Agent 提案走「校验 → 隔离分支 → 证据 → PR/白名单合并」闭环（`--auto` 仅对白名单低风险改动自动合并并记录回滚；Keel 自身不联网、不内置模型）。可自动编译的写法覆盖索引循环、多累加器、`abs/max/条件表达式`、min/max 归约、int64 整数归约；M1–M4 的流水线能力保留在 `keel internal manifest|evidence|agent`（旧顶层命令兼容）。M5 计划见 [docs/PLAN_M5.md](docs/PLAN_M5.md)。
@@ -80,7 +82,7 @@ keel core migrate old.py --function sum_list  # 旧 Python 纯函数 -> Core-1 �
    - 授权后：白名单内的低风险改动才自动合
 ```
 
-## 快速开始（v0.19.0；v0.18.0 用法继续兼容）
+## 快速开始（v0.20.0；v0.19.0 / v0.18.0 用法继续兼容）
 
 ```sh
 python3.13 -m venv .venv
@@ -144,6 +146,14 @@ KEEL_WORKLOADS_CI=1 bench/run_ci.sh                        # 同时跑内核套�
 .venv/bin/keel internal evidence examples/hello_hotloop.py --tests tests --out .keel-out
 .venv/bin/keel internal agent examples/hello_hotloop.py --out .keel-out/agent
 ```
+
+# 8) M13 Host + Core-1 项目与服务（真实示例在 examples/m13_*）
+.venv/bin/keel project build examples/m13_mixed_analytics
+.venv/bin/keel project test examples/m13_mixed_analytics
+.venv/bin/keel project run examples/m13_crawler --network allow --network-target 127.0.0.1 --workspace rw -- --url http://127.0.0.1:8000/ --follow --out out/pages.json
+.venv/bin/keel service start examples/m13_web_api --name api --port 0 --network allow --network-target 127.0.0.1 --health-url "http://127.0.0.1:{port}/health" --json
+.venv/bin/keel service logs examples/m13_web_api --name api --tail 50
+.venv/bin/keel service stop examples/m13_web_api --name api --json
 
 ### 当前能自动加速的写法
 
@@ -210,7 +220,7 @@ keel core run   .keel-core1/hot.sum_list.core1.py
 - Agent 工作流：`keel.corelang.agent_gate.render_prompt(...)` 给出只输出 Core-1 的提示词，`validate_agent_output` 不写工作区地校验候选；Agent 候选不得绕过 `keel core check` 进入编译/合并。
 - 实测与门禁：`bench/core/corpus` 26 合法/47 非法语料与 `keel core check` 一致；`bench/core/run_core_bench.py` 跑 5 项 S4 基准 + record/enum 结构化基准，输出 `keel.m9.corebench.v1` JSON（C/Python 几何、编译耗时、缓存命中/热启动），在输出不一致、阈值不足或相对上次回退时非 0 退出；CI 六矩阵增加语料检查、真实 C 编译器冒烟与 Core-1 基准门禁。
 
-## M13 AI 项目工作流（Host + Core-1，v0.19.0）
+## M13 Host + Core-1 项目工作流与真实任务（v0.20.0）
 
 M13 提供双层项目结构：Host（Python 应用层）+ Core-1（有限核心语言原生计算内核）+ Keel 平台（项目构建/测试/运行、能力权限、Service Runtime）。推荐给编码 Agent 的工作流文档见 [docs/AI_PROJECT_WORKFLOW.md](docs/AI_PROJECT_WORKFLOW.md)，可直接复制的纯 Host 模板见 `templates/m13_host_app`，提示词与错误修复模板见 `templates/m13_ai_project/`：
 
@@ -222,9 +232,19 @@ keel core check kernels/x.core  # Core-1 语法/语义/IR 类型校验门禁
 keel service start DIR --name api --network allow --health-url "http://127.0.0.1:{port}/health" --json
 ```
 
-工作流：需求 → 完整 Host 应用 → 测试/验证 → profiling 识别热点 → 仅对适合的纯计算热点写 Core-1 → 接口/类型校验 → 构建 → 完整测试 → 真实性能对比 → 决定保留或回退；不为了使用 Core-1 强行重构全部逻辑或牺牲正确性。macOS 隔离受 `sandbox-exec` 平台限制（非完整文件系统白名单），Linux `bwrap` 实机隔离尚未验证；P5.2 已提供 `bench/m13_ai/run_ai_eval.py` 评测 harness（支持外部 `--agent-cmd` 与 CI 确定性 fixture Agent），真实 AI Agent 尚未接入/未测，fixture 通过率不代表真实 AI 成功率。
+工作流：需求 → 完整 Host 应用 → 测试/验证 → profiling 识别热点 → 仅对适合的纯计算热点写 Core-1 → 接口/类型校验 → 构建 → 完整测试 → 真实性能对比 → 决定保留或回退；不为了使用 Core-1 强行重构全部逻辑或牺牲正确性。
 
-## 支持矩阵与已知限制（v0.19.0）
+真实任务与验收证据（v0.20.0，`tests/test_m13_acceptance.py`）：
+- **爬虫**：独立子进程 `keel project run` 对真实本地 HTTP 服务抓取 3 页并写出 `out/*.json`，外部服务端确认收到 `/`、`/page2`、`/page3` 请求，0 错误；
+- **长驻 Web API**：`keel service start` 真实托管 `examples/m13_web_api`，外部 HTTP 客户端写入并读取条目，持续 1.2s 以上健康检查通过、PID 稳定，`keel service stop` 后进程退出且端口关闭；
+- **Host+Core-1 混合 Web 应用**：`keel project build` + `keel service start` 自动分配端口，真实 `POST /analyze` 的 Core-1 与 Python 输出都和独立参考计算一致，非法输入返回 `validation_error`，停止后无残留进程；
+- **性能与限制**：`bench/m13_apps/run_app_bench.py --profile full` 详细数据见 [docs/M13_PHASE6_RESULT.md](docs/M13_PHASE6_RESULT.md)，发布与安装矩阵见 [docs/RELEASE_v0.20.0.md](docs/RELEASE_v0.20.0.md)。
+
+macOS 隔离受 `sandbox-exec` 平台限制（非完整文件系统白名单），Linux `bwrap` 实机隔离尚未验证；P5.2 已提供 `bench/m13_ai/run_ai_eval.py` 评测 harness（支持外部 `--agent-cmd` 与 CI 确定性 fixture Agent），真实 AI Agent 尚未接入/未测，fixture 通过率不代表真实 AI 成功率。
+
+## 支持矩阵与已知限制（v0.20.0）
+
+**v0.20.0 更新重点**：M13 Host + Core-1 双层项目与 Service Runtime 落地；`keel project build/test/run`、能力权限（默认无网络/工作区只读/显式授权）、三个真实示例与真实进程验收、Host/混合应用基准报告、AI 项目工作流与 fixture 评测 harness；版本号统一 `0.20.0`。详细限制见 [docs/RELEASE_v0.20.0.md](docs/RELEASE_v0.20.0.md)。
 
 **v0.18.0 更新重点**：跨函数纯 leaf helper 内联与运行时指纹守卫（`call_chain`）；`list[dict]`/`list[tuple]`/`zip` 条件过滤与聚合、`io_batch` ASCII 文本行批处理（`group_filter`/`io_batch`）；自动 AOT 发现（`.keel-aot`/`keel.aot`，无需手传 `--aot`，无编译器也可复用已验证内核）；`keel optimize` 一键配置（`KEEL_AGENT_CMD` 或 `.keel/optimize.json` 的 `agent_cmd` 字符串/数组）与不可编译热点中文改写建议；`keel doctor` 冒烟纳入 CI。
 
@@ -238,6 +258,9 @@ keel service start DIR --name api --network allow --health-url "http://127.0.0.1
 
 **已知限制**
 
+- M13 的 macOS 隔离为 `sandbox-exec` partial（不是完整文件系统白名单）；Linux `bwrap` 隔离尚未在 M13 修订上完成实机验证；能力权限对平台无法内核级精确限制的项采用运行时准入并如实记录，不宣称等价隔离。
+- M13 长驻服务与混合应用的验收是单机本地回环真实进程测试（爬虫 3 页、Web API 1.2s+、混合 3 次请求），不等同生产级压力/长期稳定性承诺；共享主机上 A 类基准计时可能波动，验收报告保留 attempts 并仅按同基线/同门槛重试，不降低门槛。
+- M13 AI 评测 harness 的 8 场景 fixture 通过率是 CI 确定性夹具，不是真实 AI 成功率；真实 AI Agent 尚未接入/未测。
 - 只加速被追踪到的热点函数（生成受限 C 内核），不做整脚本静态二进制打包；不能编译的写法在报告中给出中文原因、改前/改后代码和建议；动态字典分组（`dict[key] += ...`）保持 Python 执行并给中文改写建议，不错误编译。
 - `keel optimize` 与 `build --fix` 不内置模型、不联网，需要你接入外部编码 Agent；采集/验收/择优/回滚由 Keel 完成。Agent 命令优先级：显式 `--agent-cmd` > `KEEL_AGENT_CMD` > `.keel/optimize.json` 的 `agent_cmd`；未配置时只出提示词与单行“下一步”指引，零缓存/零工作区改动。
 - AOT 目录与脚本 `code_hash`、硬件指纹、平台绑定；脚本或机器变化后需重新运行 `keel build <script> --aot DIR`。AOT 仅预编译已验证内核，不包含整脚本。`keel run` 会自动发现脚本目录或工作区根下的 `.keel-aot/manifest.json` / `keel.aot/manifest.json`；`--no-aot` 关闭自动发现，显式 `--aot` / `KEEL_AOT_DIR` 仍优先；篡改/缺失/不匹配会拒绝并安全回退。
@@ -257,6 +280,9 @@ keel service start DIR --name api --network allow --health-url "http://127.0.0.1
 - [docs/DECISIONS.md](docs/DECISIONS.md) —— 关键决策记录（D001–D065）
 - [docs/PLAN_M8.md](docs/PLAN_M8.md) —— M8 计划与总目标证据表
 - [docs/PLAN_M9.md](docs/PLAN_M9.md) —— M9 Core-1 有限核心语言与原生编译纵向计划
+- [docs/PLAN_M13_HOST_CORE.md](docs/PLAN_M13_HOST_CORE.md) —— M13 Host + Core-1 双层应用架构总计划
+- [docs/M13_PHASE6_RESULT.md](docs/M13_PHASE6_RESULT.md) —— M13 性能报告与三大真实任务验收记录
+- [docs/RELEASE_v0.20.0.md](docs/RELEASE_v0.20.0.md) —— v0.20.0 发布与安装矩阵记录
 - [docs/RELEASE_v0.19.0.md](docs/RELEASE_v0.19.0.md) —— v0.19.0 发布与实机验证记录
 - [docs/RELEASE_v0.18.0.md](docs/RELEASE_v0.18.0.md) —— v0.18.0 发布与实机验证记录
 - `task_plan.md` / `findings.md` / `progress.md` —— 执行工作记忆、实测发现与执行日志
@@ -275,7 +301,7 @@ keel/
 
 ## 下一步
 
-M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；M6 全部完成（v0.9.0–v0.12.0：字节码特化/控制流/IR pass/容器布局/向量并行/AI 闭环与 bench 门禁）；M7 全部完成（v0.15.0，S1–S8）：端到端度量、业务行投影列、嵌套循环、字符串/文本循环、`keel optimize` 多轮闭环、启动剖析/AOT、`keel doctor` 与 CI 矩阵；**M9 Core-1 v0 全部完成（v0.19.0，S1–S8）**：有限核心语言、本机 C 后端、Agent 门禁、旧 Python 热函数迁移原型、语料/基准/CI 六矩阵与发布收尾（详见 [docs/PLAN_M9.md](docs/PLAN_M9.md)）；**M8 全部完成（v0.18.0，S1–S8）**：Linux/GCC 编译兼容与可移植 CI 矩阵、8 个真实负载（跨函数内联/过滤聚合/批量 I/O）、自动 AOT 发现与启动瘦身、`keel optimize` 一键配置与不可编译热点改写闭环、文档/基线与发布收尾（D045–D054/F037–F046，详见 [docs/PLAN_M8.md](docs/PLAN_M8.md)）。后续想法记入 backlog，不改变“AI 继续写 Python、keel 负责把它编译加速到接近/超越 C 并给出证据与改写建议”的主线。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
+M0–M4 已完成；M5 三阶段全部完成（v0.6.0–v0.8.0）；**M13 Host + Core-1 双层应用架构全部完成（v0.20.0，P0–P6.2）**：项目构建/测试/运行、Service Runtime、能力权限、真实任务验收、性能/AI 评测与发布收尾（详见 [docs/PLAN_M13_HOST_CORE.md](docs/PLAN_M13_HOST_CORE.md)）。M6 全部完成（v0.9.0–v0.12.0：字节码特化/控制流/IR pass/容器布局/向量并行/AI 闭环与 bench 门禁）；M7 全部完成（v0.15.0，S1–S8）：端到端度量、业务行投影列、嵌套循环、字符串/文本循环、`keel optimize` 多轮闭环、启动剖析/AOT、`keel doctor` 与 CI 矩阵；**M9 Core-1 v0 全部完成（v0.19.0，S1–S8）**：有限核心语言、本机 C 后端、Agent 门禁、旧 Python 热函数迁移原型、语料/基准/CI 六矩阵与发布收尾（详见 [docs/PLAN_M9.md](docs/PLAN_M9.md)）；**M8 全部完成（v0.18.0，S1–S8）**：Linux/GCC 编译兼容与可移植 CI 矩阵、8 个真实负载（跨函数内联/过滤聚合/批量 I/O）、自动 AOT 发现与启动瘦身、`keel optimize` 一键配置与不可编译热点改写闭环、文档/基线与发布收尾（D045–D054/F037–F046，详见 [docs/PLAN_M8.md](docs/PLAN_M8.md)）。后续想法记入 backlog，不改变“AI 继续写 Python、keel 负责把它编译加速到接近/超越 C 并给出证据与改写建议”的主线。发布信息：GitHub `Glittering/keel`、PyPI `keel-rt`（`keel-runtime-py` 止于 0.4.0）、MIT（D022/F016/D023）。
 
 ## 普通 Python 项目的权限档位与长驻模式（M10-S1）
 

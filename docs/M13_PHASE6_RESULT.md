@@ -50,4 +50,30 @@
   - 共享 macOS 主机无 CPU 隔离/绑核，A 类计时易受后台应用影响；harness 仅记录并同门槛有限重试，不修改基线；CI 或正式发布评估建议在安静专用环境复跑；
   - B 类为单机进程内/本地 loopback 单次或 3 次测量，不代表生产并发/网络环境；
   - C 类内存为平台 `ru_maxrss`（macOS bytes），仅记录实际测量值，不设跨机门槛；临时复制目录会重建构建缓存，不包含首次安装依赖时间；
-  - fixture 不是真实 AI，真实 AI Agent 未接入/未测；未提前执行 P6.2 的三大真实任务总验收与发布收尾。
+  - fixture 不是真实 AI，真实 AI Agent 未接入/未测；P6.2 三大真实任务总验收与发布收尾见下节。
+
+
+## P6.2 三大真实任务总验收与发布收尾（已完成）
+
+- **红测**：提交 `35b39b4 test(m13-p6.2): 三大真实任务总验收、发布契约与包名卫生红测`，`tests/test_m13_acceptance.py` 5 项中 2 项失败（`/tmp/m13_p62_red.log`）：
+  - `test_final_task_mixed_web_app_service_auto_port_and_real_http`：`service.start_timeout: 服务 accept-mixed 在 5000 ms 内未就绪（最后状态：starting）`。根因：`examples/m13_mixed_analytics/host/main.py` 的 `--port` 默认硬编码 8090，忽略 Service Runtime 通过 `KEEL_SERVICE_PORT` 注入的自动分配端口；而 `examples/m13_web_api` 已读取该环境变量。
+  - `test_version_0200_consistent_and_m13_docs_cover_delivery_and_limits`：版本仍为 0.19.0，且 v0.20.0 发布/总验收文档未落地。
+  - 其余 3 项（爬虫真实进程/外部 HTTP、长驻 Web API、包名与 CI 六矩阵目标）在红测时已通过，作为回归保护保留。
+- **实现**：
+  - 修复 `examples/m13_mixed_analytics/host/main.py`：`--port` 默认 `None`，显式参数优先；未指定时读取 `KEEL_SERVICE_PORT`，缺省回退 8090，非整数返回 `mixed.invalid_port` 退出 2。未绕过权限/隔离，未改服务端口分配策略。
+  - 版本三处统一 `0.20.0`：`python/pyproject.toml`、`python/src/keel/__init__.py`、`python/src/keel/cli.py`（STAGE 标明 M13 complete）；同步旧版本断言测试到当前版本（保留历史发布记录）。
+  - 文档/包名收尾：README 增加 v0.20.0 M13 状态、真实任务证据、支持矩阵/已知限制（macOS partial、Linux bwrap 未实机验证、fixture 非真实 AI、共享主机噪声）；新增 `docs/RELEASE_v0.20.0.md`；更新 ARCHITECTURE/PROJECT_OVERVIEW/PROJECT_POSITIONING/progress/task_plan/findings/DECISIONS。
+  - 清理 `.venv`/`python/src` 旧包名残留（`keel-py`、`keel-runtime`、`keel-runtime-py` egg-info/dist-info），重新以当前源码 editable 安装 `keel-rt 0.20.0`；验证 `importlib.metadata` 仅 `keel-rt 0.20.0`，其余 3 个旧名均 `NOT_INSTALLED`。
+  - **全量回归暴露并修复 P4.2 隔离回归**：首次全量 614 tests 有 12 项失败（`/tmp/m13_p62_full.log`），均为旧 warm 缓存/AOT 用例在 `KEEL_CACHE_DIR`/`--aot` 位于 workspace 外时 `dlopen(...bytecode_kernel.dylib) (blocked by sandbox)`。根因：P4.2 将默认 `Policy.read_paths` 改为 `()` 受限读根（runtime + workspace + 本次 tmp），未包含 Keel 自己的已验证缓存/AOT 产物目录。修复 `runner.py` 新增 `_sandbox_read_paths(policy, extra_paths)`：仅在 `policy.read_paths is not None` 时把 `cache_dir`、AOT 命中目录（以及 Core-1 `cached.cache_dir`）追加到只读根，保持 runtime/workspace/tmp 和 workspace 父目录读拒绝策略不变，不放宽网络/写权限。定向重跑此前失败的 10 个模块 **65 tests OK**（`/tmp/m13_p62_rerun12.log`）。
+- **真实任务验收**（`tests/test_m13_acceptance.py`，日志 `/tmp/m13_p62_tasks.log`，3 项真实任务 8.918s 全通过）：
+  - **爬虫**：真实子进程 `keel project run` + 外部本地 HTTP fixture 服务，抓取 `/`、`/page2`、`/page3` 共 3 页，服务端实际收到 3 个路径请求，输出 `keel.m13.crawler.v1` 的 `errors=[]`、3 页标题/URL 正确且无重复，退出码 0。
+  - **长期 Web API**：`keel service start` 真实托管 `examples/m13_web_api`，自动分配端口并健康就绪；外部 HTTP 客户端写入 3 条并读回 count=3；持续 1.2s+ 多轮健康检查（>=3 次）全部 200/ok，PID 保持不变；`service status` 确认 running/同一 PID；`service stop` 后状态 stopped、进程退出、端口连接失败。
+  - **Host+Core-1 混合 Web 应用**：`keel project build` 产出 `summarize/manifest.json`；`keel service start` 自动端口启动成功；外部 `GET /health` 返回 service=m13-mixed-analytics、kernel=summarize；`POST /analyze` 3 次 Core-1 结果 + 1 次 Python 结果均与独立参考值逐项一致（count/total/mean/variance/third_moment/min/max，精度 1e-9），非法输入 `[1,false]` 返回 400 `validation_error`；停止后进程退出。
+- **包构建与安装矩阵**：
+  - `.venv/bin/python -m build python --outdir /tmp/keel_dist_020` 成功生成 `keel_rt-0.20.0-py3-none-any.whl` 与 `keel_rt-0.20.0.tar.gz`；`twine check` 两者 `PASSED`；SHA-256：wheel `8314af4376a68b89bdb20bf153659700962eb0b01599bfb36dbd842aab05dad1`、sdist `814b6276b6f866387e812dbed7876a2e121bb495dbdf55bfafbc414f8e22e4a3`；wheel METADATA `Name: keel-rt`、`Version: 0.20.0`。
+  - 本地全新 venv 安装矩阵（`/tmp/m13_p62_matrix2.log`）：macOS arm64 Python 3.12 / 3.13 / 3.14 三轮均：安装 wheel 成功、`keel --version` → `keel 0.20.0`、`keel doctor` `ok=true`/`failed=[]`、复制 `examples/m13_mixed_analytics` 后 `keel project build` 编译 1 内核、`keel project test` `tests=3 failures=0 errors=0`、`keel project run -- --help` 正常、`importlib.metadata.version("keel-rt")` 与 `keel.__version__` 均为 `0.20.0`。
+  - Linux/macOS 六矩阵 CI 目标由 `.github/workflows/ci.yml` 保持（macOS/Ubuntu × 3.12/3.13/3.14 + unittest discover）；本地可运行部分为上述 macOS 三版本安装矩阵。远程 GitHub Actions 实机结果与发布上传状态以 `docs/RELEASE_v0.20.0.md` 记录为准。
+- **测试与回归**：
+  - 定向：`PYTHONPATH=python/src .venv/bin/python -m unittest tests.test_m13_acceptance -v` → 5 tests OK（`/tmp/m13_p62_accept.log`）；
+  - 全量回归（修复后）：`PYTHONPATH=python/src .venv/bin/python -m unittest discover -s tests -v` → **614 tests OK (skipped=2)**，510.446s（`/tmp/m13_p62_full2.log`）。
+- **边界/未测项**：macOS `sandbox-exec` 为 partial 隔离，Linux `bwrap` 隔离未在本轮 M13 修订实机验证；真实性能仅本机单机本地回环规模，不等于生产长期稳定性；真实 AI Agent 未接入，fixture 8/8 不代表真实 AI 成功率；若 GitHub/PyPI 发布因凭证/网络受阻，则保留本地验证产物并在发布记录中如实标注，不伪造远程状态。

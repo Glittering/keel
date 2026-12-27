@@ -818,3 +818,21 @@
 - **背景**：用户要求 M12 四阶段完成后清晰推演项目适合做什么、怎么用、未来前景与明确优势；同时需要沉淀可长期复用的项目定位文档，防止后续开发回到“通用 Python 一键极致优化”的无穷特例路线。
 - **决定**：新增 `docs/PROJECT_POSITIONING.md` 作为项目定位/作品集主文档，明确核心定位为“AI 生成 Core-1 热代码 → Keel 静态检查/原生编译/三方差分/缓存与沙箱 → Python 做胶水和 I/O”；保留 M11 负面结论（D077/F067：jieba 1.01x、0.66µs 调用地板、2x 目标未达）与 M12 基准校正（D078）和入口决策（D079）；明确不承诺任意 Python 包翻译、不替换解释器、不以运行时 JIT 为主。README 增加定位摘要和文档链接；`docs/PLAN_M12.md` 标记四阶段完成。
 - **验证**：`tests/test_m12_positioning.py` 3/3（文档契约、真实数字/负面结论、README 链接）；S1–S4 定向测试全部通过；最终全量回归见 `/tmp/test_full_m12_s4.log`。不新增版本号/不改 PyPI 名（仍 `keel-rt` 0.19.0）。
+
+
+## D081：M13-P6.2 总验收与 v0.20.0 发布收尾
+
+- **背景/证据**：P6.2 红测（`35b39b4`）暴露混合 Web 示例忽略 Service Runtime 端口注入，自动端口下 `service start` 超时；同时旧版本文档/断言停留在 0.19.0，项目 `.venv`/源码目录残留 `keel-py`、`keel-runtime`、`keel-runtime-py` 旧包元数据。
+- **决定**：
+  1. 修复 `examples/m13_mixed_analytics/host/main.py` 端口优先级：显式 `--port` > `KEEL_SERVICE_PORT` > 8090，非法 env 报 `mixed.invalid_port`；不改变 Service Runtime 端口分配、权限或沙箱策略。
+  2. 版本统一 `0.20.0`，按历次发布惯例同步旧版本断言测试到当前版本；保留 v0.19.0 历史文档/发布记录与 `0.19.0` 兼容关键字。
+  3. 清理旧包名残留并以当前源码 editable 安装，验证仅 `keel-rt 0.20.0`；构建 wheel/sdist 经 `twine check`，在本地全新 venv 验证 macOS Python 3.12/3.13/3.14 安装矩阵。
+  4. 不修改任何性能门槛/基线；共享主机计时噪声仍按同门槛重试并记录；不宣称真实 AI 成功率、不宣称 Linux bwrap 实机验证或生产级 SLA。
+- **验证**：`tests/test_m13_acceptance.py` 5/5（三个真实任务 3/3 + 发布契约/包名 CI 目标 2/2）；全量回归见 `docs/M13_PHASE6_RESULT.md`；产物 SHA-256/安装矩阵/远程发布状态见 `docs/RELEASE_v0.20.0.md`。
+
+
+## D082：P6.2 全量回归修复 —— 受限策略下仅追加 Keel 已验证缓存/AOT 只读根
+
+- **背景/证据**：首次全量 614 tests 有 12 项旧 warm cache/AOT 用例失败（`/tmp/m13_p62_full.log`）：`dlopen(/var/folders/.../cache/<key>/bytecode_kernel.dylib) (blocked by sandbox)`。P4.2 默认受限 `read_paths=()` 只放行 runtime/workspace/本次 tmp，遗漏 Keel 自己在 `KEEL_CACHE_DIR`（测试与用户可覆盖）或 `--aot`/`KEEL_AOT_DIR` 下的已验证产物；这不是测试夹具问题，而是默认 `keel run` 在受限策略下无法加载外部缓存内核的真实回归。
+- **决定**：保留 P4.2 默认最小权限（不恢复 `read_paths=None` 宽读，不放开 workspace 父目录、写路径、网络、子进程）；`runner.py` 新增 `_sandbox_read_paths(policy, extra_paths)`，只在受限策略下将 `cache_dir`、AOT 命中目录与 Core-1 `cached.cache_dir` 追加为只读根。缓存/AOT 条目加载前已有内容哈希/硬件/平台校验，因此只读放行不扩大用户可控路径的攻击面。
+- **验证**：定向 10 模块 65 tests OK（`/tmp/m13_p62_rerun12.log`）；二次全量 **614 tests OK (skipped=2)**，510.446s（`/tmp/m13_p62_full2.log`）；M13 验收 `tests.test_m13_acceptance` 5/5（`/tmp/m13_p62_accept.log`）。未修改任何性能/安全阈值。

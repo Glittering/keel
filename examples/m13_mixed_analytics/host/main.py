@@ -20,7 +20,7 @@ from keel.host.core_abi import CoreLibrary
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Keel M13 mixed Host+Core-1 analytics API")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机回环）")
-    parser.add_argument("--port", type=int, default=8090, help="监听端口；0 表示由系统分配空闲端口")
+    parser.add_argument("--port", type=int, default=None, help="监听端口；默认读取 KEEL_SERVICE_PORT 或 8090；0 表示由系统分配空闲端口")
     parser.add_argument("--port-file", default=None, help="可选：把实际监听 host/port 写入该 JSON 文件")
     parser.add_argument("--build-dir", default=None, help="项目构建目录（默认 KEEL_PROJECT_BUILD_DIR 或 .keel/project-build）")
     return parser
@@ -51,6 +51,13 @@ def _request_stop_factory(stop: threading.Event):
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.port is None:
+        raw_port = os.environ.get("KEEL_SERVICE_PORT", "8090")
+        try:
+            args.port = int(raw_port)
+        except ValueError:
+            print(f"mixed.invalid_port: KEEL_SERVICE_PORT 不是整数：{raw_port}", file=sys.stderr)
+            return 2
     build_dir = _resolve_build_dir(args.build_dir)
     manifest_path = build_dir / "summarize" / "manifest.json"
     if not manifest_path.is_file():

@@ -1,11 +1,12 @@
 """Keel: default-safe execution, adaptive native acceleration, and evidence-based acceptance for ordinary Python.
 
-Status: M9 complete (v0.19.0): Core-1 finite core language, native codegen,
-agent gate and legacy hot-function migration prototype, corpus/benchmarks, CI
-six-matrix checks. Core-1 v0 complements ordinary Python acceleration.
-See docs/PLAN_M9.md, docs/CORE1_SPEC.md and docs/ARCHITECTURE.md.
+Status: M13 complete (v0.20.0): Host + Core-1 double-layer architecture,
+project build/test/run, Service Runtime lifecycle, capability permissions,
+AI project workflow and real-task acceptance. M9 Core-1 remains the native
+kernel language and ordinary Python acceleration stays available.
+See docs/PLAN_M13_HOST_CORE.md, docs/M13_PHASE6_RESULT.md and docs/ARCHITECTURE.md.
 """
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 
 __all__ = ["__version__"]

@@ -47,12 +47,12 @@ class VersionAndDocsTests(unittest.TestCase):
 
         pyproject = (ROOT / "python" / "pyproject.toml").read_text(encoding="utf-8")
         self.assertRegex(pyproject, r'(?m)^name\s*=\s*"keel-rt"')
-        self.assertRegex(pyproject, r'(?m)^version\s*=\s*"0\.19\.0"')
-        self.assertEqual(keel.__version__, "0.19.0")
-        self.assertIn("0.19.0", cli.STAGE)
+        self.assertRegex(pyproject, r'(?m)^version\s*=\s*"0\.20\.0"')
+        self.assertEqual(keel.__version__, "0.20.0")
+        self.assertIn("0.20.0", cli.STAGE)
         proc = run_keel(["--version"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("keel 0.19.0", proc.stdout + proc.stderr)
+        self.assertIn("keel 0.20.0", proc.stdout + proc.stderr)
 
     def test_docs_describe_core1_status_usage_and_python_boundary(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")

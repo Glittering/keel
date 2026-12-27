@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from . import advice as _advice
 from . import optflow
@@ -371,6 +371,27 @@ def _core1_compile_error_record(
     }
 
 
+def _sandbox_read_paths(policy: Policy, extra_paths: Iterable[Path | str] = ()) -> object:
+    """Keep restricted-policy read roots while adding Keel's validated runtime artifacts.
+
+    M13-P4.2 restricts ordinary runs to runtime roots + workspace + tmp. Warm
+    bytecode/AOT/Core-1 kernels live in the validated Keel cache/AOT directory
+    (which may be overridden via KEEL_CACHE_DIR/--aot), so they must remain
+    readable for dlopen/exec; this only grants read access to Keel's own
+    content-verified artifacts, never to arbitrary user paths.
+    """
+    if policy.read_paths is None:
+        return None
+    paths = list(policy.read_paths)
+    for item in extra_paths:
+        if item is None:
+            continue
+        text = str(item)
+        if text and text not in paths:
+            paths.append(text)
+    return tuple(paths)
+
+
 def _run_core1_script(
     entry_arg: str,
     entry_abs: Path,
@@ -450,7 +471,7 @@ def _run_core1_script(
             writable_dir=tmp_dir,
             allow_network=policy.network == "allow",
             allow_workspace_write=policy.workspace == "rw",
-            read_paths=policy.read_paths,
+            read_paths=_sandbox_read_paths(policy, (getattr(cached, "cache_dir", None),)),
             write_paths=policy.write_paths,
             allow_subprocess=policy.subprocess == "allow",
         )
@@ -760,7 +781,13 @@ def run_script(
             writable_dir=tmp_dir,
             allow_network=policy.network == "allow",
             allow_workspace_write=policy.workspace == "rw",
-            read_paths=policy.read_paths,
+            read_paths=_sandbox_read_paths(
+                policy,
+                (
+                    cache_dir,
+                    (aot_info or {}).get("dir") if aot_info and aot_info.get("hit") else None,
+                ),
+            ),
             write_paths=policy.write_paths,
             allow_subprocess=policy.subprocess == "allow",
         )
