@@ -2,8 +2,8 @@
 
 发布日期：2026-12-27（Asia/Shanghai）
 对应主题：**M13 Host + Core-1 双层应用架构（P0–P6.2）**
-发布提交：`daed7bde109acbb9527e9e04e6f2560a6a15d7a1`（`main`）
-GitHub Actions 六矩阵 run：`52118947400`（<https://github.com/Glittering/keel/actions/runs/52118947400>）
+发布代码提交：`10d444d3493f0d41be4c8916819f71ecd7d6ecd1`（`main`；其后仅文档回填，不改代码/测试/发行包）
+GitHub Actions 六矩阵 run：`52135013132`（<https://github.com/Glittering/keel/actions/runs/52135013132>，六矩阵全部 success）
 
 ## 版本
 
@@ -24,21 +24,21 @@ GitHub Actions 六矩阵 run：`52118947400`（<https://github.com/Glittering/ke
   - `service/_supervisor.py`：Linux 从 `/proc/<wrapper>/task/<wrapper>/children` 解析真实 Host PID；`_process_rss_mb` 改为进程树递归求和 RSS（修复内存限制只测到 bwrap 2MB 的问题）；有序 SIGTERM 发真实 Host PID、强杀仍用 wrapper 进程组。
   - `cli.py`：`main()` 在 `parse_args` 前按第一个 `--` 切分 argv，修复 Ubuntu 24.04 系统 Python 3.12.3 的 argparse 报 `unrecognized arguments: -- --url ...`；其他子命令带 `--` 仍 `parser.error`。
   - Service 就绪稳定性：首探延迟 `min(0.2, health_interval)`，健康后需连续存活且健康 ≥0.18s 才置 `running`，避免 `--exit-after-ms 120/150` 的快速退出崩溃服务被误判启动成功。
-  - 共享 runner 计时噪声（不降低门槛/基线）：`optflow.DEFAULT_REPS` 5→21；`bench/c_reference/*.c` 与 `_verify.py` 改用进程 CPU 时间；M13 quick 场景重复 2→6、scenarios 最多 3 次同门槛重试；Core ABI 性能对比改用 CPU 时间、重复 7 次并在 25k 大数组规模下比较。
+  - 共享 runner 计时噪声（不降低门槛/基线）：`optflow.DEFAULT_REPS` 5→21；`bench/c_reference/*.c` 与 `_verify.py` 改用进程 CPU 时间；M13 quick 场景重复 2→6、scenarios 最多 3 次同门槛重试；Core ABI 性能对比改用 CPU 时间、重复 7 次并在 25k 大数组规模下比较；混合示例 compute 对比改用进程 CPU 时间并输出 `compute_clock="process_time"`（`speedup > 2.0` 门槛不变）；service wall 超时测试输入 500ms→2000ms（共享 runner 启动/健康探测预算，wall 限额实现与文档化语义不变），详见 D083。
 - **性能与 AI 评测**：`bench/m13_apps/run_app_bench.py`（A/B/C 类报告，A 类保留既有门槛/基线；完整数据见 `docs/M13_PHASE6_RESULT.md`）；`bench/m13_ai/run_ai_eval.py` 与 `docs/AI_PROJECT_WORKFLOW.md`（fixture 8/8 通过，固定 `fixture_agent_is_real_ai=false`、`real_ai_success_rate=null`，真实 AI Agent 未测）。
 - **文档**：README、PROJECT_OVERVIEW、PROJECT_POSITIONING、ARCHITECTURE、PLAN_M13_HOST_CORE、M13_PHASE6_RESULT、AI_PROJECT_WORKFLOW、RELEASE_v0.20.0 已同步已实现/限制。
 
 ## 发布产物与校验
 
-- 构建：`.venv/bin/python -m build python --outdir /tmp/keel_dist_020_final` 成功生成 `keel_rt-0.20.0-py3-none-any.whl` 与 `keel_rt-0.20.0.tar.gz`（METADATA `Name: keel-rt`, `Version: 0.20.0`）。
+- 构建：`.venv/bin/python -m build python --outdir /tmp/keel_dist_020_release` 成功生成 `keel_rt-0.20.0-py3-none-any.whl` 与 `keel_rt-0.20.0.tar.gz`（METADATA `Name: keel-rt`, `Version: 0.20.0`）。
 - `twine check`：wheel 与 sdist 均 `PASSED`。
-- SHA-256（基于 `daed7bd`）：
-  - `keel_rt-0.20.0-py3-none-any.whl`：`9e42793c2cb1a208eb26030bffcdd4106f66c3fb66c126017f1bac78ab27d0d8`
-  - `keel_rt-0.20.0.tar.gz`：`f0e3f1fa1831a969ab08b1e2da75c4b47feedef43577c09e25bd990129e9e863`
-- 本地全新 venv 安装矩阵（`/tmp/m13_p62_matrix_final2.log`）：
+- SHA-256（基于 `10d444d` 发行包源码）：
+  - `keel_rt-0.20.0-py3-none-any.whl`：`e8a03900a3c9de72f196361b0605b44314084f537b351ac87849553c2a5f0674`
+  - `keel_rt-0.20.0.tar.gz`：`6850f945f1b96676f20a150da65ccb61438e77f0880bcd27345ddb7eeb54236d`
+- 本地全新 venv 安装矩阵（`/tmp/m13_p62_matrix_release.log`）：
   - macOS arm64 + Python 3.12.13、3.13.15、3.14.11 各创建全新 venv，`pip install --no-index` 安装 wheel；
   - 三轮均通过：`keel --version` → `keel 0.20.0`；`keel doctor` → `keel.m7.doctor.v1`, `ok=true`, `failed=[]`；复制 `examples/m13_mixed_analytics` 后 `keel project build` 编译 1 个 `summarize` 内核；`keel project test` → `tests=3 failures=0 errors=0`；`keel project run -- --help` 正常；`importlib.metadata.version("keel-rt") == "0.20.0"` 且 `keel.__version__ == "0.20.0"`。
-- Ubuntu 24.04.4 arm64 VM 安装矩阵（`/tmp/vm_wheel_matrix2.log`，系统 Python 3.12.3）：同一 wheel `pip install --no-index` 通过：`keel 0.20.0`、`keel doctor` ok 8 checks、`keel project build/test` 编译 1 内核且 `tests=3 failures=0 errors=0`、metadata 与 `keel.__version__` 均为 `0.20.0`。
+- Ubuntu 24.04.4 arm64 VM 安装矩阵（`/tmp/vm_wheel_matrix_release.log`，系统 Python 3.12.3）：同一 wheel `pip install --no-index` 通过：`keel 0.20.0`、`keel doctor` ok 8 checks、`keel project build/test` 编译 1 内核且 `tests=3 failures=0 errors=0`、metadata 与 `keel.__version__` 均为 `0.20.0`。
 - 旧包名残留清理：移除项目 venv/源码目录中 `keel-py`、`keel-runtime`、`keel-runtime-py` 旧元数据后重装当前源码 editable；验证 `keel-rt 0.20.0` 可查询，三个旧发行名均 `NOT_INSTALLED`。
 
 ## 验证证据
@@ -48,21 +48,24 @@ GitHub Actions 六矩阵 run：`52118947400`（<https://github.com/Glittering/ke
 - **本地定向回归**：
   - `tests.test_m13_service` + `tests.test_m13_acceptance`：22 tests OK（`/tmp/local_service_stable2.log`）；
   - `tests.test_m13_core_abi.CoreAbiPerformanceTests` + `tests.test_m6_regression` + `tests.test_m13_bench` + `tests.test_m12_core1_scenarios` + `tests.test_m11_s4c_closure_ir`：22 tests OK，`/tmp/local_clock_fix.log`；
+  - D083 定向：混合基准先红（`/tmp/mixed_red.log`）后 3.12/3.13/3.14 绿；wall 超时服务用例 3.12/3.13/3.14 均 OK；
   - 真实任务验收（`tests.test_m13_acceptance.FinalTaskAcceptanceTests`）：爬虫真实子进程 + 外部 HTTP 3 页；Web API 1.2s+ 持续健康检查、写入读回、PID 稳定、优雅停止；混合 Web 自动端口 `/analyze` Core-1/Python 与参考计算一致、非法输入 400、停止无残留。
-- **GitHub Actions 六矩阵**（`.github/workflows/ci.yml`，run `52118947400`，提交 `daed7bd`）：
-  - Ubuntu Python 3.12：success（612 tests，`unittest discover -s tests` + `bench/run_ci.sh` + Core-1 corpus/smoke/bench + doctor）
+- **GitHub Actions 六矩阵**（`.github/workflows/ci.yml`，run `52135013132`，提交 `10d444d`）：**六项全部 success**：
+  - Ubuntu Python 3.12：success
   - Ubuntu Python 3.13：success
   - Ubuntu Python 3.14：success
+  - macOS Python 3.12：success
   - macOS Python 3.13：success
-  - macOS Python 3.12 / 3.14：首次排队 15 分钟后被 GitHub runner 侧取消，已触发 `--failed` 重跑，结果见文末“远程发布状态”回填。
+  - macOS Python 3.14：success
+  - 说明：GitHub 托管 macOS arm64 runner 期间容量受限，部分 macOS job 首次排队 15 分钟被 runner 侧取消；在同一 workflow run `52135013132` 内对取消的 job 逐项重跑后全部成功，最终 run conclusion=`success`（不宣称首轮即绿；详见 `docs/DECISIONS.md` D083 与 `docs/M13_PHASE6_RESULT.md`）。
 - **性能报告**：`bench/m13_apps/run_app_bench.py --profile full` 详见 `docs/M13_PHASE6_RESULT.md`（A 类四门槛通过、B 类五项 0 错误、C 类 size=200000 compute 2.26x 且 `max_abs_diff=0.0`）；后续噪声修复仅提高重复次数/改用 CPU 时间，未改基线或门槛。
 
 ## 远程发布状态
 
-- **GitHub Actions**：在上方六矩阵最终结果确认前，不宣称六矩阵全绿或正式发布；重跑完成状态将回填本节。
-- **PyPI**：`twine upload` 至 `keel-rt 0.20.0` 仅在六矩阵全绿后执行；若凭证/网络失败将如实记录，不宣称发布成功。
-- **Git tag / GitHub Release**：`v0.20.0` tag 与 Release 仅在六矩阵全绿且 PyPI 上传成功后执行/记录；未完成前不宣称已发布。
-- 不伪造未执行的远程结果；若远程上传/标签失败，wheel/sdist 与本地矩阵验证仍可按上述路径复现。
+- **GitHub Actions**：run `52135013132`（`10d444d`）六矩阵全部 success（<https://github.com/Glittering/keel/actions/runs/52135013132>）；期间 macOS arm64 runner 容量不足导致部分 job 初始排队取消，已在同一 run 逐项重跑并最终全绿。
+- **PyPI**：`twine upload --non-interactive` 已将 wheel 与 sdist 上传至 `keel-rt 0.20.0`，成功；<https://pypi.org/project/keel-rt/0.20.0/>。PyPI JSON 复核 `version=0.20.0`，远端 wheel/sdist SHA-256 与本地 `e8a039…` / `6850f9…` 完全一致；上传日志 `/tmp/pypi_upload_020.log`。
+- **Git tag / GitHub Release**：`v0.20.0` tag 与 GitHub Release 在六矩阵全绿且 PyPI 上传成功后于本文档回填提交上创建（仓库 GitHub Releases 页为最终准）；未完成前不宣称已发布。
+- 不伪造未执行的远程结果；远程发布操作均保留日志/URL，可复核。
 
 ## 边界说明
 

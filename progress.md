@@ -515,3 +515,12 @@
 - CI run `52118947400`（`daed7bd`）：Ubuntu 3.12/3.13/3.14 与 macOS 3.13 success；macOS 3.12/3.14 因 runner 排队 15 分钟取消已重跑（最终以 RELEASE 记录为准）。
 - 最终产物：`/tmp/keel_dist_020_final/keel_rt-0.20.0-py3-none-any.whl` SHA-256 `9e42793c2cb1a208eb26030bffcdd4106f66c3fb66c126017f1bac78ab27d0d8`；sdist SHA-256 `f0e3f1fa1831a969ab08b1e2da75c4b47feedef43577c09e25bd990129e9e863`；`twine check` PASSED；macOS 3.12/3.13/3.14 与 Ubuntu VM 3.12 安装矩阵通过（`/tmp/m13_p62_matrix_final2.log`、`/tmp/vm_wheel_matrix2.log`）。
 - 限制如实保留：macOS sandbox-exec partial；真实 AI Agent 未测、fixture 不代表真实成功率；门槛/基线未修改。
+
+
+### M13-P6.2 最终发布完成（`10d444d` + 文档回填）
+
+- 提交：`37b252d`（混合基准 compute_clock 红测）→ `3449286`（混合 benchmark compute 改用进程 CPU 时间，保持 >2.0x 门槛）→ `10d444d`（service wall 超时测试启动预算 500ms→2000ms，记录 D083）。
+- CI：run `52135013132`（`10d444d`）六矩阵最终全 success；期间 macOS arm64 runner 容量不足使部分 job 首轮排队取消，同一 run 逐项重跑后通过；Ubuntu/macOS × 3.12/3.13/3.14 六项全部 success。
+- PyPI：`keel-rt 0.20.0` 已上传（wheel SHA-256 `e8a03900a3c9de72f196361b0605b44314084f537b351ac87849553c2a5f0674`、sdist `6850f945f1b96676f20a150da65ccb61438e77f0880bcd27345ddb7eeb54236d`；https://pypi.org/project/keel-rt/0.20.0/ ），PyPI JSON 版本与哈希复核一致。
+- 产物/矩阵：`/tmp/keel_dist_020_release/` 经 `twine check` PASSED；macOS 3.12/3.13/3.14 与 Ubuntu VM 3.12 全新 venv 安装矩阵通过（`/tmp/m13_p62_matrix_release.log`、`/tmp/vm_wheel_matrix_release.log`）。
+- Tag/Release：`v0.20.0` tag + GitHub Release 随文档回填提交创建；详细证据见 `docs/RELEASE_v0.20.0.md`、`docs/M13_PHASE6_RESULT.md`。

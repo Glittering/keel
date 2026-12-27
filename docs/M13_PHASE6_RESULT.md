@@ -86,3 +86,15 @@
 - **CI 实机**：run `52118947400`（`daed7bd`）Ubuntu Python 3.12/3.13/3.14 与 macOS Python 3.13 已 success；macOS 3.12/3.14 首轮 runner 排队 15 分钟取消后重跑，最终状态以 `docs/RELEASE_v0.20.0.md` 与 GitHub Actions 为准。
 - **最终构建**：wheel SHA-256 `9e42793c2cb1a208eb26030bffcdd4106f66c3fb66c126017f1bac78ab27d0d8`，sdist `f0e3f1fa1831a969ab08b1e2da75c4b47feedef43577c09e25bd990129e9e863`，`twine check` PASSED；macOS Python 3.12/3.13/3.14 与 Ubuntu VM Python 3.12 全新 venv 安装矩阵全通过（`/tmp/m13_p62_matrix_final2.log`、`/tmp/vm_wheel_matrix2.log`）。
 - **硬约束保持**：基线/门槛文件未修改；AI 评测仍 `fixture_agent_is_real_ai=false`、`real_agent_evaluated=false`、`real_ai_success_rate=null`；真实 AI Agent 未测；未伪造远程发布状态。
+
+
+### P6.2 最终发布回填（`10d444d`，取代上一节“待 CI/发布确认”状态）
+
+- **提交链补充**：`4504b1d`（文档回填）→ `37b252d`（混合基准 `compute_clock` 契约红测）→ `3449286`（混合基准 compute 改进程 CPU 时间）→ `10d444d`（service wall 超时测试启动预算调整 500ms→2000ms，记录 D083；代码/测试最终提交）。
+- **GitHub Actions 六矩阵**：run `52135013132`（<https://github.com/Glittering/keel/actions/runs/52135013132>，提交 `10d444d`）最终 **conclusion=success**，Ubuntu/macOS × Python 3.12/3.13/3.14 六项全部 success。期间 GitHub 托管 macOS arm64 runner 容量不足（annotation：`The job was not acquired by Runner of type hosted even after multiple attempts` / `Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.`）导致部分 macOS job 初始排队 15 分钟被取消；在同一 run 内逐项重跑后全部通过（首轮即绿不成立，如实记录）。
+- **PyPI 发布**：`twine upload --non-interactive` 上传 `keel_rt-0.20.0-py3-none-any.whl` 与 `keel_rt-0.20.0.tar.gz` 成功（2026-12-27 UTC，日志 `/tmp/pypi_upload_020.log`）；<https://pypi.org/project/keel-rt/0.20.0/>；PyPI JSON 复核 `version=0.20.0` 且远端 SHA-256 与本地一致（wheel `e8a03900a3c9de72f196361b0605b44314084f537b351ac87849553c2a5f0674`、sdist `6850f945f1b96676f20a150da65ccb61438e77f0880bcd27345ddb7eeb54236d`）。
+- **最终构建/安装矩阵**：`/tmp/keel_dist_020_release/` 构建 + `twine check` PASSED；macOS Python 3.12/3.13/3.14（`/tmp/m13_p62_matrix_release.log`）与 Ubuntu 24.04 VM Python 3.12（`/tmp/vm_wheel_matrix_release.log`）全新 venv 安装后 `--version / doctor / project build / project test / metadata` 全通过。
+- **发布前 CI 修复（D083）**：
+  - 混合示例 `benchmark.py` 的 compute-only 对比由墙钟改为 `time.process_time`，报告 `compute_clock="process_time"`，`speedup > 2.0` 门槛与 `--repeats 3` 不变；修复 macOS 3.12 run `52118947400` 上 1.9904x 墙钟调度抖动失败；
+  - `test_wall_timeout_stops_service_cleanly` 的 `--wall-ms` 500→2000 仅为共享 runner 启动+健康探测+0.18s 稳定窗口留预算，Service Runtime wall 限额从启动计时与清理语义不变；修复 macOS 3.14 run `52130072031` 上启动慢于 500ms 的 `start_failed` 失败。
+  - 所有基线/门槛文件未修改；AI 评测仍 `fixture_agent_is_real_ai=false`、`real_agent_evaluated=false`、`real_ai_success_rate=null`。
