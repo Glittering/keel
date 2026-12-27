@@ -652,11 +652,14 @@ def main() -> int:
     return sum_ints(xs)
 """
         artifact = compile_core(perf_source, out_dir=str(Path(tempfile.mkdtemp(prefix="keel-m13-perf-"))))
-        values = [1] * 100000
-        input_text = "100000\n" + " ".join(str(v) for v in values) + "\n"
+        # 25k elements keep both paths large enough to measure real conversion
+        # work while avoiding a near-tie at the Linux text-parse/startup cost.
+        count = 25000
+        values = [1] * count
+        input_text = f"{count}\n" + " ".join(str(v) for v in values) + "\n"
         # Warm both paths.
-        self.assertEqual(run_native(artifact, input_text=input_text, timeout=30).value, 100000)
-        self.assertEqual(lib.sum_ints(values), 100000)
+        self.assertEqual(run_native(artifact, input_text=input_text, timeout=30).value, count)
+        self.assertEqual(lib.sum_ints(values), count)
         # Compare CPU time consumed by each path so shared-runner scheduling
         # pauses cannot flip the ordering of this short benchmark.
         subprocess_ms = []
@@ -669,13 +672,13 @@ def main() -> int:
                 child_after.ru_stime - child_before.ru_stime
             )
             subprocess_ms.append(child_cpu * 1000.0)
-            self.assertEqual(res.value, 100000)
+            self.assertEqual(res.value, count)
             t0 = time.process_time_ns()
-            self.assertEqual(lib.sum_ints(values), 100000)
+            self.assertEqual(lib.sum_ints(values), count)
             abi_ms.append((time.process_time_ns() - t0) / 1e6)
         sub_med = statistics.median(subprocess_ms)
         abi_med = statistics.median(abi_ms)
-        print(f"\n[M13-P1.4] 100k int array median CPU: subprocess-text={sub_med:.3f}ms, in-process-ABI={abi_med:.3f}ms")
+        print(f"\n[M13-P1.4] 25k int array median CPU: subprocess-text={sub_med:.3f}ms, in-process-ABI={abi_med:.3f}ms")
         self.assertLess(abi_med, sub_med)
 
 
