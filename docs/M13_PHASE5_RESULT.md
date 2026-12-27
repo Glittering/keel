@@ -15,3 +15,23 @@
   - 文档/模板检查覆盖关键章节、命令、错误修复类型、禁止事项、SKILL/README/提示词入口，无虚假功能宣称（明确标注 P5.2 未实现与 Linux 实机未测）；
   - M13 全回归（ai_workflow/core_abi/project/host_apps/service/capabilities）：**94 tests OK**（42.394s，`/tmp/m13_p51_m13_reg2.log`）。
 - **后续**：P5.2 评测 harness（`bench/m13_ai/`）尚未开始，需覆盖纯 Python/爬虫/Web API/混合项目/错误修复/热点优化场景，支持外部 Agent 命令与确定性 fixture Agent，输出真实 JSON 报告并明确不冒充真实 AI 成功率。
+
+## P5.2 AI 项目构建评测与指标（已完成）
+
+- **红测**：先提交 `tests/test_m13_ai_eval.py`（`271b95e test(m13-p5.2): AI 项目构建评测 harness 与确定性 fixture Agent 红测`，3 项），harness 缺失时全部失败（`/tmp/m13_p52_red.log`）。
+- **实现内容**：
+  - `bench/m13_ai/run_ai_eval.py`：真实调用 `keel project build/test/run`（隔离工作区，复制项目时排除 `.keel`/`__pycache__`/`.git`），输出 schema `keel.m13.ai_eval.v1` JSON 报告；支持 `--fixture-agent` 与可注入外部 `--agent-cmd`（互斥，环境变量 `KEEL_AI_EVAL_SCENARIO/CONTEXT/OUT/WORKSPACE/PROMPT/REPO`）；
+  - 8 个场景：`pure_python_app`、`crawler`、`web_api`、`mixed_project`、`fix_abi_type_error`、`fix_result_error`、`optimize_hotspot`、`optimize_full_test_gate`；
+  - 证据不信任 Agent 自报：`core1_selected` 只从实际 `project_build.json` 的已构建 kernels 判断，`kernel_files` 扫描实际 `kernels/*.core`；纯 Host 应用出现内核文件/已选内核判 `wrong_layer` 失败；`tests/`、`.keel/`、`.git/` 与 workspace 外路径的写入动作被拒绝；
+  - 错误修复场景基线真实失败（ABI 场景为 Core-1 运行时 `CoreAbiTypeError`，结果场景为 Host 参考对比失败），修复后全量测试通过且 python/core1 输出逐字段一致；
+  - 优化场景基线真实运行纯 Python（size=100000、repeat=5）记录 `baseline_ms`，优化后真实运行 Core-1 记录 `final_ms`、`speedup` 和结果一致性，并要求优化后完整测试全量通过才保留优化；
+  - `bench/m13_ai/fixture_agent.py`：确定性 CI fixture，依据 context 中的基线测试结果与项目文件决定动作（基线失败→修复既有内核；基线通过且存在 `host/stats.py` 热点→添加内核与声明；否则保持纯 Host），不是真实 AI 模型；
+  - 报告顶层固定 `fixture_agent_is_real_ai=false`、`real_agent_evaluated=false`、`real_ai_success_rate=null`、`summary.real_agent_pass_rate=null`，并在 `note` 明确“内置 fixture Agent 不代表真实 AI 成功率；真实 AI Agent 未接入/未测；外部 --agent-cmd 亦不自动视为真实 AI 成功率”；
+  - `bench/m13_ai/agent_prompt.md` 与 `bench/m13_ai/scenarios/`（compute_base 纯 Host 统计项目 + 额外回归测试模板）。
+- **验收结果**：
+  - `PYTHONPATH=python/src .venv/bin/python -m unittest tests.test_m13_ai_eval -v`：**3 tests OK**（`/tmp/m13_p52_run2.log`，12.286s）；
+  - fixture 全量真实运行：8/8 场景通过（`/tmp/m13_p52_report2.json`、`/tmp/m13_p52_harness2.log`）；基线证据：fix_abi/fix_result 基线 build 通过但测试失败，修复后 2 项测试通过；optimize_hotspot 真实耗时约 `3.80ms -> 1.79ms`（speedup≈2.12x），optimize_full_test_gate 约 `3.81ms -> 1.68ms`（speedup≈2.27x），输出一致；
+  - 外部 Agent 注入测试验证环境变量、提案应用、`wrong_layer` 检出与报告诚实字段（外部命令返回 0 但错误分层仍判场景失败，harness 返回 1）；
+  - M13 全回归（7 个模块，含新增 `test_m13_ai_eval`）：**97 tests OK**（54.784s，`/tmp/m13_p52_m13_reg.log`）；
+  - 旧 9 模块回归：**79 tests OK**（40.093s，`/tmp/m13_p52_old_reg.log`）。
+- **已知限制/未测项**：内置 fixture 是脚本化 CI 夹具，不代表真实 AI 能力；真实 AI Agent 未接入/未测；报告中的性能为单机单次进程内计时（仅记录、不设跨机门槛）；场景基线为固定模板，未覆盖任意用户项目；`--agent-cmd` 由调用方提供，harness 不验证其是否为真实 AI；macOS/Linux 隔离限制沿用 Phase 4 记录。

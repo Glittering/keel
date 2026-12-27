@@ -79,7 +79,7 @@ keel service stop DIR --name api --json
 - 不为了使用 Core-1 强行重构全部逻辑或把 I/O/HTTP/字符串/数据库塞进 Core-1。
 - 不牺牲正确性换取性能；不修改已有测试/期望/策略来让结果变绿；不伪造基准或跳过完整测试。
 - 不宣称 macOS/Linux 沙箱等价隔离；不把未验证的 Linux 能力测试写成已通过。
-- 不把 AI 工作流文档当评测结果：真实 Agent 评测 harness 与指标见后续 P5.2 计划，未接入真实 Agent 前不得宣称成功率。
+- 不把 AI 工作流文档或 CI fixture 当评测结果：`bench/m13_ai/run_ai_eval.py` 支持外部 `--agent-cmd` 与确定性 fixture Agent，输出真实 build/test/run 证据；fixture 仅用于 CI 确定性检查，真实 AI Agent 尚未接入/未测，不得把 fixture 通过率当成真实 AI 成功率。
 
 ## 10. 模板与示例
 

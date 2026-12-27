@@ -12,7 +12,7 @@
 - [x] Phase 2：Keel 双层项目结构（已完成，2026-12-27，`docs/M13_PHASE2_RESULT.md`）
 - [x] Phase 3：Host 应用开发能力（爬虫 / Web API / 混合计算）
 - [x] Phase 4：Service Runtime 与能力授权（P4.1、P4.2、P4.3 已完成，出口门通过）
-- [ ] Phase 5：AI 项目构建与优化工作流
+- [x] Phase 5：AI 项目构建与优化工作流（P5.1、P5.2 已完成）
 - [ ] Phase 6：完整回归、性能评估与三大真实任务总验收
 
 **阶段门规则**：每个 Phase 内按任务顺序串行；当前任务的测试和验收全部通过并提交 commit 后，才把下一任务设为 `in_progress`。遇到与审计/计划冲突的重大证据（例如 ABI 方案必须改变、平台能力不可实现）时，先停止实现，记录证据、影响范围、备选方案，得到确认/写入决策记录后再调整，不得静默降低验收门槛或跳过测试。
@@ -46,7 +46,7 @@
 | M13-P4.2 | 4 | 能力授权模型 + macOS/Linux 隔离测试 | `tests/test_m13_capabilities.py` | 已完成（Linux 实机未测，见 Phase 4 文档） |
 | M13-P4.3 | 4 | Batch 回归、崩溃/重启/端口/长稳测试 | `tests/test_m13_service.py`、旧测试 | 已完成（Phase 4 出口门通过） |
 | M13-P5.1 | 5 | AI 工作流、项目模板、`skills/keel` 文档 | 文档检查测试、`examples/` 模板 | 已完成（模板 `templates/m13_host_app`） |
-| M13-P5.2 | 5 | AI 项目构建评测 harness 与真实指标 | `bench/m13_ai/`、`tests/test_m13_ai_workflow.py` | 待办 |
+| M13-P5.2 | 5 | AI 项目构建评测 harness 与真实指标 | `bench/m13_ai/`、`tests/test_m13_ai_eval.py` | 已完成（fixture 仅 CI 确定性检查，真实 AI 未接入/未测） |
 | M13-P6.1 | 6 | 保留 A 类 Core-1 基准 + 新增 B/C 类基准报告 | `bench/` 报告、`tests/test_m13_bench.py` | 待办 |
 | M13-P6.2 | 6 | 三大真实任务总验收、全量回归、发布/文档收尾 | 全量测试 + 验收报告 | 待办 |
 
@@ -187,7 +187,7 @@ my_project/
   - 更新 README/定位文档中的命令路径（不夸大未实现功能）。
 - **验收**：文档与模板存在且可被测试检查关键章节/命令；示例项目可使用；无虚假功能宣称；独立 commit。
 
-### M13-P5.2 AI 项目构建评测与指标（待办）
+### M13-P5.2 AI 项目构建评测与指标（已完成）
 - **做什么**：新增评测 harness（建议 `bench/m13_ai/`）：场景至少包括纯 Python 应用、爬虫、Web API、混合项目、修复 ABI 类型错误、修复计算结果错误、优化计算热点、优化后重跑完整测试；支持可注入的外部 Agent 命令（与现有 `--agent-cmd` 风格一致）和用于 CI 的确定性 fixture Agent（明确不是“真实 AI 成功率”）；记录每个场景的真实测试通过/失败、是否选择 Core-1 的证据、优化前后结果一致性与性能数据；输出 JSON 报告，明确标注真实 Agent 未接入/未测的项。
 - **验收**：测试覆盖 AI 不走错层、能发现错误、根据证据决定 Core-1、优化后全量测试通过；报告字段真实可复现；不把 fixture 成功率冒充真实 AI 成功率；独立 commit。
 

@@ -222,7 +222,7 @@ keel core check kernels/x.core  # Core-1 语法/语义/IR 类型校验门禁
 keel service start DIR --name api --network allow --health-url "http://127.0.0.1:{port}/health" --json
 ```
 
-工作流：需求 → 完整 Host 应用 → 测试/验证 → profiling 识别热点 → 仅对适合的纯计算热点写 Core-1 → 接口/类型校验 → 构建 → 完整测试 → 真实性能对比 → 决定保留或回退；不为了使用 Core-1 强行重构全部逻辑或牺牲正确性。macOS 隔离受 `sandbox-exec` 平台限制（非完整文件系统白名单），Linux `bwrap` 实机隔离尚未验证；真实 AI 评测 harness/成功率指标仍在 P5.2 待办，未宣称已实测。
+工作流：需求 → 完整 Host 应用 → 测试/验证 → profiling 识别热点 → 仅对适合的纯计算热点写 Core-1 → 接口/类型校验 → 构建 → 完整测试 → 真实性能对比 → 决定保留或回退；不为了使用 Core-1 强行重构全部逻辑或牺牲正确性。macOS 隔离受 `sandbox-exec` 平台限制（非完整文件系统白名单），Linux `bwrap` 实机隔离尚未验证；P5.2 已提供 `bench/m13_ai/run_ai_eval.py` 评测 harness（支持外部 `--agent-cmd` 与 CI 确定性 fixture Agent），真实 AI Agent 尚未接入/未测，fixture 通过率不代表真实 AI 成功率。
 
 ## 支持矩阵与已知限制（v0.19.0）
 

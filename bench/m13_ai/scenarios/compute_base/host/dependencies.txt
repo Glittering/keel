@@ -1,0 +1,1 @@
+# M13 AI eval compute sample: Host stdlib only; optional Core-1 kernel is built locally.
