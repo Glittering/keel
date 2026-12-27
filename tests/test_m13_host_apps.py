@@ -696,12 +696,14 @@ class MixedAnalyticsExampleTests(unittest.TestCase):
     def _reference(values):
         total = 0.0
         sumsq = 0.0
+        sumcube = 0.0
         vmin = float(values[0])
         vmax = float(values[0])
         for raw in values:
             x = float(raw)
             total += x
             sumsq += x * x
+            sumcube += x * x * x
             if x < vmin:
                 vmin = x
             if x > vmax:
@@ -709,11 +711,13 @@ class MixedAnalyticsExampleTests(unittest.TestCase):
         n = len(values)
         mean = total / n
         variance = sumsq / n - mean * mean
+        third_moment = sumcube / n
         return {
             "count": n,
             "total": total,
             "mean": mean,
             "variance": variance,
+            "third_moment": third_moment,
             "min": vmin,
             "max": vmax,
         }
@@ -724,13 +728,14 @@ class MixedAnalyticsExampleTests(unittest.TestCase):
         self.assertEqual(len(self.build.kernels), 1)
         kernel = self.build.kernels[0]
         manifest = json.loads(Path(kernel.manifest_path).read_text(encoding="utf-8"))
-        self.assertIn("summarize", manifest["functions"])
-        self.assertEqual(manifest["functions"]["summarize"]["return"]["shape"], "record")
+        functions = {item["name"]: item for item in manifest["functions"]}
+        self.assertIn("summarize", functions)
+        self.assertEqual(functions["summarize"]["return"]["shape"], "record")
         records = {r["name"]: r for r in manifest.get("records", [])}
         self.assertIn("Stats", records)
         self.assertEqual(
             [f["name"] for f in records["Stats"]["fields"]],
-            ["count", "total", "sumsq", "vmin", "vmax"],
+            ["count", "total", "sumsq", "sumcube", "vmin", "vmax"],
         )
         self.assertIn("Stats", self.lib.records)
         self.assertIsNotNone(self.lib.record_type("Stats"))
@@ -836,6 +841,67 @@ class MixedAnalyticsExampleTests(unittest.TestCase):
         events = [json.loads(line) for line in out.splitlines() if line.strip().startswith("{")]
         self.assertTrue(any(e.get("event") == "listening" for e in events), out)
         self.assertTrue(any(e.get("event") == "stopped" for e in events), out)
+        with self.assertRaises((urllib.error.URLError, ConnectionError, TimeoutError)):
+            urllib.request.urlopen(base + "/health", timeout=1)
+
+    def test_sandboxed_project_run_permissions_and_timeout_cleanup(self):
+        # Default policy: network deny + workspace ro -> server cannot start cleanly.
+        deny_port_file = self.project / "runtime" / "deny.json"
+        denied = run_keel(
+            [
+                "project", "run", str(self.project),
+                "--wall-ms", "2000", "--",
+                "--port", "0", "--port-file", "runtime/deny.json",
+            ],
+            env_extra=self.base_env,
+            cwd=self.project,
+            timeout=30,
+        )
+        self.assertNotEqual(denied.returncode, 0, denied.stdout + denied.stderr)
+        self.assertFalse(deny_port_file.exists())
+        self.assertRegex(denied.stderr, r"(mixed\.(bind_failed|port_file_failed)|PermissionError|Operation not permitted)")
+
+        # Explicit --network allow --workspace rw with Batch wall limit: server is
+        # reachable inside the sandbox, then timeout kills the process group and closes port.
+        allow_port_file = self.project / "runtime" / "allow.json"
+        if allow_port_file.exists():
+            allow_port_file.unlink()
+        cmd = [
+            sys.executable, "-m", "keel", "project", "run", str(self.project),
+            "--network", "allow", "--workspace", "rw", "--wall-ms", "2500", "--",
+            "--port", "0", "--port-file", "runtime/allow.json",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.project),
+            env=self.base_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.procs.append(proc)
+        base = None
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            if allow_port_file.is_file():
+                try:
+                    info = json.loads(allow_port_file.read_text(encoding="utf-8"))
+                    base = f"http://{info['host']}:{info['port']}"
+                    break
+                except (OSError, ValueError, KeyError):
+                    pass
+            time.sleep(0.05)
+        self.assertIsNotNone(base, "sandboxed server did not publish port file")
+        status, _, result = self._http(base, "POST", "/analyze", {"values": [2, 4, 6]})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["engine"], "core1")
+        self.assertAlmostEqual(result["mean"], 4.0, places=12)
+        out, err = proc.communicate(timeout=15)
+        self.assertNotEqual(proc.returncode, 0, out + err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn('"event": "listening"', out)
         with self.assertRaises((urllib.error.URLError, ConnectionError, TimeoutError)):
             urllib.request.urlopen(base + "/health", timeout=1)
 

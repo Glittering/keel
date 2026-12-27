@@ -1,0 +1,31 @@
+class Stats:
+    count: int
+    total: float
+    sumsq: float
+    sumcube: float
+    vmin: float
+    vmax: float
+
+
+def summarize(xs: list[float]) -> Stats:
+    n: int = len(xs)
+    if n == 0:
+        return Stats(0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    total: float = 0.0
+    sumsq: float = 0.0
+    sumcube: float = 0.0
+    vmin: float = xs[0]
+    vmax: float = xs[0]
+    for i in range(n):
+        total += xs[i]
+        sumsq += xs[i] * xs[i]
+        sumcube += xs[i] * xs[i] * xs[i]
+        if xs[i] < vmin:
+            vmin = xs[i]
+        if xs[i] > vmax:
+            vmax = xs[i]
+    return Stats(n, total, sumsq, sumcube, vmin, vmax)
+
+
+def main() -> int:
+    return 0

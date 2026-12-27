@@ -1,0 +1,11 @@
+{
+  "schema": "keel.project.v1",
+  "name": "m13-mixed-analytics",
+  "host": {
+    "entry": "host/main.py",
+    "dependencies": "host/dependencies.txt"
+  },
+  "kernels": [
+    {"name": "summarize", "source": "kernels/summarize.core"}
+  ]
+}

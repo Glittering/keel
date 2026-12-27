@@ -10,7 +10,7 @@
 - [x] **M13-P0 代码审计与架构基线**（已完成，2026-12-27，仅新增 docs，不改生产代码）
 - [x] **Phase 1：Host 与 Core-1 最小互操作**（已完成，2026-12-27，`docs/M13_PHASE1_RESULT.md`）
 - [x] Phase 2：Keel 双层项目结构（已完成，2026-12-27，`docs/M13_PHASE2_RESULT.md`）
-- [ ] Phase 3：Host 应用开发能力（爬虫 / Web API / 混合计算）
+- [x] Phase 3：Host 应用开发能力（爬虫 / Web API / 混合计算）
 - [ ] Phase 4：Service Runtime 与能力授权
 - [ ] Phase 5：AI 项目构建与优化工作流
 - [ ] Phase 6：完整回归、性能评估与三大真实任务总验收
@@ -41,7 +41,7 @@
 | M13-P2.3 | 2 | 统一 `keel project run/test` + 旧命令回归 | 同上 + 旧测试 | 已完成 |
 | M13-P3.1 | 3 | 依赖声明/检查、显式权限 + 爬虫示例 | `examples/m13_crawler/`、`tests/test_m13_host_apps.py` | 已完成 |
 | M13-P3.2 | 3 | 纯 Host Web API 示例与生命周期验收 | `examples/m13_web_api/`、同上 | 已完成 |
-| M13-P3.3 | 3 | Host+Core-1 混合计算 API 示例与链路基准 | `examples/m13_mixed_analytics/`、同上 | 待办 |
+| M13-P3.3 | 3 | Host+Core-1 混合计算 API 示例与链路基准 | `examples/m13_mixed_analytics/`、同上 | 已完成 |
 | M13-P4.1 | 4 | 独立 Service Runtime 生命周期管理 | `tests/test_m13_service.py`、`examples/` 服务 fixture | 待办 |
 | M13-P4.2 | 4 | 能力授权模型 + macOS/Linux 隔离测试 | `tests/test_m13_capabilities.py` | 待办 |
 | M13-P4.3 | 4 | Batch 回归、崩溃/重启/端口/长稳测试 | `tests/test_m13_service.py`、旧测试 | 待办 |
@@ -146,7 +146,7 @@ my_project/
 - **做什么**：新增 `examples/m13_web_api/` 纯 Host Web API：监听端口、GET/POST、JSON 请求/响应、路由、参数验证、错误响应、启动/停止；用外部 HTTP 客户端发多次请求；测试用临时端口避免冲突，外部 subprocess 管理启停（Phase 4 前不依赖 Service Runtime）；验收服务崩溃/退出可被识别。
 - **验收**：可以启动服务并能从外部客户端访问；GET/POST/JSON/路由/参数校验/错误响应工作；连续多次请求正常；可正常退出；端口冲突/启动失败报错清晰；不依赖 Core-1；独立 commit。
 
-### M13-P3.3 混合计算 API 示例与链路基准（待办）
+### M13-P3.3 混合计算 API 示例与链路基准（已完成）
 - **做什么**：新增 `examples/m13_mixed_analytics/`：Host 接收 HTTP 请求→解析/校验输入→调用 Core-1 计算内核（Phase 1 ABI/项目构建）→Host 处理结果→返回 JSON；包含大/小数据量对比（纯 Python vs Python+Core-1）与跨层开销测量；测试与纯 Python 参考结果逐值一致。
 - **验收**：完整链路真实运行；正确性与参考一致；大数据量能体现 Core-1 收益，小数据量不出现明显不合理开销（真实数据记录）；网络/文件/权限受控；无回归；Phase 3 出口门通过后进 Phase 4。
 

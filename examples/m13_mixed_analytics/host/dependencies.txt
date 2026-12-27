@@ -1,0 +1,2 @@
+# m13_mixed_analytics 只使用 Python 标准库与 Keel Host ABI 绑定（keel.host.core_abi）。
+# 第三方依赖需在此显式声明；Keel 仅检查当前环境，不会自动联网安装。
