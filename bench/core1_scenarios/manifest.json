@@ -1,0 +1,38 @@
+{
+  "schema": "keel.core1.scenarios.v1",
+  "description": "Core-1 real-scenario validation gate: Python glue/extraction -> Core-1 typed scalar/record hot path -> native executable. Candidates supplied by an external agent are checked through --candidates DIR/<case>/core1.py.",
+  "thresholds": {
+    "min_vs_c": 0.8,
+    "min_vs_python": 10.0,
+    "regression_tolerance": 0.25
+  },
+  "cases": [
+    {
+      "name": "batch_metrics",
+      "title": "监控指标批处理统计（大整数流：count/sum/max/min/阈值告警）",
+      "script": "cases/batch_metrics/core1.py",
+      "python_ref": "cases/batch_metrics/python_ref.py",
+      "c_ref": "cases/batch_metrics/c_ref.c",
+      "input": "cases/batch_metrics/input.txt",
+      "authoring": {"reference_candidate": "ai-assisted reference implementation checked by this gate", "agent_override": "--candidates DIR/batch_metrics/core1.py"}
+    },
+    {
+      "name": "risk_rules",
+      "title": "交易风控规则评分（record + 纯函数评分 + 批量分桶）",
+      "script": "cases/risk_rules/core1.py",
+      "python_ref": "cases/risk_rules/python_ref.py",
+      "c_ref": "cases/risk_rules/c_ref.c",
+      "input": "cases/risk_rules/input.txt",
+      "authoring": {"reference_candidate": "ai-assisted reference implementation checked by this gate", "agent_override": "--candidates DIR/risk_rules/core1.py"}
+    },
+    {
+      "name": "mc_pricing",
+      "title": "蒙特卡洛期权定价（浮点随机路径模拟，确定性 LCG）",
+      "script": "cases/mc_pricing/core1.py",
+      "python_ref": "cases/mc_pricing/python_ref.py",
+      "c_ref": "cases/mc_pricing/c_ref.c",
+      "input": "cases/mc_pricing/input.txt",
+      "authoring": {"reference_candidate": "ai-assisted reference implementation checked by this gate", "agent_override": "--candidates DIR/mc_pricing/core1.py"}
+    }
+  ]
+}

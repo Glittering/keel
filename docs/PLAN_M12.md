@@ -1,0 +1,27 @@
+# Keel M12 计划：Core-1 真实场景验证、边界补齐、入口收敛与项目定位
+
+> 状态：进行中（S1 完成，S2–S4 待做）。执行纪律：每阶段先写红测 → 实现 → 定向测试 → 全量回归 → 文档同步 → 本地提交；不降低验收阈值、不伪造基准或 AI 统计数据。
+>
+> 背景：D077/F067 证明“叶函数字节码编译”在 jieba 短块上受 Python↔C 调用边界限制，无法作为通用 Python 极致优化主线。M12 按第一性原理收敛到 **Core-1 受限核心语言 + 原生编译 + AI 生成门禁**，并补齐可用边界与用户入口。
+
+## S1 Core-1 三场景验证门禁（完成）
+- 目标：用 3 个真实小工具热路径（监控批处理统计、交易风控规则评分、蒙特卡洛期权定价）验证“Python 胶水/输入提取 → Core-1 原生热路径”的完整门禁，而不是只跑微基准。
+- 产物：`bench/core1_scenarios/`（manifest、3 组 Core-1/Python/C 参考、确定性输入、`run_scenarios.py`）；支持 `--candidates DIR/<case>/core1.py` 让外部 Agent 提交候选，逐项做 `core check` + 输出差分 + vs-C/vs-Python 性能门禁。
+- 门禁：正确性（Core-1 输出 == Python 参考 == C 参考）、vs C ≥ 0.8x、vs Python ≥ 10x；任一失败退出非 0。
+- 测试：`tests/test_m12_core1_scenarios.py`（写于实现前；3 tests）。
+- 诚实边界：仓库不内置 LLM；`authoring` 只记录候选来源契约，不伪造“AI 一次通过率”。真实 AI 抽样通过率需外部 Agent 用 `--candidates` 跑同一门禁。
+
+## S2 Core-1 数组 I/O 边界与场景（待做）
+- 目标：补齐 Python 胶水与 Core-1 热核之间稳定的数值数组边界，减少逐行 `input_int` 的边界开销，让 Core-1 能处理真实批量数据。
+- 范围：`input_int_array(n)`, `input_float_array(n)`, `print_int_array(xs)`, `print_float_array(xs)`；仅 `main` 可调用；单行/空白分隔协议；解释器/C 后端/类型检查/IR 三方一致；错误码 `core.runtime.input_error`。
+- 测试先行：`tests/test_m12_core1_array_boundary.py`。
+
+## S3 用户入口收敛与定位更新（待做）
+- 目标：对外明确两条路径：① Core-1 主入口 `keel core check/build/run`（受限核心语言，AI 生成优先）；② 可选 `keel build/run` 热点加速（保留兼容，不作通用 Python 承诺）。
+- 产物：`keel core run/build` 明确入口；`keel status` 信息层级调整；README 定位与边界重写（保留旧命令兼容）。
+- 测试先行：`tests/test_m12_core_cli.py`。
+
+## S4 项目定位/作品集文档与总验收（待做）
+- 目标：沉淀项目适合做什么、怎么用、未来前景、明确优势；完整回归、场景门禁与文档同步。
+- 产物：`docs/PROJECT_POSITIONING.md`、README 快速开始、最终评估记录。
+- 测试：文档契约测试 + 全量回归。
