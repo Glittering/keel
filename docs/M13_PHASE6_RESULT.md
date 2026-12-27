@@ -77,3 +77,12 @@
   - 定向：`PYTHONPATH=python/src .venv/bin/python -m unittest tests.test_m13_acceptance -v` → 5 tests OK（`/tmp/m13_p62_accept.log`）；
   - 全量回归（修复后）：`PYTHONPATH=python/src .venv/bin/python -m unittest discover -s tests -v` → **614 tests OK (skipped=2)**，510.446s（`/tmp/m13_p62_full2.log`）。
 - **边界/未测项**：macOS `sandbox-exec` 为 partial 隔离，Linux `bwrap` 隔离未在本轮 M13 修订实机验证；真实性能仅本机单机本地回环规模，不等于生产长期稳定性；真实 AI Agent 未接入，fixture 8/8 不代表真实 AI 成功率；若 GitHub/PyPI 发布因凭证/网络受阻，则保留本地验证产物并在发布记录中如实标注，不伪造远程状态。
+
+
+### P6.2 最终收尾记录（`daed7bd`，覆盖以上旧构建编号）
+
+- **提交链**：`f1dc73d` P6.1 → `35b39b4` P6.2 红测 → `659e699` P6.2 实现/发布候选 → `96179fa`（Python 3.12/3.14、CLI、Core ABI 修复）→ `56cb951`（Linux bwrap seccomp bind 拒绝、pass_fds、service PID/RSS、CLI `--` 切分）→ `2527ce3`（service 就绪稳定性）→ `059da8f`（基准重复次数 5→21、scenario repeats 6、3 次重试）→ `f55adfe`（benchmark/C ABI 参考改 CPU 时间）→ `daed7bd`（Core ABI 性能对比改 CPU 时间/7 次/25k 数组）。
+- **Linux 实机**：Ubuntu 24.04 arm64 VM（系统 Python 3.12.3）`56cb951` 全量 **612 tests OK (skipped=2)**（`/tmp/vm_full_fix3.log`）；`2527ce3`/`daed7bd` 受影响 service/acceptance/benchmark/ABI/scenario 定向套件通过（`/tmp/vm_service_stable2.log`、`/tmp/vm_clock_fix.log`）；真实 bwrap 需 `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`。
+- **CI 实机**：run `52118947400`（`daed7bd`）Ubuntu Python 3.12/3.13/3.14 与 macOS Python 3.13 已 success；macOS 3.12/3.14 首轮 runner 排队 15 分钟取消后重跑，最终状态以 `docs/RELEASE_v0.20.0.md` 与 GitHub Actions 为准。
+- **最终构建**：wheel SHA-256 `9e42793c2cb1a208eb26030bffcdd4106f66c3fb66c126017f1bac78ab27d0d8`，sdist `f0e3f1fa1831a969ab08b1e2da75c4b47feedef43577c09e25bd990129e9e863`，`twine check` PASSED；macOS Python 3.12/3.13/3.14 与 Ubuntu VM Python 3.12 全新 venv 安装矩阵全通过（`/tmp/m13_p62_matrix_final2.log`、`/tmp/vm_wheel_matrix2.log`）。
+- **硬约束保持**：基线/门槛文件未修改；AI 评测仍 `fixture_agent_is_real_ai=false`、`real_agent_evaluated=false`、`real_ai_success_rate=null`；真实 AI Agent 未测；未伪造远程发布状态。

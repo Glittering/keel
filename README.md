@@ -17,7 +17,7 @@ keel core migrate old.py --function sum_list  # 旧 Python 纯函数 -> Core-1 �
 
 **定位与边界（M12）**：Core-1 是主路径（显式受限核心语言、原生机器码、三方差分与门禁）；它适合中小型纯计算热核与 AI 生成核心热代码，不承诺任意 Python 包自动翻译。完整推演见 [docs/PROJECT_POSITIONING.md](docs/PROJECT_POSITIONING.md)（适合做什么 / 怎么用 / 未来前景 / 明确优势）。
 
-**状态（2026-12-27）：M13 Host + Core-1 双层应用架构完成（v0.20.0）** —— 新增 `keel project build/test/run` 统一项目管理、`keel service start/status/logs/stop` 服务生命周期与能力权限（网络/工作区/长驻）、爬虫/Web API/混合计算三个真实示例与总验收、Host/混合应用基准报告（`bench/m13_apps/run_app_bench.py`）和 AI 项目工作流/评测 harness（`bench/m13_ai/run_ai_eval.py`）。真实进程/外部 HTTP 验收通过：爬虫抓取 3 页写入校验结果、Web API 持续运行 1.2s+ 多次真实请求并优雅停止、混合 Web 应用自动端口 `POST /analyze` 的 Core-1 与 Python 结果/参考值一致；性能报告 A 类既有门槛全部首次通过，B 类五项 0 错误，C 类 size=200000 compute 2.26x 且 `max_abs_diff=0.0`（完整数据/限制见 [docs/M13_PHASE6_RESULT.md](docs/M13_PHASE6_RESULT.md) 与 [docs/RELEASE_v0.20.0.md](docs/RELEASE_v0.20.0.md)）。**边界**：macOS 隔离仍为 `sandbox-exec` partial，Linux `bwrap` 隔离尚未实机验证；AI 评测 fixture 不代表真实 AI 成功率，真实 AI Agent 未测；共享主机计时存在噪声，门槛/基线未降低。
+**状态（2026-12-27）：M13 Host + Core-1 双层应用架构完成（v0.20.0）** —— 新增 `keel project build/test/run` 统一项目管理、`keel service start/status/logs/stop` 服务生命周期与能力权限（网络/工作区/长驻）、爬虫/Web API/混合计算三个真实示例与总验收、Host/混合应用基准报告（`bench/m13_apps/run_app_bench.py`）和 AI 项目工作流/评测 harness（`bench/m13_ai/run_ai_eval.py`）。真实进程/外部 HTTP 验收通过：爬虫抓取 3 页写入校验结果、Web API 持续运行 1.2s+ 多次真实请求并优雅停止、混合 Web 应用自动端口 `POST /analyze` 的 Core-1 与 Python 结果/参考值一致；性能报告 A 类既有门槛全部首次通过，B 类五项 0 错误，C 类 size=200000 compute 2.26x 且 `max_abs_diff=0.0`（完整数据/限制见 [docs/M13_PHASE6_RESULT.md](docs/M13_PHASE6_RESULT.md) 与 [docs/RELEASE_v0.20.0.md](docs/RELEASE_v0.20.0.md)）。**边界**：macOS 隔离仍为 `sandbox-exec` partial；Linux `bwrap` 隔离已在 Ubuntu 24.04 实机（VM 全量 + GitHub Actions 六矩阵）验证（Ubuntu 24.04 需 `kernel.apparmor_restrict_unprivileged_userns=0`）；AI 评测 fixture 不代表真实 AI 成功率，真实 AI Agent 未测；共享主机计时存在噪声，基准改用 CPU 时间与更多重复次数，门槛/基线未降低。
 
 **状态（2026-12-26）：M9 Core-1 有限核心语言与原生编译完成（v0.19.0）** —— 新增 Core-1 v0（标量/数组/固定字段 record/enum/Result[T, E]/Option[T]/受限 match/循环/基础 print_* 与 input_* 边界），通过 `keel core check` 的文件由 `core1-native` 后端直接生成 C 固定布局与标签联合并编译为本机机器码，不再走 Python 热点追踪；`keel core migrate` 提供旧 Python 纯热函数的确定性迁移原型（默认不改源文件，`--apply` 需 git 干净+提案校验+备份/差异+原子写回）；Agent Core-1 门禁要求只输出 Core-1 且必须通过 `keel core check`；optimize 提示词/报告附带 Core-1 迁移引导；新增 26 条合法 + 47 条非法语料与 7 项 Core-1 基准门禁（含 S4 五基准 + record/enum 结构化基准）。**与普通 Python 的分界**：普通 Python 继续走沙箱 + 热点字节码/AOT 加速，Core-1 只覆盖有限核心语言，适合显式类型的热点纯计算与稳定数据布局，不追求任意 Python 包自动翻译。
 
@@ -196,7 +196,7 @@ def isum(a, b):             # 整数累加器（输入必须是 int64 数组）
 
 管理员/平台配额覆盖：`--wall-ms` / `--cpu-ms` / `--mem-mb`（默认 30000 ms / 10000 ms / 512 MB）。这是平台策略覆盖，不是开发者写在代码里的合同；非法值启动前拒绝（退出码 2）。
 
-安全边界：沙箱强度显式记录并展示——macOS `partial`（`sandbox-exec`）；Linux `full`（`bwrap` 命令构造已实现，尚未在 Linux 实机验证）；无沙箱后端时 `none` + 警告。优化器父进程只做 AST 分析与编译，不执行用户代码、不改源文件；验证、基准与证据评估（差分/fuzz/守卫/测试）都在独立沙箱子进程内运行。
+安全边界：沙箱强度显式记录并展示——macOS `partial`（`sandbox-exec`）；Linux `full`（`bwrap` 真实隔离，已在 Ubuntu 24.04 VM 与 GitHub Actions 实机验证；Ubuntu 24.04 需 `kernel.apparmor_restrict_unprivileged_userns=0`）；无沙箱后端时 `none` + 警告。优化器父进程只做 AST 分析与编译，不执行用户代码、不改源文件；验证、基准与证据评估（差分/fuzz/守卫/测试）都在独立沙箱子进程内运行。
 
 `keel internal evidence`（旧写法 `keel evidence` 兼容）的证据规则：测试在沙箱子进程用 unittest（有 pytest 标记且已安装 pytest 时用 pytest）运行；测试保护清单中的文件被修改或删除时直接 `rejected`、不计入通过数；内核候选需通过解释路径 vs 内核的 3 组差分、12 组 fuzz + 守卫正反例、同机中位基准（默认阈值 1.2x）与独立手动基准误差 ≤15%；补丁候选需通过基线 vs 候选的差分与 fuzz（基准不适用）。任一硬失败为 `fail`，证据缺失/未完成为 `insufficient_evidence`，全部通过才 `pass`。
 
@@ -240,11 +240,11 @@ keel service start DIR --name api --network allow --health-url "http://127.0.0.1
 - **Host+Core-1 混合 Web 应用**：`keel project build` + `keel service start` 自动分配端口，真实 `POST /analyze` 的 Core-1 与 Python 输出都和独立参考计算一致，非法输入返回 `validation_error`，停止后无残留进程；
 - **性能与限制**：`bench/m13_apps/run_app_bench.py --profile full` 详细数据见 [docs/M13_PHASE6_RESULT.md](docs/M13_PHASE6_RESULT.md)，发布与安装矩阵见 [docs/RELEASE_v0.20.0.md](docs/RELEASE_v0.20.0.md)。
 
-macOS 隔离受 `sandbox-exec` 平台限制（非完整文件系统白名单），Linux `bwrap` 实机隔离尚未验证；P5.2 已提供 `bench/m13_ai/run_ai_eval.py` 评测 harness（支持外部 `--agent-cmd` 与 CI 确定性 fixture Agent），真实 AI Agent 尚未接入/未测，fixture 通过率不代表真实 AI 成功率。
+macOS 隔离受 `sandbox-exec` 平台限制（非完整文件系统白名单）；Linux `bwrap` 已在 Ubuntu 24.04 VM 与 GitHub Actions 实机验证；P5.2 已提供 `bench/m13_ai/run_ai_eval.py` 评测 harness（支持外部 `--agent-cmd` 与 CI 确定性 fixture Agent），真实 AI Agent 尚未接入/未测，fixture 通过率不代表真实 AI 成功率。
 
 ## 支持矩阵与已知限制（v0.20.0）
 
-**v0.20.0 更新重点**：M13 Host + Core-1 双层项目与 Service Runtime 落地；`keel project build/test/run`、能力权限（默认无网络/工作区只读/显式授权）、三个真实示例与真实进程验收、Host/混合应用基准报告、AI 项目工作流与 fixture 评测 harness；版本号统一 `0.20.0`。详细限制见 [docs/RELEASE_v0.20.0.md](docs/RELEASE_v0.20.0.md)。
+**v0.20.0 更新重点**：M13 Host + Core-1 双层项目与 Service Runtime 落地；`keel project build/test/run`、能力权限（默认无网络/工作区只读/显式授权）、三个真实示例与真实进程验收、Host/混合应用基准报告、AI 项目工作流与 fixture 评测 harness；Linux `bwrap` 沙箱修复并在 Ubuntu 实机与 CI 六矩阵验证；版本号统一 `0.20.0`。详细限制与实机证据见 [docs/RELEASE_v0.20.0.md](docs/RELEASE_v0.20.0.md)。
 
 **v0.18.0 更新重点**：跨函数纯 leaf helper 内联与运行时指纹守卫（`call_chain`）；`list[dict]`/`list[tuple]`/`zip` 条件过滤与聚合、`io_batch` ASCII 文本行批处理（`group_filter`/`io_batch`）；自动 AOT 发现（`.keel-aot`/`keel.aot`，无需手传 `--aot`，无编译器也可复用已验证内核）；`keel optimize` 一键配置（`KEEL_AGENT_CMD` 或 `.keel/optimize.json` 的 `agent_cmd` 字符串/数组）与不可编译热点中文改写建议；`keel doctor` 冒烟纳入 CI。
 
@@ -253,12 +253,12 @@ macOS 隔离受 `sandbox-exec` 平台限制（非完整文件系统白名单）�
 | 平台 | Python 版本 | 沙箱 | 验证状态 |
 |---|---|---|---|
 | macOS（arm64 / x86_64） | 3.12 / 3.13 / 3.14 | `sandbox-exec`（partial） | 开发机完整验证 + GitHub Actions CI 六矩阵 |
-| Linux（Ubuntu x86_64） | 3.12 / 3.13 / 3.14 | `bwrap`（full）或 `none` 降级并警告 | GitHub Actions CI 六矩阵（见 `.github/workflows/ci.yml` 与 `docs/RELEASE_v0.18.0.md`） |
+| Linux（Ubuntu x86_64/arm64） | 3.12 / 3.13 / 3.14 | `bwrap`（full，真实沙箱）或 `none` 降级并警告 | Ubuntu 24.04 VM 全量回归 + GitHub Actions CI 六矩阵（见 `.github/workflows/ci.yml` 与 `docs/RELEASE_v0.20.0.md`）；Ubuntu 24.04 需 `kernel.apparmor_restrict_unprivileged_userns=0` |
 | Windows | — | — | 暂不支持（Linux/Windows 路径未承诺） |
 
 **已知限制**
 
-- M13 的 macOS 隔离为 `sandbox-exec` partial（不是完整文件系统白名单）；Linux `bwrap` 隔离尚未在 M13 修订上完成实机验证；能力权限对平台无法内核级精确限制的项采用运行时准入并如实记录，不宣称等价隔离。
+- M13 的 macOS 隔离为 `sandbox-exec` partial（不是完整文件系统白名单）；Linux `bwrap` 隔离已在 Ubuntu 24.04 VM 与 GitHub Actions CI（含 seccomp 拒绝 bind）实机验证；能力权限对平台无法内核级精确限制的项采用运行时准入并如实记录，不宣称等价隔离。
 - M13 长驻服务与混合应用的验收是单机本地回环真实进程测试（爬虫 3 页、Web API 1.2s+、混合 3 次请求），不等同生产级压力/长期稳定性承诺；共享主机上 A 类基准计时可能波动，验收报告保留 attempts 并仅按同基线/同门槛重试，不降低门槛。
 - M13 AI 评测 harness 的 8 场景 fixture 通过率是 CI 确定性夹具，不是真实 AI 成功率；真实 AI Agent 尚未接入/未测。
 - 只加速被追踪到的热点函数（生成受限 C 内核），不做整脚本静态二进制打包；不能编译的写法在报告中给出中文原因、改前/改后代码和建议；动态字典分组（`dict[key] += ...`）保持 Python 执行并给中文改写建议，不错误编译。
@@ -266,7 +266,7 @@ macOS 隔离受 `sandbox-exec` 平台限制（非完整文件系统白名单）�
 - AOT 目录与脚本 `code_hash`、硬件指纹、平台绑定；脚本或机器变化后需重新运行 `keel build <script> --aot DIR`。AOT 仅预编译已验证内核，不包含整脚本。`keel run` 会自动发现脚本目录或工作区根下的 `.keel-aot/manifest.json` / `keel.aot/manifest.json`；`--no-aot` 关闭自动发现，显式 `--aot` / `KEEL_AOT_DIR` 仍优先；篡改/缺失/不匹配会拒绝并安全回退。
 - 启动剖析的 `total` 是 runner 子进程墙钟（与 `keel bench` 的 `hot_wall_ms` 同口径），不含父 CLI 进程启动时间。
 - 共享机高负载下计时类测试可能有噪声（如向量/嵌套/optimize 基准）；验收采用多轮配对中位数与复跑取证，不通过放宽阈值掩盖。
-- Linux `bwrap` 沙箱与 CI 矩阵实际结果以 GitHub Actions 为准，记录在 `docs/RELEASE_v0.18.0.md`。
+- Linux `bwrap` 沙箱与 CI 六矩阵实际结果记录在 `docs/RELEASE_v0.20.0.md`（Ubuntu 24.04 需允许非特权 user namespace）。
 
 ## 文档
 

@@ -506,3 +506,12 @@
 - 构建/矩阵：wheel/sdist `twine check` PASSED；macOS 全新 venv Python 3.12/3.13/3.14 安装后 `--version/doctor/project build/project test` 全通过（`/tmp/m13_p62_matrix.log`）。
 - 全量回归：首轮 614 tests 有 12 项旧 warm-cache/AOT 用例因受限读根未含外部 `KEEL_CACHE_DIR`/AOT 目录报 `dlopen ... blocked by sandbox`（`/tmp/m13_p62_full.log`）；修复 `runner._sandbox_read_paths` 追加 Keel 已验证缓存/AOT 只读根后定向 65 tests OK（`/tmp/m13_p62_rerun12.log`），二次全量 **614 tests OK (skipped=2)**，510.446s（`/tmp/m13_p62_full2.log`）。
 - 发布/CI 状态：待推送后回填（本地构建/矩阵已完成）
+
+
+### M13-P6.2 发布收尾与 Linux 实机修复（最终，`daed7bd`）
+
+- 修复序列：`96179fa`（Python 3.12/3.14 M11 字节码/HTTP server/Core ABI）→ `56cb951`（Linux bwrap 默认无网络下 seccomp 拒绝 bind、pass_fds/fd 继承、legacy/read_paths_extra 读根、service 真实 Host PID 与进程树 RSS、CLI 第一个 `--` 前切分）→ `2527ce3`（service 健康连续存活 ≥0.18s 才 running，修复快速退出崩溃服务误判）→ `059da8f`（`DEFAULT_REPS=21`、scenario repeats 6、scenarios 最多 3 次同门槛重试）→ `f55adfe`（benchmark/C 参考计时改进程 CPU 时间）→ `daed7bd`（Core ABI 性能对比改 CPU 时间、7 次、25k 数组）。
+- 验证：Ubuntu 24.04 arm64 VM Python 3.12.3 `56cb951` 全量 **612 tests OK (skipped=2)**（`/tmp/vm_full_fix3.log`）；`2527ce3` service+acceptance 22 OK（`/tmp/vm_service_stable2.log`）；`f55adfe`/`daed7bd` 定向 22+1 tests OK（`/tmp/vm_clock_fix.log` 等）；本地 3.13 定向 22 tests OK（`/tmp/local_clock_fix.log`）；Ubuntu 24.04 需 sysctl 允许非特权 userns。
+- CI run `52118947400`（`daed7bd`）：Ubuntu 3.12/3.13/3.14 与 macOS 3.13 success；macOS 3.12/3.14 因 runner 排队 15 分钟取消已重跑（最终以 RELEASE 记录为准）。
+- 最终产物：`/tmp/keel_dist_020_final/keel_rt-0.20.0-py3-none-any.whl` SHA-256 `9e42793c2cb1a208eb26030bffcdd4106f66c3fb66c126017f1bac78ab27d0d8`；sdist SHA-256 `f0e3f1fa1831a969ab08b1e2da75c4b47feedef43577c09e25bd990129e9e863`；`twine check` PASSED；macOS 3.12/3.13/3.14 与 Ubuntu VM 3.12 安装矩阵通过（`/tmp/m13_p62_matrix_final2.log`、`/tmp/vm_wheel_matrix2.log`）。
+- 限制如实保留：macOS sandbox-exec partial；真实 AI Agent 未测、fixture 不代表真实成功率；门槛/基线未修改。
