@@ -210,6 +210,20 @@ keel core run   .keel-core1/hot.sum_list.core1.py
 - Agent 工作流：`keel.corelang.agent_gate.render_prompt(...)` 给出只输出 Core-1 的提示词，`validate_agent_output` 不写工作区地校验候选；Agent 候选不得绕过 `keel core check` 进入编译/合并。
 - 实测与门禁：`bench/core/corpus` 26 合法/47 非法语料与 `keel core check` 一致；`bench/core/run_core_bench.py` 跑 5 项 S4 基准 + record/enum 结构化基准，输出 `keel.m9.corebench.v1` JSON（C/Python 几何、编译耗时、缓存命中/热启动），在输出不一致、阈值不足或相对上次回退时非 0 退出；CI 六矩阵增加语料检查、真实 C 编译器冒烟与 Core-1 基准门禁。
 
+## M13 AI 项目工作流（Host + Core-1，v0.19.0）
+
+M13 提供双层项目结构：Host（Python 应用层）+ Core-1（有限核心语言原生计算内核）+ Keel 平台（项目构建/测试/运行、能力权限、Service Runtime）。推荐给编码 Agent 的工作流文档见 [docs/AI_PROJECT_WORKFLOW.md](docs/AI_PROJECT_WORKFLOW.md)，可直接复制的纯 Host 模板见 `templates/m13_host_app`，提示词与错误修复模板见 `templates/m13_ai_project/`：
+
+```sh
+keel project build DIR        # 构建项目（纯 Host 或混合内核）
+keel project test DIR         # 在受控沙箱内运行项目测试
+keel project run DIR -- ARGS  # 运行完整 Host 应用/混合应用
+keel core check kernels/x.core  # Core-1 语法/语义/IR 类型校验门禁
+keel service start DIR --name api --network allow --health-url "http://127.0.0.1:{port}/health" --json
+```
+
+工作流：需求 → 完整 Host 应用 → 测试/验证 → profiling 识别热点 → 仅对适合的纯计算热点写 Core-1 → 接口/类型校验 → 构建 → 完整测试 → 真实性能对比 → 决定保留或回退；不为了使用 Core-1 强行重构全部逻辑或牺牲正确性。macOS 隔离受 `sandbox-exec` 平台限制（非完整文件系统白名单），Linux `bwrap` 实机隔离尚未验证；真实 AI 评测 harness/成功率指标仍在 P5.2 待办，未宣称已实测。
+
 ## 支持矩阵与已知限制（v0.19.0）
 
 **v0.18.0 更新重点**：跨函数纯 leaf helper 内联与运行时指纹守卫（`call_chain`）；`list[dict]`/`list[tuple]`/`zip` 条件过滤与聚合、`io_batch` ASCII 文本行批处理（`group_filter`/`io_batch`）；自动 AOT 发现（`.keel-aot`/`keel.aot`，无需手传 `--aot`，无编译器也可复用已验证内核）；`keel optimize` 一键配置（`KEEL_AGENT_CMD` 或 `.keel/optimize.json` 的 `agent_cmd` 字符串/数组）与不可编译热点中文改写建议；`keel doctor` 冒烟纳入 CI。

@@ -45,7 +45,7 @@
 | M13-P4.1 | 4 | 独立 Service Runtime 生命周期管理 | `tests/test_m13_service.py`、`examples/` 服务 fixture | 已完成 |
 | M13-P4.2 | 4 | 能力授权模型 + macOS/Linux 隔离测试 | `tests/test_m13_capabilities.py` | 已完成（Linux 实机未测，见 Phase 4 文档） |
 | M13-P4.3 | 4 | Batch 回归、崩溃/重启/端口/长稳测试 | `tests/test_m13_service.py`、旧测试 | 已完成（Phase 4 出口门通过） |
-| M13-P5.1 | 5 | AI 工作流、项目模板、`skills/keel` 文档 | 文档检查测试、`examples/` 模板 | 待办 |
+| M13-P5.1 | 5 | AI 工作流、项目模板、`skills/keel` 文档 | 文档检查测试、`examples/` 模板 | 已完成（模板 `templates/m13_host_app`） |
 | M13-P5.2 | 5 | AI 项目构建评测 harness 与真实指标 | `bench/m13_ai/`、`tests/test_m13_ai_workflow.py` | 待办 |
 | M13-P6.1 | 6 | 保留 A 类 Core-1 基准 + 新增 B/C 类基准报告 | `bench/` 报告、`tests/test_m13_bench.py` | 待办 |
 | M13-P6.2 | 6 | 三大真实任务总验收、全量回归、发布/文档收尾 | 全量测试 + 验收报告 | 待办 |
@@ -180,7 +180,7 @@ my_project/
 
 **Phase 目标**：AI 不再被迫把所有代码写进 Core-1：先写完整 Host 应用并测试，再识别计算热点，对适合部分写 Core-1，Keel 验证接口/构建/测试并对比性能；不适合 Core-1 的部分保留 Host。
 
-### M13-P5.1 AI 项目工作流与 Agent 技能文档（待办）
+### M13-P5.1 AI 项目工作流与 Agent 技能文档（已完成）
 - **做什么**：定义并写入文档/Skill（更新 `skills/keel/SKILL.md` 或项目对应技能文档）：
   - 工作流：需求→选择 Host 完成完整应用→测试/验证→profiling/识别热点→仅对适合热点写 Core-1→接口/类型校验→构建→测试→性能对比→决定是否保留优化；
   - 项目模板/提示词/错误修复闭环（类型错误、结果错误、ABI 不匹配、编译失败）；明确禁止为了使用 Core-1 强行重构全部逻辑或牺牲正确性；

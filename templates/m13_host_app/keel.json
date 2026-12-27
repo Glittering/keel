@@ -1,0 +1,9 @@
+{
+  "schema": "keel.project.v1",
+  "name": "m13-host-template",
+  "host": {
+    "entry": "host/main.py",
+    "dependencies": "host/dependencies.txt"
+  },
+  "tests": ["tests"]
+}

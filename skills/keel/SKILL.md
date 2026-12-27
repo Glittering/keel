@@ -229,3 +229,19 @@ Keel 的 Core-1 是有限核心语言（标量/数组/record/enum/Result/Option/
   dict/set、字符串、闭包/嵌套函数、try 异常、生成器、默认参数、属性方法调用等会逐条给出中文原因，不伪造成功。
 - **optimize 引导**：`keel optimize` 的提示词与报告会附带 Core-1 迁移摘要、`keel core check` 校验命令和
   `keel core migrate` 目标；原有 `keel.m6.ai.v1` 候选包与证据门禁不变。
+
+## M13 AI 项目工作流（Host + Core-1）
+
+构建/优化完整项目时，不要把所有逻辑塞进 Core-1：先用 Python Host 完成可运行应用并写测试，再用 profiling 证据决定是否对纯计算热点下沉 Core-1。完整流程、命令、错误修复闭环与禁止事项见 `docs/AI_PROJECT_WORKFLOW.md`；可直接复制的 Host 模板见 `templates/m13_host_app`，提示词/修复模板见 `templates/m13_ai_project/prompt.md`、`templates/m13_ai_project/error_recovery.md`。
+
+```sh
+keel project build DIR
+keel project test DIR                 # 必须先全通过，后续优化不得改旧测试期望
+keel project run DIR -- [args]        # 默认最小权限；网络/写入等显式申请
+keel core check kernels/foo.core      # 仅对适合热点写 Core-1 后做接口/类型校验
+keel service start DIR --name api --network allow --health-url "http://127.0.0.1:{port}/health" --json
+```
+
+- 工作流：需求 → 完整 Host → 测试/验证 → profiling/识别热点 → 仅适合热点写 Core-1 → 接口/类型校验 → 构建 → 测试 → 性能对比 → 保留或回退。
+- 错误修复闭环：类型错误/结果错误/ABI 不匹配/编译失败按文档处理；先回退正确 Host，修复后重跑完整测试与性能复核。
+- 禁止：为了使用 Core-1 强行重构全部逻辑、牺牲正确性、修改已有测试/期望或伪造基准；不宣称 Linux/macOS 隔离等价或未实现评测已通过。

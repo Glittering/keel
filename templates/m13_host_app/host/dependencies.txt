@@ -1,0 +1,1 @@
+# stdlib only; add pinned dependencies here (one per line, no auto-install)
