@@ -754,3 +754,8 @@
 ## F069（2026-12-27，M12-S3）
 - `keel core build/run` 显式入口：先静态 `core check`，失败打印诊断并退出 1，非 Core-1 文件不执行、不写 runs 记录；成功路径复用既有 `core1-native` 原生编译/缓存/沙箱/配额/报告；`core build` 冷编译后 `core run` 命中缓存。
 - 信息层级：`keel status` 首屏 Core-1 四入口在前，普通 Python 明确标为可选兼容；README 顶部与 Core-1 节同步 `keel core check/build/run/migrate`。
+
+
+## F070（2026-12-27，M12-S4）
+- 定位文档落地：`docs/PROJECT_POSITIONING.md` 明确“Core-1 主路径 + Python 胶水/I/O + 普通 Python 可选兼容”，含适合/不适合、使用方法、Numba/Cython/PyPy/CPython JIT 对比、近期/中长期前景、D077–D079 决策质量索引。
+- M12 四阶段验收：S1 三场景门禁 3/3（geomean 1.23x C / 39.38x Python），S2 数组边界 5/5（含 `array_pipeline` 三方差分），S3 core CLI 5/5，S4 文档契约 3/3；S2 全量 500 tests OK（skipped=2）；S4 最终全量 508 tests 中 2 项既有负载敏感计时测试首轮失败、隔离复跑 2/2 通过（`/tmp/test_full_m12_s4.log`、`/tmp/test_m12_s4_flaky.log`，未降阈值）。

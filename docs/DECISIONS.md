@@ -811,3 +811,10 @@
 - **背景**：M12 定位要求 Core-1 是 AI/人写热点的主路径；旧 `keel build/run` 会自动检测并按文件类型分流，但缺少“只允许 Core-1、失败就明确报诊断”的显式入口，用户也不知道哪条是主路径。
 - **决定**：新增 `keel core build FILE` 与 `keel core run FILE`（支持 `--out/--verbose` 与 M10 权限参数），执行前先跑 `core check`；有诊断则打印问题、退出 1、不运行也不写 `runs.jsonl`，非 Core-1 文件绝不静默回退到普通 Python 字节码加速。`keel status` 首屏先列 Core-1 四个入口（check/build/run/migrate），普通 Python `keel run/build/optimize` 标为“可选兼容”。README 顶部快速开始改为 Core-1 优先、普通 Python 作为兼容层；保留 `0.19.0`/`Core-1`/`keel core check/migrate`/`core1-native`/`普通 Python` 等既有文档契约关键字。
 - **验证**：`tests/test_m12_core_cli.py` 5/5；回归 `test_m9_core_cli.py`、`test_m9_release.py`（见 `/tmp/test_m12_s3_reg.log`）。
+
+
+## D080：M12-S4 收尾 —— 定位/作品集文档与总验收，确立“Core-1 是主路径、普通 Python 是可选兼容”
+
+- **背景**：用户要求 M12 四阶段完成后清晰推演项目适合做什么、怎么用、未来前景与明确优势；同时需要沉淀可长期复用的项目定位文档，防止后续开发回到“通用 Python 一键极致优化”的无穷特例路线。
+- **决定**：新增 `docs/PROJECT_POSITIONING.md` 作为项目定位/作品集主文档，明确核心定位为“AI 生成 Core-1 热代码 → Keel 静态检查/原生编译/三方差分/缓存与沙箱 → Python 做胶水和 I/O”；保留 M11 负面结论（D077/F067：jieba 1.01x、0.66µs 调用地板、2x 目标未达）与 M12 基准校正（D078）和入口决策（D079）；明确不承诺任意 Python 包翻译、不替换解释器、不以运行时 JIT 为主。README 增加定位摘要和文档链接；`docs/PLAN_M12.md` 标记四阶段完成。
+- **验证**：`tests/test_m12_positioning.py` 3/3（文档契约、真实数字/负面结论、README 链接）；S1–S4 定向测试全部通过；最终全量回归见 `/tmp/test_full_m12_s4.log`。不新增版本号/不改 PyPI 名（仍 `keel-rt` 0.19.0）。
