@@ -159,4 +159,5 @@ M3 验收结果（docs/PLAN.md，全部通过）：
 
 
 - [x] M11-S4c 闭包/max 生成器对象 IR 编译 calc、多 plan/缓存、dict 参数验证与参数突变差分、快速库派发、正式测试
-- [ ] M11-S4c 后续：对象内核短路径优化 + viterbi 对象堆 IR + 复跑 jieba ≥2x（门槛不变）
+- [x] M11-S4c 优化推进：常量 int 下标快速路径、数值对 fusion max、单库专用守卫派发（jieba 1.011x，calc 微基准 1.9141x，get_DAG 1.4041x；S4 门槛未达）
+- [ ] M11-S4d：编译/融合外层块循环调用链（`__cut_DAG`/`cut`/`lcut` 或等价融合内核），消除每块 Python↔C 边界，冲击 jieba ≥2x（门槛不变）

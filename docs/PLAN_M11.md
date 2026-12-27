@@ -205,3 +205,11 @@
 - `viterbi` 仍未实现（尚需 PEP709 listcomp max 重写、全局 dict 守卫、list of dict、`UNPACK_SEQUENCE`、列表拼接等）。
 
 **验证**：新增 `tests/test_m11_s4c_closure_ir.py` 3/3；受影响既有测试同步更新（`test_m6_trace` 改断言当前未支持 `PUSH_NULL`；`test_m11_s4_blockers` 承认 calc 不再报闭包阻塞）；定向 S4b/S3b/S4a/S4c 与 blocker/group 测试通过。全量回归首轮 488 tests 仍有 4 失败（2 项为能力升级后的旧断言已修；1 项 `test_m7 text_clean` 高负载下 1.80–1.99x 计时敏感；1 项 group_aggregation 已修），修复后复跑目标测试通过；`text_clean` 受机器负载影响按既有记录不降阈值。
+
+
+### M11-S4c 优化推进与 S4d 调整（2026-12-27，S4 仍未验收）
+
+- 已完成优化：常量 int 下标快速 helper（tuple/list/str 免 PyLong 装箱）、`max` 生成器数值对融合归约（不再每候选分配 float/int/tuple）、单库 plan 专用无循环守卫 wrapper 直连 ABI v3 `_call_obj`。
+- 实测：`get_DAG` 微基准 1.4041x、`calc` 1.9141x；真实 jieba 热运行 **1.011x**（0.195816→0.193653 s，99976/99976 内核命中、0 fallback、输出一致），textdistance **25.393x**；**S4 ≥2x 门槛未达、不验收**。
+- 强证据调整（D077）：ABI v3 ctypes 调用地板约 0.66 µs/次，99976 次叶调用过界成本约 0.066 s（占 plain 0.196 s 的 1/3）；短块 n≤3 时 C 内核已慢于 Python。仅靠叶函数 `get_DAG/calc/viterbi` 不可能达成整体 ≥2x。
+- **下一步 S4d（新）**：编译/融合外层调用链——在 `Tokenizer.__cut_DAG`/`cut`/`lcut` 等外层生成器/块循环中直接调用或内联已编译内核，消除每块 Python↔C 边界；需要支持外层热路径（生成器惰性语义或等价块循环融合内核）。先写红测与验收标准（输出/惰性一致、守卫回退、长/短块公平基准），门槛保持 jieba ≥2x、textdistance ≥10x 不降低。

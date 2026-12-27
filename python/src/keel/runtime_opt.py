@@ -395,7 +395,7 @@ def _prepare_fast_library_plan(fn, plan: dict):
             code = getattr(func_obj, "__code__", None)
             if code is None or code_fingerprint(code) != expected_attr.get("code_sha"):
                 return None
-            attr_codes.append((attr_name, code))
+            attr_codes.append((attr_name, code, raw))
 
     attr_checks = []
     attr_types = self_spec.get("attr_types")
@@ -458,12 +458,14 @@ def _prepare_fast_library_plan(fn, plan: dict):
     try:
         kernel = _get_bytecode_kernel(plan["kernel_path"])
         kernel_call = kernel.call
+        raw_call = getattr(kernel, "_call_obj", None)
     except Exception:
         return None
     return {
         "expected_cls": expected_cls,
         "fn_code": fn_code,
         "attr_codes": attr_codes,
+        "raw_call": raw_call,
         "attr_checks": attr_checks,
         "global_checks": global_checks,
         "globals": globals_,
@@ -471,6 +473,169 @@ def _prepare_fast_library_plan(fn, plan: dict):
         "nargs": int(plan["nargs"]),
         "kernel_call": kernel_call,
     }
+
+
+def _build_specialized_library_wrapper(fn, prep: dict, stats: dict, counts: list, reasons: dict):
+    """Build a no-loop, fixed-arity guard wrapper around the raw ctypes entry.
+
+    The generic wrapper walks metadata lists and goes through ``kernel.call``
+    on every invocation.  For short library blocks (jieba calls get_DAG/calc
+    once per few-character block) that Python dispatch floor is larger than
+    the work being accelerated.  This specialization bakes the guard checks
+    into straight-line code and calls the ABI entry directly.
+    """
+    raw_call = prep.get("raw_call")
+    if raw_call is None:
+        return None
+    nargs = prep["nargs"]
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return None
+    flags = code.co_flags
+    if flags & 0x04 or flags & 0x08:  # CO_VARARGS / CO_VARKEYWORDS
+        return None
+    if code.co_argcount != nargs or code.co_kwonlyargcount:
+        return None
+    if prep.get("helper_checks"):
+        return None
+    if nargs > 4:
+        return None
+    argnames = list(code.co_varnames[:nargs])
+    if not argnames or any(not name.isidentifier() or name.startswith("__keel") for name in argnames):
+        return None
+    expected_cls = prep["expected_cls"]
+    fn_code = prep["fn_code"]
+    attr_codes = prep["attr_codes"]
+    attr_checks = prep["attr_checks"]
+    global_checks = prep["global_checks"]
+    globals_ = prep["globals"]
+    sentinel = object()
+    missing = object()
+
+    lines = [
+        "def _build(" + ", ".join(
+            [
+                "_fn", "_cls", "_code", "_globals", "raw_call", "counts", "reasons",
+                "slow", "_sentinel", "_missing", "_attr_codes", "_attr_checks",
+                "_global_keys", "_global_targets", "_nargs",
+            ]
+        ) + "):",
+        "    def wrapper(" + ", ".join(argnames) + ", *, "
+        + ", ".join(
+            "__keel_" + name + "=" + v
+            for name, v in (
+                ("fn", "_fn"),
+                ("cls", "_cls"),
+                ("code", "_code"),
+                ("globals", "_globals"),
+                ("call", "raw_call"),
+                ("counts", "counts"),
+                ("reasons", "reasons"),
+                ("slow", "slow"),
+                ("miss", "_missing"),
+                ("attr_codes", "_attr_codes"),
+                ("attr_checks", "_attr_checks"),
+                ("gk", "_global_keys"),
+                ("gt", "_global_targets"),
+                ("nargs", "_nargs"),
+            )
+        ) + "):",
+        "        __keel_counts[0] += 1",
+        "        if type(" + argnames[0] + ") is not __keel_cls or __keel_fn.__code__ is not __keel_code:",
+        "            return __keel_slow(" + ", ".join(argnames) + ")",
+        "        try:",
+        "            __d = " + argnames[0] + ".__dict__",
+        "        except Exception:",
+        "            return __keel_slow(" + ", ".join(argnames) + ")",
+        "        if type(__d) is not dict:",
+        "            return __keel_slow(" + ", ".join(argnames) + ")",
+    ]
+    for attr_name, expected_code, expected_raw in attr_codes:
+        lines.append(
+            "        if " + repr(attr_name) + " in __d or getattr(__keel_cls, " + repr(attr_name) + ", __keel_miss) is not " + "__keel_attr_raw_" + attr_name + ":"
+        )
+        # expected_raw must be injected as default; add to signature defaults above
+        # Instead store in a module-level container passed as default tuple? add default below
+        lines.append("            return __keel_slow(" + ", ".join(argnames) + ")")
+    # We need expected_raw defaults; rebuild signature defaults with them
+    extra_defaults = [
+        ("__keel_attr_raw_" + attr_name, "_ar" + str(i))
+        for i, (attr_name, _c, _r) in enumerate(attr_codes)
+    ]
+    if extra_defaults:
+        # insert into signature line (line index 1)
+        sig = lines[1]
+        insert = ", " + ", ".join(name + "=" + v for name, v in extra_defaults)
+        lines[1] = sig[:-2] + insert + "):"
+    # bind _ar variables into _build signature
+    if extra_defaults:
+        build_sig = lines[0]
+        lines[0] = build_sig[:-2] + ", " + ", ".join(v for _n, v in extra_defaults) + "):"
+    for attr_name, expected_type, require_dict_attr in attr_checks:
+        tn = {dict: "dict", int: "int", float: "float"}.get(expected_type)
+        if tn is None:
+            return None
+        lines.append("        __v = __d.get(" + repr(attr_name) + ", __keel_miss)")
+        lines.append("        if __keel_miss is __v or type(__v) is not " + tn + ":")
+        lines.append("            return __keel_slow(" + ", ".join(argnames) + ")")
+    if global_checks:
+        # use parallel tuples to avoid dict? direct globals_ lookup checks
+        for i, (gname, _target) in enumerate(global_checks):
+            lines.append("        if __keel_globals.get(" + repr(gname) + ", __keel_miss) is not __keel_gt[" + str(i) + "]:")
+            lines.append("            return __keel_slow(" + ", ".join(argnames) + ")")
+    call_args = ", ".join(["__keel_nargs"] + argnames + ["None"] * (4 - nargs))
+    lines += [
+        "        __keel_counts[3] += 1",
+        "        try:",
+        "            result = __keel_call(" + call_args + ")",
+        "        except Exception as exc:",
+        "            __keel_counts[5] += 1",
+        "            __keel_counts[2] += 1",
+        "            __keel_counts[4] += 1",
+        "            reason = 'kernel error: ' + type(exc).__name__ + ': ' + str(exc)",
+        "            __keel_reasons[reason] = int(__keel_reasons.get(reason, 0)) + 1",
+        "            return __keel_slow(" + ", ".join(argnames) + ")",
+        "        __keel_counts[1] += 1",
+        "        return result",
+        "    return wrapper",
+    ]
+    ns = {}
+    try:
+        exec("\n".join(lines), {"__builtins__": __builtins__}, ns)
+    except Exception as exc:
+        return None
+    builder = ns["_build"]
+
+    def slow(*args):
+        ok, reason = _bytecode_guard(fn, args, plan)
+        counts[2] += 1
+        counts[4] += 1
+        reason = reason or "library guard failed"
+        reasons[reason] = int(reasons.get(reason, 0)) + 1
+        return fn(*args)
+
+    try:
+        wrapper = builder(
+            fn,
+            expected_cls,
+            fn_code,
+            globals_,
+            raw_call,
+            counts,
+            reasons,
+            slow,
+            sentinel,
+            missing,
+            tuple(attr_codes),
+            tuple(attr_checks),
+            tuple(name for name, _t in global_checks),
+            tuple(target for _n, target in global_checks),
+            nargs,
+            *[raw for _n, _c, raw in attr_codes],
+        )
+    except Exception as exc:
+        return None
+    return wrapper
 
 
 def _build_fast_library_wrapper(fn, plan: dict, stats: dict):
@@ -491,6 +656,10 @@ def _build_fast_library_wrapper(fn, plan: dict, stats: dict):
     reasons = {}
     _FAST_STAT_GROUPS.append((stats, counts, reasons))
     sentinel = object()
+    specialized = _build_specialized_library_wrapper(fn, prep, stats, counts, reasons)
+    if specialized is not None:
+        _copy_metadata(specialized, fn, getattr(fn, "__name__", "<library>"))
+        return specialized
 
     def wrapper(*args, **kwargs):
         counts[0] += 1
@@ -509,7 +678,7 @@ def _build_fast_library_wrapper(fn, plan: dict, stats: dict):
             reason = reason or "library guard failed"
             reasons[reason] = int(reasons.get(reason, 0)) + 1
             return fn(*args, **kwargs)
-        for attr_name, expected_code in attr_codes:
+        for attr_name, expected_code, _attr_raw in attr_codes:
             value = getattr(instance, attr_name, None)
             orig = value
             seen = set()

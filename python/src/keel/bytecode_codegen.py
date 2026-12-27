@@ -160,10 +160,174 @@ static int keel_obj_get_item(PyObject* c, PyObject* key, PyObject** out) {
     *out = r;
     return 1;
 }
+static int keel_obj_get_item_i(PyObject* c, int64_t idx, PyObject** out) {
+    if (c == NULL) return 0;
+    Py_ssize_t i = (Py_ssize_t)idx;
+    if (PyTuple_CheckExact(c)) {
+        Py_ssize_t n = PyTuple_GET_SIZE(c);
+        if (i < 0) i += n;
+        if (i < 0 || i >= n) return 0;
+        PyObject* item = PyTuple_GET_ITEM(c, i);
+        Py_INCREF(item);
+        *out = item;
+        return 1;
+    }
+    if (PyList_CheckExact(c)) {
+        Py_ssize_t n = PyList_GET_SIZE(c);
+        if (i < 0) i += n;
+        if (i < 0 || i >= n) return 0;
+        PyObject* item = PyList_GET_ITEM(c, i);
+        Py_INCREF(item);
+        *out = item;
+        return 1;
+    }
+    if (PyUnicode_CheckExact(c)) {
+        Py_ssize_t n = PyUnicode_GET_LENGTH(c);
+        if (i < 0) i += n;
+        if (i < 0 || i >= n) return 0;
+        PyObject* ch = PyUnicode_Substring(c, i, i + 1);
+        if (!ch) { PyErr_Clear(); return 0; }
+        *out = ch;
+        return 1;
+    }
+    PyObject* k = PyLong_FromLongLong((long long)idx);
+    if (!k) { PyErr_Clear(); return 0; }
+    PyObject* r = PyObject_GetItem(c, k);
+    Py_DECREF(k);
+    if (!r) { PyErr_Clear(); return 0; }
+    *out = r;
+    return 1;
+}
 static int keel_obj_set_item(PyObject* c, PyObject* key, PyObject* val) {
     if (c == NULL || key == NULL || val == NULL) return 0;
     if (PyObject_SetItem(c, key, val) < 0) { PyErr_Clear(); return 0; }
     return 1;
+}
+static int keel_obj_pair_gt(PyObject* a, PyObject* b, int* out) {
+    if (!PyTuple_CheckExact(a) || !PyTuple_CheckExact(b)) return 0;
+    if (PyTuple_GET_SIZE(a) != 2 || PyTuple_GET_SIZE(b) != 2) return 0;
+    PyObject* a0 = PyTuple_GET_ITEM(a, 0);
+    PyObject* b0 = PyTuple_GET_ITEM(b, 0);
+    if (PyFloat_CheckExact(a0) && PyFloat_CheckExact(b0)) {
+        double x = PyFloat_AS_DOUBLE(a0);
+        double y = PyFloat_AS_DOUBLE(b0);
+        if (x != y) { *out = x > y; return 1; }
+        PyObject* a1 = PyTuple_GET_ITEM(a, 1);
+        PyObject* b1 = PyTuple_GET_ITEM(b, 1);
+        if (PyLong_CheckExact(a1) && PyLong_CheckExact(b1)) {
+            int overflow = 0;
+            long long x1 = PyLong_AsLongLongAndOverflow(a1, &overflow);
+            if (overflow) { PyErr_Clear(); return 0; }
+            long long y1 = PyLong_AsLongLongAndOverflow(b1, &overflow);
+            if (overflow) { PyErr_Clear(); return 0; }
+            *out = x1 > y1;
+            return 1;
+        }
+        int r = PyObject_RichCompareBool(a1, b1, Py_GT);
+        if (r < 0) { PyErr_Clear(); return 0; }
+        *out = r;
+        return 1;
+    }
+    return 0;
+}
+static int keel_obj_max_update(PyObject** acc, PyObject* val);
+static int keel_obj_max_update_pair_fi(PyObject** acc, double a, int64_t b) {
+    if (acc == NULL) return 0;
+    if (*acc == NULL || *acc == Py_None) {
+        PyObject* t = PyTuple_New(2);
+        if (!t) { PyErr_Clear(); return 0; }
+        PyObject* o0 = PyFloat_FromDouble(a);
+        PyObject* o1 = PyLong_FromLongLong((long long)b);
+        if (!o0 || !o1) { Py_XDECREF(o0); Py_XDECREF(o1); Py_DECREF(t); PyErr_Clear(); return 0; }
+        PyTuple_SET_ITEM(t, 0, o0);
+        PyTuple_SET_ITEM(t, 1, o1);
+        Py_XDECREF(*acc);
+        *acc = t;
+        return 1;
+    }
+    if (PyTuple_CheckExact(*acc) && PyTuple_GET_SIZE(*acc) == 2) {
+        PyObject* a0 = PyTuple_GET_ITEM(*acc, 0);
+        PyObject* a1 = PyTuple_GET_ITEM(*acc, 1);
+        if (PyFloat_CheckExact(a0) && PyLong_CheckExact(a1)) {
+            double x = PyFloat_AS_DOUBLE(a0);
+            int overflow = 0;
+            long long y = PyLong_AsLongLongAndOverflow(a1, &overflow);
+            if (!overflow) {
+                if (a > x || (a == x && b > y)) {
+                    PyObject* t = PyTuple_New(2);
+                    if (!t) { PyErr_Clear(); return 0; }
+                    PyObject* o0 = PyFloat_FromDouble(a);
+                    PyObject* o1 = PyLong_FromLongLong((long long)b);
+                    if (!o0 || !o1) { Py_XDECREF(o0); Py_XDECREF(o1); Py_DECREF(t); PyErr_Clear(); return 0; }
+                    PyTuple_SET_ITEM(t, 0, o0);
+                    PyTuple_SET_ITEM(t, 1, o1);
+                    Py_XDECREF(*acc);
+                    *acc = t;
+                }
+                return 1;
+            }
+            PyErr_Clear();
+        }
+    }
+    PyObject* t = PyTuple_New(2);
+    if (!t) { PyErr_Clear(); return 0; }
+    PyObject* o0 = PyFloat_FromDouble(a);
+    PyObject* o1 = PyLong_FromLongLong((long long)b);
+    if (!o0 || !o1) { Py_XDECREF(o0); Py_XDECREF(o1); Py_DECREF(t); PyErr_Clear(); return 0; }
+    PyTuple_SET_ITEM(t, 0, o0);
+    PyTuple_SET_ITEM(t, 1, o1);
+    int ok = keel_obj_max_update(acc, t);
+    Py_DECREF(t);
+    return ok;
+}
+static int keel_obj_max_update_pair_ii(PyObject** acc, int64_t a, int64_t b) {
+    if (acc == NULL) return 0;
+    if (*acc == NULL || *acc == Py_None) {
+        PyObject* t = PyTuple_New(2);
+        if (!t) { PyErr_Clear(); return 0; }
+        PyObject* o0 = PyLong_FromLongLong((long long)a);
+        PyObject* o1 = PyLong_FromLongLong((long long)b);
+        if (!o0 || !o1) { Py_XDECREF(o0); Py_XDECREF(o1); Py_DECREF(t); PyErr_Clear(); return 0; }
+        PyTuple_SET_ITEM(t, 0, o0);
+        PyTuple_SET_ITEM(t, 1, o1);
+        Py_XDECREF(*acc);
+        *acc = t;
+        return 1;
+    }
+    if (PyTuple_CheckExact(*acc) && PyTuple_GET_SIZE(*acc) == 2) {
+        PyObject* a0 = PyTuple_GET_ITEM(*acc, 0);
+        PyObject* a1 = PyTuple_GET_ITEM(*acc, 1);
+        if (PyLong_CheckExact(a0) && PyLong_CheckExact(a1)) {
+            int ov1 = 0, ov2 = 0;
+            long long x = PyLong_AsLongLongAndOverflow(a0, &ov1);
+            long long y = PyLong_AsLongLongAndOverflow(a1, &ov2);
+            if (!ov1 && !ov2) {
+                if (a > x || (a == x && b > y)) {
+                    PyObject* t = PyTuple_New(2);
+                    if (!t) { PyErr_Clear(); return 0; }
+                    PyObject* o0 = PyLong_FromLongLong((long long)a);
+                    PyObject* o1 = PyLong_FromLongLong((long long)b);
+                    if (!o0 || !o1) { Py_XDECREF(o0); Py_XDECREF(o1); Py_DECREF(t); PyErr_Clear(); return 0; }
+                    PyTuple_SET_ITEM(t, 0, o0);
+                    PyTuple_SET_ITEM(t, 1, o1);
+                    Py_XDECREF(*acc);
+                    *acc = t;
+                }
+                return 1;
+            }
+            PyErr_Clear();
+        }
+    }
+    PyObject* t = PyTuple_New(2);
+    if (!t) { PyErr_Clear(); return 0; }
+    PyObject* o0 = PyLong_FromLongLong((long long)a);
+    PyObject* o1 = PyLong_FromLongLong((long long)b);
+    if (!o0 || !o1) { Py_XDECREF(o0); Py_XDECREF(o1); Py_DECREF(t); PyErr_Clear(); return 0; }
+    PyTuple_SET_ITEM(t, 0, o0);
+    PyTuple_SET_ITEM(t, 1, o1);
+    int ok = keel_obj_max_update(acc, t);
+    Py_DECREF(t);
+    return ok;
 }
 static int keel_obj_max_update(PyObject** acc, PyObject* val) {
     if (acc == NULL || val == NULL) return 0;
@@ -171,6 +335,15 @@ static int keel_obj_max_update(PyObject** acc, PyObject* val) {
         Py_INCREF(val);
         Py_XDECREF(*acc);
         *acc = val;
+        return 1;
+    }
+    int fast = 0;
+    if (keel_obj_pair_gt(val, *acc, &fast)) {
+        if (fast) {
+            Py_INCREF(val);
+            Py_XDECREF(*acc);
+            *acc = val;
+        }
         return 1;
     }
     int gt = PyObject_RichCompareBool(val, *acc, Py_GT);
@@ -4017,6 +4190,56 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
             "    }",
         ]
         return lines
+    if op == "obj_max_update_pair":
+        acc = _cname(instr["acc"])
+        at, bt = instr.get("a_type"), instr.get("b_type")
+        aconst = isinstance(instr.get("a"), dict) and "const" in instr["a"]
+        bconst = isinstance(instr.get("b"), dict) and "const" in instr["b"]
+        if at in ("int", "bool") and bt in ("int", "bool"):
+            av = str(int(instr["a"]["const"])) if aconst else f"(int64_t)({_expr(instr['a'])})"
+            bv = str(int(instr["b"]["const"])) if bconst else f"(int64_t)({_expr(instr['b'])})"
+            return [
+                "    {",
+                f"      if (!keel_obj_max_update_pair_ii(&{acc}, {av}, {bv})) KEEL_RET(1);",
+                "    }",
+            ]
+        if at in ("int", "bool") and bt == "float":
+            av = str(int(instr["a"]["const"])) if aconst else f"(int64_t)({_expr(instr['a'])})"
+            bv = repr(float(instr["b"]["const"])) if bconst else f"(double)({_expr(instr['b'])})"
+            return [
+                "    {",
+                "      PyObject* _o0 = PyLong_FromLongLong((long long)(" + av + "));",
+                "      PyObject* _o1 = PyFloat_FromDouble((double)(" + bv + "));",
+                "      if (!_o0 || !_o1) { Py_XDECREF(_o0); Py_XDECREF(_o1); PyErr_Clear(); KEEL_RET(1); }",
+                "      PyObject* _t = PyTuple_New(2);",
+                "      if (!_t) { Py_XDECREF(_o0); Py_XDECREF(_o1); PyErr_Clear(); KEEL_RET(1); }",
+                "      PyTuple_SET_ITEM(_t, 0, _o0); PyTuple_SET_ITEM(_t, 1, _o1);",
+                f"      int _ok = keel_obj_max_update(&{acc}, _t);",
+                "      Py_DECREF(_t);",
+                "      if (!_ok) KEEL_RET(1);",
+                "    }",
+            ]
+        if at == "float" and bt in ("int", "bool"):
+            av = repr(float(instr["a"]["const"])) if aconst else f"(double)({_expr(instr['a'])})"
+            bv = str(int(instr["b"]["const"])) if bconst else f"(int64_t)({_expr(instr['b'])})"
+            return [
+                "    {",
+                f"      if (!keel_obj_max_update_pair_fi(&{acc}, (double)({av}), (int64_t)({bv}))) KEEL_RET(1);",
+                "    }",
+            ]
+        return [
+            "    {",
+            "      PyObject* _o0 = NULL; PyObject* _o1 = NULL;",
+        ] + _box_lines(instr["a"], at, "_o0", vars_table) + _box_lines(instr["b"], bt, "_o1", vars_table) + [
+            "      PyObject* _t = PyTuple_New(2);",
+            "      if (!_t) { Py_XDECREF(_o0); Py_XDECREF(_o1); PyErr_Clear(); KEEL_RET(1); }",
+            "      PyObject* _m0 = _o0; PyObject* _m1 = _o1; _o0 = NULL; _o1 = NULL;",
+            "      PyTuple_SET_ITEM(_t, 0, _m0); PyTuple_SET_ITEM(_t, 1, _m1);",
+            f"      int _ok = keel_obj_max_update(&{acc}, _t);",
+            "      Py_DECREF(_t);",
+            "      if (!_ok) KEEL_RET(1);",
+            "    }",
+        ]
     if op == "obj_tuple_new":
         dst = _cname(instr["dst"])
         args = list(instr.get("args") or [])
@@ -4038,6 +4261,20 @@ def _gen_instr(instr: Mapping[str, Any], vars_table: Mapping[str, str]) -> list[
     if op == "obj_get_item":
         dst = _cname(instr["dst"])
         container = _cname(instr["container"])
+        key = instr.get("key")
+        if (
+            isinstance(key, dict)
+            and "const" in key
+            and isinstance(key.get("const"), int)
+            and not isinstance(key.get("const"), bool)
+            and instr.get("key_type") in ("int", None)
+        ):
+            kconst = int(key["const"])
+            return [
+                "    { PyObject* _r = NULL;",
+                f"      if (!keel_obj_get_item_i((PyObject*)({container}), {kconst}, &_r)) KEEL_RET(1);",
+                f"      Py_XDECREF({dst}); {dst} = _r; }}",
+            ]
         lines = ["    {"]
         lines += _box_lines(instr["key"], instr.get("key_type"), "_k", vars_table)
         lines += [

@@ -489,3 +489,10 @@
 ## 2026-12-27 S4c 阶段记录
 - 实现闭包/max genexpr 对象 IR 编译 jieba calc；多 plan build/cache + warm 快速库派发；dict 参数快照与参数突变差分。
 - 实测 jieba warm 0.217s vs plain 0.193s = 0.89x（输出一致，两 plan 命中、0 fallback）；textdistance 23.39x。S4 ≥2x 门槛未达，继续优化对象内核短路径与 viterbi。
+
+
+## 2026-12-27 S4c 优化推进
+- 对象内核：常量 int 下标快速取（tuple/list/str）；`max` 生成器 `(float,int)` 融合归约 `keel_obj_max_update_pair_fi/ii`；单库实时派发专用无循环守卫 wrapper 直调 `_call_obj`。
+- 实测（`/tmp/keel_m11_s4c6_result.json`）：jieba 热 **1.011x**（0.195816→0.193653 s，输出一致，99976/99976 内核、0 fallback/0 guard_failed），calc 微基准 1.9141x、get_DAG 1.4041x；textdistance **25.393x**。S4 ≥2x 未达，不降门槛。
+- 全量回归 491 tests：489 通过 + 2 skipped + 2 失败均为既有高负载计时敏感（m6_ai c-kernel 1.028x、m7 text_clean 1.808x）；隔离复跑均通过（`/tmp/test_flaky.log`），未改阈值。
+- 关键发现 F067/D077：ABI v3 ctypes 最小调用地板 ~0.66 µs/次，99976 次调用边界成本 ~0.066 s（plain 0.196 s 的 1/3）；短块 C 内核已慢于 Python，叶函数路线无法达成整体 2x → 下一步 S4d 编译/融合外层块循环调用链。

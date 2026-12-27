@@ -72,12 +72,12 @@ keel build path/to/script.py --out .keel-out --observe-lib textdistance
 keel run path/to/script.py --out .keel-out --observe-lib jieba --observe-lib /path/to/lib.py
 ```
 
-`--observe-lib MODULE_OR_FILE` 可重复、默认关闭；只在显式传入时包装目标模块/函数/类方法并记录 `library_observation` 与库函数字节码 trace。M11-S3b 起，对观测到且通过严格守卫的库类方法（如 `textdistance.Levenshtein._cycled`）`keel build` 可只读编译，之后热 `keel run` 会自动从缓存 plan 派生库观测目标并命中内核（无需重复传 `--observe-lib`）；S4b 起对象容器 IR 还支持局部 dict（构造/查找/成员测试/下标写入）、`s[a:b]` 字符串切片与 `self.FREQ` 实例 dict 缓存，可编译 `jieba.Tokenizer.get_DAG`（真实库 5 组差分一致，build 微基准约 1.36x，warm 49988/49988 命中内核、0 回退；库文件只读不改）；未覆盖的库代码（如 `calc`/`viterbi` 闭包、生成器表达式、`DELETE_SUBSCR`/字典合并）仍只报告原因。
+`--observe-lib MODULE_OR_FILE` 可重复、默认关闭；只在显式传入时包装目标模块/函数/类方法并记录 `library_observation` 与库函数字节码 trace。M11-S3b 起，对观测到且通过严格守卫的库类方法（如 `textdistance.Levenshtein._cycled`）`keel build` 可只读编译，之后热 `keel run` 会自动从缓存 plan 派生库观测目标并命中内核（无需重复传 `--observe-lib`）；S4b 起对象容器 IR 还支持局部 dict（构造/查找/成员测试/下标写入）、`s[a:b]` 字符串切片与 `self.FREQ` 实例 dict 缓存，可编译 `jieba.Tokenizer.get_DAG` 与 `calc`（S4c 闭包/`max` 生成器对象 IR；build 微基准约 1.40x/1.91x，warm 99976/99976 命中内核、0 回退；库文件只读不改）；未覆盖的库代码（如 `viterbi`、`DELETE_SUBSCR`/字典合并）仍只报告原因。
 
 ## 数值列表字节码 IR（M11-S3a）
 
 - 入口脚本局部数值列表（`BUILD_LIST`、重复/拼接、下标读写、`append`、`len`）、`min`/`int`、双参 `range` 可编译为 `intvec` 内核；Levenshtein DP 入口脚本实测内核 12.41x。
-- M11-S3b 已补齐库类方法 `self`/`self.test_func` 特化与 warm 自动派发：真实 `textdistance` 热 `keel run` 22.48x（`keel build --observe-lib textdistance` 后自动命中）；`jieba` 的 `Tokenizer.get_DAG` 在 S4b 已可编译，整库公平热运行 0.76x（≥2x 目标未达）。M11-S4a 起，库热点 advice 会给出结构化 `blockers`（闭包/生成器表达式、字典/成员测试/下标写入、字符串切片等分类）与可操作的 `before/after` 改写示例，`report.md` 渲染「阻塞分类」；S4c 继续闭包/生成器表达式与 `calc`/`viterbi` 对象 IR。
+- M11-S3b 已补齐库类方法 `self`/`self.test_func` 特化与 warm 自动派发：真实 `textdistance` 热 `keel run` 22.48x（`keel build --observe-lib textdistance` 后自动命中）；`jieba` 的 `Tokenizer.get_DAG`/`calc` 在 S4b/S4c 已可编译，整库公平热运行 1.01x（≥2x 目标未达；短块调用边界地板，S4d 转向外层调用链融合）。M11-S4a 起，库热点 advice 会给出结构化 `blockers`（闭包/生成器表达式、字典/成员测试/下标写入、字符串切片等分类）与可操作的 `before/after` 改写示例，`report.md` 渲染「阻塞分类」；S4c 继续闭包/生成器表达式与 `calc`/`viterbi` 对象 IR。
 
 ## 平台自诊断（M7-S8 `keel doctor`）
 

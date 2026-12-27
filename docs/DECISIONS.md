@@ -786,3 +786,14 @@
   - `textdistance`：plain 0.287780s / build 1.458625s / warm 0.012303s = **23.391x**，输出一致。
   - **S4 未验收**：jieba ≥2x 未达。进一步实测直接零守卫调用 `get_DAG+calc` 内核全工作负载仅 0.1894s→0.1752s（1.08x）；短块（n=1/2/3/5/8）calc 0.44x/0.68x/0.92x/1.09x/1.27x，get_DAG 0.29x/0.50x/0.73x/0.98x/1.07x，证明瓶颈在通用对象 C 内核固定调度/分配开销与短输入；`viterbi`（15.5%）尚未编译。
 - **验证**：新增 S4c 3/3；修复并定向通过 `test_m6_trace`、`test_m11_s4_blockers`、`test_m8_pipeline`；全量 488 tests 首轮 4 失败中 2 个旧断言已按新能力修正、1 个 group_aggregation 已修复，剩 `test_m7_strings.text_clean` 在机器高负载下 1.80–1.99x（既有计时敏感项，HEAD 同测亦接近，未降阈值）。后续需继续对象内核短路径优化与 `viterbi` 支持后再复跑同一基准，不宣称 S4 达标。
+
+
+## D077：M11-S4c 优化推进 —— 对象内核短路径/融合 max/专用派发；jieba 1.01x，并确认叶函数路线的调度地板（S4 仍未验收）
+
+- **背景/证据**：D076 后 jieba 公平热运行 0.89x，`calc`/`get_DAG` 已编译命中内核。继续优化对象内核与派发：① `keel_obj_get_item_i` 常量 int 下标直取 tuple/list/str（免 PyLong 装箱与通用 PyObject_GetItem）；② `max` 生成器对 `(float,int)` 对改用融合 `obj_max_update_(fi|ii)`，只在最优值变化时分配元组（此前每候选都装箱 PyFloat/PyLong/元组）；③ `runtime_opt` 对单库 plan 生成无循环、固定参数的专用 Python 守卫 wrapper，直接调用 ABI v3 `_call_obj`，绕开通用 wrapper 的 metadata 列表/集合与 `kernel.call(*args)`。
+- **实测（macOS arm64 / Python 3.13.15 / `/tmp/keel_real_venv`，1 预热 + 1 重复，JSON `/tmp/keel_m11_s4c6_result.json`）**：
+  - jieba build 缓存 `get_DAG` 微基准 1.4041x（5.792 µs→4.125 µs）、`calc` 1.9141x（21.375 µs→11.167 µs）；warm `keel run` 0.193653 s vs plain 0.195816 s = **1.011x**（输出一致；calls=kernel_calls=99976、fallback=0、guard_failed=0、kernel_errors=0）。较 D076 的 0.885x 提升约 +14%，但 S4 ≥2x 硬门槛仍未达。
+  - textdistance plain 0.327719 s / build 1.519216 s / warm 0.012906 s = **25.393x**，输出一致。
+- **关键第一性原理证据（为什么叶函数 ctypes 路线有上限）**：在真实 jieba 词表上按典型短块直接微基准：ABI v3 经 ctypes 的最小心跳（含 1 字输入）约 **0.66 µs/次**（`get_DAG` n=1/2/3/5：Python 0.22/0.45/0.75/1.38 µs vs 原生 ctypes 0.66/0.75/0.91/1.29 µs；`calc` n=3/5/6：1.13/1.71/2.03 µs vs 1.02/1.28/1.50 µs）。基准驱动每句被正则切成多个模板块，warm 统计 99976 次叶函数调用（两个预热+计时循环共 2×49988 块级调用）。即使 C 内核零耗时，仅 99976×0.66 µs=0.066 s 的 Python→C 过界地板，已占 plain 总时长 0.196 s 的三分之一；叶子内核只可能在长块上赢，短块上无法抵消边界成本，因此**仅优化 `get_DAG`/`calc`（甚至再加 `viterbi`）的叶函数编译不可能达到 jieba 整体 ≥2x**。
+- **计划调整（强证据驱动，门槛不降）**：S4 的 ≥2x 目标保留；把原 S4c 继续做叶内核微优化标记为阶段性结束，下一步改为 **S4d：外层调用链编译/融合**——在调用者（`Tokenizer.__cut_DAG`/`cut`/`lcut` 或等价的生成器/惰性迭代语义支持）内直接调用/内联已编译内核，消除每块一次的 Python↔C 边界；或对具备“块循环调用已编译纯函数”形状的外层函数生成融合内核。实现前需先写红测与验收标准（惰性/输出一致、守卫回退、长/短块公平基准）。
+- **过程说明**：本轮属于在既有 S4c 测试约束下继续优化（未新增独立红测文件；既有 S4c 断言中 `obj_max_update` 更新为允许更优的 `obj_max_update_pair`，未降低任何阈值/语义断言）。全量回归首轮 491 tests 中 489 通过 + 2 skipped，2 项失败均为既有负载敏感计时测试（`test_m6_ai` c-kernel 1.028x、`test_m7_strings.text_clean` 1.808x）；隔离复跑 2/2 通过，日志 `/tmp/test_full_s4c_opt.log`、`/tmp/test_flaky.log`。未改阈值。

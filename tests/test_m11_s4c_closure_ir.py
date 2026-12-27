@@ -119,7 +119,7 @@ class ClosureAndHeapIRTests(unittest.TestCase):
         ir = bytecode_passes.optimize_ir(ir)
         ops = {ins["op"] for block in ir.get("blocks", []) for ins in block.get("instrs", block.get("instructions", []))}
         self.assertIn("obj_iter_init", ops)
-        self.assertIn("obj_max_update", ops)
+        self.assertTrue({"obj_max_update", "obj_max_update_pair"} & ops, ops)
         self.assertIn("math_log", ops)
         out = self.tmp / "kernel"
         out.mkdir()

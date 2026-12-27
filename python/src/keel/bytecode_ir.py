@@ -843,8 +843,17 @@ def _rewrite_genexpr_max(
         serial = next_offset
         acc_name = f"__keel_max_acc_{serial}"
         x_name = f"__keel_max_x_{serial}"
+        x_obj_name = f"__keel_max_xobj_{serial}"
+        has_str_iterable = any(
+            it.opname == "LOAD_CONST" and isinstance(it.argval, str) for it in iterable
+        )
+        use_int_loop = not has_str_iterable
         extra_locals[acc_name] = "pobj"
-        extra_locals[x_name] = "pobj"
+        if use_int_loop:
+            extra_locals[x_obj_name] = "pobj"
+            extra_locals[x_name] = "int"
+        else:
+            extra_locals[x_name] = "pobj"
         header_off = fresh()
         done_off = fresh()
 
@@ -860,8 +869,20 @@ def _rewrite_genexpr_max(
         result.append(_SyntheticIns("KEEL_NULL", fresh(), argval=acc_name))
         result.append(_SyntheticIns("GET_ITER", fresh()))
         result.append(_SyntheticIns("FOR_ITER", header_off, argval=done_off))
-        result.append(_SyntheticIns("STORE_FAST", fresh(), argval=x_name))
-        for b in processed_body:
+        if use_int_loop:
+            result.append(_SyntheticIns("STORE_FAST", fresh(), argval=x_obj_name))
+            result.append(_SyntheticIns("LOAD_FAST", fresh(), argval=x_obj_name))
+            result.append(_SyntheticIns("KEEL_TO_INT", fresh()))
+            result.append(_SyntheticIns("STORE_FAST", fresh(), argval=x_name))
+        else:
+            result.append(_SyntheticIns("STORE_FAST", fresh(), argval=x_name))
+        pair_tail = (
+            bool(processed_body)
+            and processed_body[-1].opname == "BUILD_TUPLE"
+            and getattr(processed_body[-1], "arg", None) == 2
+        )
+        body_to_emit = processed_body[:-1] if pair_tail else processed_body
+        for b in body_to_emit:
             if b.opname == "LOAD_DEREF":
                 result.append(_SyntheticIns("LOAD_DEREF", fresh(), argval=free_map.get(b.argval, b.argval)))
             elif b.opname == "LOAD_FAST":
@@ -900,7 +921,10 @@ def _rewrite_genexpr_max(
                         argval=b.argval, argrepr=getattr(b, "argrepr", ""),
                     )
                 )
-        result.append(_SyntheticIns("KEEL_MAX_UPDATE", fresh(), argval=acc_name))
+        if pair_tail:
+            result.append(_SyntheticIns("KEEL_MAX_PAIR_UPDATE", fresh(), argval=acc_name))
+        else:
+            result.append(_SyntheticIns("KEEL_MAX_UPDATE", fresh(), argval=acc_name))
         result.append(_SyntheticIns("JUMP_BACKWARD", fresh(), argval=header_off))
         result.append(_SyntheticIns("END_FOR", done_off))
         result.append(_SyntheticIns("KEEL_MAX_RESULT", fresh(), argval=acc_name))
@@ -1528,6 +1552,20 @@ def build_ir(
                 instrs_out.append({"op": "obj_null_set", "dst": ins.argval, "type": "none"})
                 idx += 1
                 continue
+            if op == "KEEL_TO_INT":
+                src = pop(offset)
+                dst = new_temp("t", "int")
+                instrs_out.append(
+                    {
+                        "op": "obj_to_int",
+                        "dst": dst,
+                        "src": operand(src, offset),
+                        "type": "int",
+                    }
+                )
+                stack.append({"name": dst, "type": "int"})
+                idx += 1
+                continue
             if op == "KEEL_OBJ_OR":
                 src = pop(offset)
                 if src.get("type") in ("int", "float", "bool") and "name" in src:
@@ -1559,6 +1597,44 @@ def build_ir(
                         "type": "none",
                     }
                 )
+                idx += 1
+                continue
+            if op == "KEEL_MAX_PAIR_UPDATE":
+                second = pop(offset)
+                first = pop(offset)
+                t1, t2 = first.get("type"), second.get("type")
+                if t1 in ("int", "float", "bool") and t2 in ("int", "float", "bool"):
+                    instrs_out.append(
+                        {
+                            "op": "obj_max_update_pair",
+                            "acc": ins.argval,
+                            "a": operand(first, offset),
+                            "b": operand(second, offset),
+                            "a_type": t1,
+                            "b_type": t2,
+                            "type": "none",
+                        }
+                    )
+                else:
+                    tmp = new_temp("t", "pobj")
+                    instrs_out.append(
+                        {
+                            "op": "obj_tuple_new",
+                            "dst": tmp,
+                            "args": [operand(first, offset), operand(second, offset)],
+                            "arg_types": [t1, t2],
+                            "type": "pobj",
+                        }
+                    )
+                    instrs_out.append(
+                        {
+                            "op": "obj_max_update",
+                            "acc": ins.argval,
+                            "val": {"name": tmp},
+                            "val_type": "pobj",
+                            "type": "none",
+                        }
+                    )
                 idx += 1
                 continue
             if op == "KEEL_MAX_RESULT":

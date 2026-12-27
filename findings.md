@@ -736,3 +736,10 @@
 ## F066（2026-12-27，S4c）
 - jieba 公平热运行 0.89x：calc/get_DAG 均已编译并无 fallback，但短块（3–6 字）上 ABI v3 通用对象 helper 固定开销使单调用加速不足；零守卫直接调用两内核全负载也仅 ~1.08x。结论：仅靠叶函数 `get_DAG/calc` 无法达成 2x，需要优化对象内核固定开销（减少 box/unbox、tuple 分配、通用 helper 分支）并编译 `viterbi` 或更大外层热路径。
 - 修复 `code_fingerprint` 嵌套 code object 地址不稳定导致 warm 库方法指纹不匹配；dict 参数快照必须在 trace 调用前采集（route 原地突变）；验证必须比较参数突变。
+
+
+## F067（2026-12-27，S4c 优化推进）
+- 优化：`keel_obj_get_item_i` 常量 int 下标免装箱直取；`max` 生成器 `(float,int)` 对融合 `keel_obj_max_update_pair_fi/ii`，仅最优变化才分配元组；`runtime_opt` 为单库 plan 生成固定参数、无循环专用守卫 wrapper，直接调用 ABI v3 `_call_obj`（绕开通用 wrapper 的循环/集合/metadata 与 `kernel.call(*args)`）。
+- 实测：jieba 0.885x → **1.011x**（0.195816→0.193653 s，输出一致，99976/99976 内核、0 fallback），`calc` 微基准 1.6666x→**1.9141x**，`get_DAG` 1.4333x→1.4041x；textdistance **25.393x**。S4 ≥2x 仍未达。
+- 调度地板证据：真实词表短块微基准 ABI v3 最小 ctypes 调用 ~0.66 µs/次（n=1 get_DAG：Python 0.22 µs vs C 0.66 µs；n=5：1.38 vs 1.29 µs；calc n=6：2.03 vs 1.50 µs）。99976 次调用仅边界成本 ~0.066 s，占 plain 0.196 s 约 1/3；即使 C 内核零耗时也无法通过叶函数路线达成整体 2x。下一步必须编译/融合外层块循环调用链（S4d，D077）。
+- 过程：既有 S4c 测试断言 `obj_max_update` 更新为允许 `obj_max_update_pair`（能力更优、非阈值放宽）；全量 491 tests 首轮 2 项既有负载敏感计时测试失败（m6_ai c-kernel 1.028x、m7 text_clean 1.808x），隔离复跑 2/2 通过，未改阈值。

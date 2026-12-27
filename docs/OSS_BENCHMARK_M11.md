@@ -201,3 +201,16 @@ S2 不改变自动加速结果（仍 0 加速），只补齐“为什么没加�
 
 - jieba warm runtime：calls=99976、kernel_calls=99976、fallback_calls=0、guard_failed=0、kernel_errors=0。
 - 结论：S4 硬门槛 jieba ≥2x **未达到**（仍 0.89x），不降低阈值。短块对象 C 内核固定开销 + 未覆盖 `viterbi` 是主要差距；下一步优化对象内核热点路径并补齐 viterbi/外层热路径。
+
+
+### 第 12 节：S4c 优化推进（常量下标 / 融合 pair max / 专用守卫派发；2026-12-27）
+
+命令：`rm -rf /tmp/keel_m11_s4c6_run /tmp/keel_m11_s4c6_result.json && PYTHONPATH=python/src /tmp/keel_real_venv/bin/python bench/oss_m11/run_real_lib_bench.py --work-dir /tmp/keel_m11_s4c6_run --out /tmp/keel_m11_s4c6_result.json --repeats 1 --warmup 1`
+
+| 库 | plain 脚本 | keel build | keel run 热 | plain/keel | 输出一致 | 编译计划（微基准） |
+|---|---:|---:|---:|---:|---|---|
+| textdistance | 0.327719 s | 1.519216 s | 0.012906 s | **25.393x** | True | `_cycled` |
+| jieba | 0.195816 s | 0.577661 s | 0.193653 s | **1.011x** | True | `get_DAG` 1.4041x、`calc` 1.9141x |
+
+- jieba warm runtime：calls=99976、kernel_calls=99976、fallback_calls=0、guard_failed=0、kernel_errors=0；输出一致。
+- 结论：**S4 ≥2x 仍未达到**（1.011x，较 D076 的 0.885x 提升约 14%），不降低门槛。新增证据：ABI v3 ctypes 最小调用地板约 0.66 µs/次，99976 次叶调用仅过界成本约 0.066 s（plain 总时长约 0.196 s 的 1/3）；典型短块（n≤3）原生内核已慢于 Python。因此叶函数编译 `get_DAG/calc` 无法独立达成整体 ≥2x；下一步转 S4d：编译/融合外层调用链（`__cut_DAG`/`cut`/`lcut` 或等价块循环调用已编译纯函数），消除每块 Python↔C 边界（D077/F067）。
