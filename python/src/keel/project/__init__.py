@@ -21,6 +21,7 @@ from .errors import (
     ProjectTestError,
 )
 from .manifest import SCHEMA, KernelSpec, Project, discover_project
+from .runner import ProjectRunResult, ProjectTestResult, run_project, test_project
 
 __all__ = [
     "BUILD_SCHEMA",
@@ -37,9 +38,13 @@ __all__ = [
     "ProjectError",
     "ProjectNotFoundError",
     "ProjectRunError",
+    "ProjectRunResult",
     "ProjectTestError",
+    "ProjectTestResult",
     "SCHEMA",
     "build_project",
     "default_build_dir",
     "discover_project",
+    "run_project",
+    "test_project",
 ]

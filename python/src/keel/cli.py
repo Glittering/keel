@@ -171,6 +171,66 @@ def cmd_core_run(args: argparse.Namespace) -> int:
     return cmd_run(run_args)
 
 
+def _project_policy(args: argparse.Namespace):
+    from .policy import Policy
+
+    kwargs = {}
+    for attr in ("network", "workspace", "wall_ms", "cpu_ms", "mem_mb"):
+        value = getattr(args, attr, None)
+        if value is not None:
+            kwargs[attr] = value
+    if getattr(args, "long_running", False):
+        kwargs["long_running"] = True
+    return Policy(**kwargs)
+
+
+def _print_project_error(exc) -> int:
+    print(f"{exc.code}: {exc.message}", file=sys.stderr)
+    if getattr(exc, "hint", ""):
+        print(f"改法: {exc.hint}", file=sys.stderr)
+    return 2
+
+
+def cmd_project_run(args: argparse.Namespace) -> int:
+    from .project import ProjectError, run_project
+
+    try:
+        result = run_project(
+            args.dir or ".",
+            args=list(getattr(args, "args", []) or []),
+            policy=_project_policy(args),
+            kernel=getattr(args, "kernel", None),
+        )
+    except ProjectError as exc:
+        return _print_project_error(exc)
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+        sys.stdout.flush()
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+        sys.stderr.flush()
+    return int(result.exit_code)
+
+
+def cmd_project_test(args: argparse.Namespace) -> int:
+    from .project import ProjectError, test_project
+
+    try:
+        result = test_project(
+            args.dir or ".",
+            policy=_project_policy(args),
+        )
+    except ProjectError as exc:
+        return _print_project_error(exc)
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+        sys.stdout.flush()
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+        sys.stderr.flush()
+    return int(result.exit_code)
+
+
 def cmd_project_build(args: argparse.Namespace) -> int:
     from .project import ProjectError, build_project
 
@@ -947,6 +1007,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_project_build.add_argument("--clean", action="store_true", help="remove build dir and rebuild kernels from source")
     p_project_build.add_argument("--json", action="store_true", help="emit machine-readable JSON build manifest/error")
     p_project_build.set_defaults(func=cmd_project_build)
+
+    p_project_run = project_sub.add_parser(
+        "run", help="build then run the Host entry or pure Core-1 kernel inside the Batch sandbox"
+    )
+    p_project_run.add_argument("dir", nargs="?", default=".", help="project directory (default: .)")
+    p_project_run.add_argument("--kernel", default=None, help="pure Core-1 project: kernel name to execute")
+    p_project_run.add_argument("--network", choices=("deny", "allow"), default=None)
+    p_project_run.add_argument("--workspace", choices=("ro", "rw"), default=None)
+    p_project_run.add_argument("--wall-ms", type=int, default=None)
+    p_project_run.add_argument("--cpu-ms", type=int, default=None)
+    p_project_run.add_argument("--mem-mb", type=int, default=None)
+    p_project_run.add_argument("--long-running", action="store_true")
+    p_project_run.add_argument("args", nargs="*", help="arguments forwarded to the Host entry (use -- before them)")
+    p_project_run.set_defaults(func=cmd_project_run)
+
+    p_project_test = project_sub.add_parser(
+        "test", help="build kernels then run project tests inside the Batch sandbox"
+    )
+    p_project_test.add_argument("dir", nargs="?", default=".", help="project directory (default: .)")
+    p_project_test.add_argument("--network", choices=("deny", "allow"), default=None)
+    p_project_test.add_argument("--workspace", choices=("ro", "rw"), default=None)
+    p_project_test.add_argument("--wall-ms", type=int, default=None)
+    p_project_test.add_argument("--cpu-ms", type=int, default=None)
+    p_project_test.add_argument("--mem-mb", type=int, default=None)
+    p_project_test.add_argument("--long-running", action="store_true")
+    p_project_test.set_defaults(func=cmd_project_test)
 
     p_internal = sub.add_parser(
         "internal", help="AI / acceptance pipeline (manifest, evidence, agent)"

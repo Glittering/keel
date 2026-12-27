@@ -1,6 +1,6 @@
 # Keel M13 双层项目清单与发现契约（Phase 2 基线）
 
-> 状态：P2.1 设计冻结稿；对应实现任务 M13-P2.2 / P2.3。
+> 状态：Phase 2 实现与验收完成（P2.1 冻结契约，P2.2/P2.3 实现）；验收记录见 `docs/M13_PHASE2_RESULT.md`。
 > 范围：一个 Keel 项目同时管理 Host（Python 应用层）与 Core-1（原生计算内核层）；不改变 Core-1 语法，不替换旧 `keel run/build/optimize` 与 `keel core ...` 入口。
 
 ## 1. 为什么默认 `keel.json`

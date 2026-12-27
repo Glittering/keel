@@ -8,8 +8,8 @@
 ## 0. 当前状态与阶段门
 
 - [x] **M13-P0 代码审计与架构基线**（已完成，2026-12-27，仅新增 docs，不改生产代码）
-- [ ] **Phase 1：Host 与 Core-1 最小互操作**（下一阶段，待执行）
-- [ ] Phase 2：Keel 双层项目结构
+- [x] **Phase 1：Host 与 Core-1 最小互操作**（已完成，2026-12-27，`docs/M13_PHASE1_RESULT.md`）
+- [x] Phase 2：Keel 双层项目结构（已完成，2026-12-27，`docs/M13_PHASE2_RESULT.md`）
 - [ ] Phase 3：Host 应用开发能力（爬虫 / Web API / 混合计算）
 - [ ] Phase 4：Service Runtime 与能力授权
 - [ ] Phase 5：AI 项目构建与优化工作流
@@ -36,9 +36,9 @@
 | M13-P1.3 | 1 | Python Host 绑定 + 类型/长度/布局预检 + 错误映射 | 同上 | 待办 |
 | M13-P1.4 | 1 | 数组/错误/内存/并发/sanitizer/旧路径验收 | 同上 + 回归集 | 待办 |
 | M13-P1.5 | 1 | 固定 record 按值 ABI 与布局测试 | `tests/test_m13_core_abi.py` | 待办 |
-| M13-P2.1 | 2 | 项目清单格式/发现/结构红测 | `tests/test_m13_project.py` | 待办 |
-| M13-P2.2 | 2 | 构建图、内核声明解析、统一 `keel project build` | 同上 | 待办 |
-| M13-P2.3 | 2 | 统一 `keel project run/test` + 旧命令回归 | 同上 + 旧测试 | 待办 |
+| M13-P2.1 | 2 | 项目清单格式/发现/结构红测 | `tests/test_m13_project.py` | 已完成 |
+| M13-P2.2 | 2 | 构建图、内核声明解析、统一 `keel project build` | 同上 | 已完成 |
+| M13-P2.3 | 2 | 统一 `keel project run/test` + 旧命令回归 | 同上 + 旧测试 | 已完成 |
 | M13-P3.1 | 3 | 依赖声明/检查、显式权限 + 爬虫示例 | `examples/m13_crawler/`、`tests/test_m13_host_apps.py` | 待办 |
 | M13-P3.2 | 3 | 纯 Host Web API 示例与生命周期验收 | `examples/m13_web_api/`、同上 | 待办 |
 | M13-P3.3 | 3 | Host+Core-1 混合计算 API 示例与链路基准 | `examples/m13_mixed_analytics/`、同上 | 待办 |
