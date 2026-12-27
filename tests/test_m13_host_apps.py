@@ -7,10 +7,15 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -18,6 +23,7 @@ from tests.helpers import EXAMPLES, REPO, run_keel
 
 SCHEMA = "keel.project.v1"
 CRAWLER_EXAMPLE = EXAMPLES / "m13_crawler"
+WEB_API_EXAMPLE = EXAMPLES / "m13_web_api"
 
 
 def write_tree(root: Path, files: dict[str, str]) -> None:
@@ -393,6 +399,207 @@ class CrawlerExampleTests(unittest.TestCase):
         proc = run_keel(["project", "build", str(self.project)], env_extra=self.env, cwd=self.project, timeout=60)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("project.deps.missing", proc.stderr)
+
+
+class WebApiExampleTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="keel-m13-webapi-")
+        self.tmp = Path(self._tmp.name)
+        self.project = self.tmp / "webapi"
+        shutil.copytree(WEB_API_EXAMPLE, self.project)
+        shutil.rmtree(self.project / ".keel", ignore_errors=True)
+        self.env = {
+            **os.environ,
+            "KEEL_HOME": str(self.tmp / "home"),
+            "KEEL_CACHE_DIR": str(self.tmp / "cache"),
+            "KEEL_AOT_DIR": str(self.tmp / "aot"),
+            "KEEL_CC": "",
+            "CC": "",
+        }
+        self.procs: list[subprocess.Popen] = []
+
+    def tearDown(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        self._tmp.cleanup()
+
+    def _start_server(self, project: Path | None = None):
+        project = project or self.project
+        port_file = self.tmp / f"port-{len(self.procs)}.json"
+        proc = subprocess.Popen(
+            [sys.executable, str(project / "host" / "main.py"), "--port", "0", "--port-file", str(port_file)],
+            cwd=str(project),
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.procs.append(proc)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                self.fail(f"server exited early rc={proc.returncode}: stdout={out!r} stderr={err!r}")
+            if port_file.is_file():
+                try:
+                    info = json.loads(port_file.read_text(encoding="utf-8"))
+                    return proc, f"http://{info['host']}:{info['port']}"
+                except (OSError, ValueError, KeyError):
+                    pass
+            time.sleep(0.05)
+        self.fail("server did not publish port file in time")
+
+    def _request(self, base_url: str, method: str, path: str, payload=None, raw_body: bytes | None = None):
+        data = None
+        headers = {"Accept": "application/json"}
+        if raw_body is not None:
+            data = raw_body
+            headers["Content-Type"] = "application/json"
+        elif payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(base_url + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                body = response.read().decode("utf-8")
+                return response.status, dict(response.headers), json.loads(body)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8")
+            return exc.code, dict(exc.headers), json.loads(body)
+
+    def test_project_builds_and_tests_without_core1(self):
+        proj = api()
+        project = proj.discover_project(WEB_API_EXAMPLE)
+        self.assertIsNotNone(project.host_entry)
+        self.assertEqual(project.kernels, [])
+        built = proj.build_project(self.project, cc="/nonexistent-cc-should-not-run")
+        self.assertEqual(built.kernels, [])
+        tested = run_keel(["project", "test", str(self.project)], cwd=self.project, timeout=120)
+        self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+
+    def test_lifecycle_and_http_contract(self):
+        proc, base = self._start_server()
+
+        status, headers, body = self._request(base, "GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"status": "ok", "service": "m13-web-api"})
+        self.assertEqual(headers.get("Content-Type", "").split(";")[0], "application/json")
+
+        # Multiple sequential requests to same running server.
+        for _ in range(5):
+            self.assertEqual(self._request(base, "GET", "/health")[0], 200)
+
+        status, _, body = self._request(base, "GET", "/items")
+        self.assertEqual((status, body), (200, {"items": [], "count": 0}))
+
+        status, headers, created1 = self._request(base, "POST", "/items", {"name": "alpha", "value": 2.5})
+        self.assertEqual(status, 201)
+        self.assertEqual(created1["item"]["id"], 1)
+        self.assertEqual(created1["item"]["name"], "alpha")
+        self.assertEqual(created1["item"]["value"], 2.5)
+        self.assertEqual(headers.get("Location"), "/items/1")
+
+        status, _, created2 = self._request(base, "POST", "/items", {"name": "beta", "value": 3})
+        self.assertEqual(status, 201)
+        self.assertEqual(created2["item"]["id"], 2)
+
+        status, _, listed = self._request(base, "GET", "/items")
+        self.assertEqual(status, 200)
+        self.assertEqual(listed["count"], 2)
+        self.assertEqual([i["name"] for i in listed["items"]], ["alpha", "beta"])
+
+        status, _, one = self._request(base, "GET", "/items/1")
+        self.assertEqual((status, one["item"]["name"]), (200, "alpha"))
+        status, _, limited = self._request(base, "GET", "/items?limit=1")
+        self.assertEqual((status, limited["count"], limited["items"][0]["id"]), (200, 1, 1))
+
+        # Validation and error responses.
+        status, _, body = self._request(base, "POST", "/items", raw_body=b"{bad json")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "invalid_json")
+
+        cases = [
+            ({"name": "", "value": 1}, "validation_error", "name"),
+            ({"name": "x", "value": True}, "validation_error", "value"),
+            ({"name": "x", "value": "nan"}, "validation_error", "value"),
+            ({"name": "x"}, "validation_error", "value"),
+            ({"name": "x", "value": 1, "extra": 2}, "validation_error", "extra"),
+            ([1, 2], "validation_error", "body"),
+        ]
+        for payload, code, field in cases:
+            with self.subTest(payload=payload):
+                status, _, body = self._request(base, "POST", "/items", payload)
+                self.assertEqual(status, 400)
+                self.assertEqual(body["error"]["code"], code)
+                self.assertEqual(body["error"].get("details", {}).get("field"), field)
+
+        status, _, body = self._request(base, "GET", "/items/999")
+        self.assertEqual((status, body["error"]["code"]), (404, "not_found"))
+        status, _, body = self._request(base, "GET", "/nope")
+        self.assertEqual((status, body["error"]["code"]), (404, "not_found"))
+        status, headers, body = self._request(base, "DELETE", "/items/1")
+        self.assertEqual((status, body["error"]["code"]), (405, "method_not_allowed"))
+        self.assertIn("GET", headers.get("Allow", ""))
+        status, _, body = self._request(base, "GET", "/items?limit=abc")
+        self.assertEqual((status, body["error"]["code"]), (400, "invalid_parameter"))
+        status, _, body = self._request(base, "GET", "/items?limit=0")
+        self.assertEqual((status, body["error"]["code"]), (400, "invalid_parameter"))
+        status, _, body = self._request(base, "POST", "/items", raw_body=b"x" * (1024 * 1024 + 1))
+        self.assertEqual((status, body["error"]["code"]), (413, "payload_too_large"))
+
+        # Graceful SIGTERM shutdown is observable by external supervisor.
+        proc.terminate()
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, out + err)
+        self.assertNotIn("Traceback", err)
+        events = [json.loads(line) for line in out.splitlines() if line.strip().startswith("{")]
+        self.assertTrue(any(e.get("event") == "listening" for e in events), out)
+        self.assertTrue(any(e.get("event") == "stopped" for e in events), out)
+        with self.assertRaises((urllib.error.URLError, ConnectionError, TimeoutError)):
+            urllib.request.urlopen(base + "/health", timeout=1)
+
+    def test_port_conflict_reports_clear_error_without_traceback(self):
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        port = holder.getsockname()[1]
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(self.project / "host" / "main.py"), "--port", str(port)],
+                cwd=str(self.project),
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        finally:
+            holder.close()
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("webapi.bind_failed", proc.stderr)
+        self.assertIn("已被占用" if "已被占用" in proc.stderr else "bind", proc.stderr)
+        self.assertNotIn("Traceback (most recent call last)", proc.stderr)
+
+    def test_abrupt_crash_is_detectable_by_external_supervisor(self):
+        proc, base = self._start_server()
+        self.assertEqual(self._request(base, "GET", "/health")[0], 200)
+        proc.kill()
+        proc.wait(timeout=5)
+        self.assertIsNotNone(proc.poll())
+        self.assertNotEqual(proc.returncode, 0)
+        with self.assertRaises((urllib.error.URLError, ConnectionError, TimeoutError)):
+            urllib.request.urlopen(base + "/health", timeout=1)
 
 
 def _load_crawler_module(project: Path):
