@@ -632,6 +632,7 @@ int main(void) {
 
 class CoreAbiPerformanceTests(unittest.TestCase):
     def test_in_process_abi_faster_than_subprocess_text_for_large_array(self):
+        import resource
         import statistics
         import time
         from keel.corelang import compile_core, run_native
@@ -656,19 +657,25 @@ def main() -> int:
         # Warm both paths.
         self.assertEqual(run_native(artifact, input_text=input_text, timeout=30).value, 100000)
         self.assertEqual(lib.sum_ints(values), 100000)
+        # Compare CPU time consumed by each path so shared-runner scheduling
+        # pauses cannot flip the ordering of this short benchmark.
         subprocess_ms = []
         abi_ms = []
-        for _ in range(5):
-            t0 = time.perf_counter()
+        for _ in range(7):
+            child_before = resource.getrusage(resource.RUSAGE_CHILDREN)
             res = run_native(artifact, input_text=input_text, timeout=30)
-            subprocess_ms.append((time.perf_counter() - t0) * 1000.0)
+            child_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            child_cpu = (child_after.ru_utime - child_before.ru_utime) + (
+                child_after.ru_stime - child_before.ru_stime
+            )
+            subprocess_ms.append(child_cpu * 1000.0)
             self.assertEqual(res.value, 100000)
-            t0 = time.perf_counter()
+            t0 = time.process_time_ns()
             self.assertEqual(lib.sum_ints(values), 100000)
-            abi_ms.append((time.perf_counter() - t0) * 1000.0)
+            abi_ms.append((time.process_time_ns() - t0) / 1e6)
         sub_med = statistics.median(subprocess_ms)
         abi_med = statistics.median(abi_ms)
-        print(f"\n[M13-P1.4] 100k int array median: subprocess-text={sub_med:.3f}ms, in-process-ABI={abi_med:.3f}ms")
+        print(f"\n[M13-P1.4] 100k int array median CPU: subprocess-text={sub_med:.3f}ms, in-process-ABI={abi_med:.3f}ms")
         self.assertLess(abi_med, sub_med)
 
 

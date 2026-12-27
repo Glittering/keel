@@ -29,9 +29,11 @@ _VERIFY_TIMEOUT_S = 25.0
 
 
 def _timed_ms(callable_obj) -> float:
-    started = time.perf_counter_ns()
+    # Measure process CPU time so shared-host scheduling pauses do not inflate
+    # the native kernel vs Python baseline comparison.
+    started = time.process_time_ns()
     callable_obj()
-    return (time.perf_counter_ns() - started) / 1e6
+    return (time.process_time_ns() - started) / 1e6
 
 
 def _same_output(python_value, kernel_value) -> bool:
