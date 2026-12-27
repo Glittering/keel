@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import shutil
 import socket
@@ -24,6 +25,7 @@ from tests.helpers import EXAMPLES, REPO, run_keel
 SCHEMA = "keel.project.v1"
 CRAWLER_EXAMPLE = EXAMPLES / "m13_crawler"
 WEB_API_EXAMPLE = EXAMPLES / "m13_web_api"
+MIXED_ANALYTICS_EXAMPLE = EXAMPLES / "m13_mixed_analytics"
 
 
 def write_tree(root: Path, files: dict[str, str]) -> None:
@@ -600,6 +602,293 @@ class WebApiExampleTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         with self.assertRaises((urllib.error.URLError, ConnectionError, TimeoutError)):
             urllib.request.urlopen(base + "/health", timeout=1)
+
+
+class MixedAnalyticsExampleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="keel-m13-mixed-")
+        cls.tmp = Path(cls._tmp.name)
+        cls.project = cls.tmp / "mixed"
+        shutil.copytree(MIXED_ANALYTICS_EXAMPLE, cls.project)
+        shutil.rmtree(cls.project / ".keel", ignore_errors=True)
+        cls.base_env = {
+            **os.environ,
+            "KEEL_HOME": str(cls.tmp / "home"),
+            "KEEL_CACHE_DIR": str(cls.tmp / "cache"),
+            "KEEL_AOT_DIR": str(cls.tmp / "aot"),
+            "KEEL_CC": "",
+            "CC": "",
+        }
+        cls.base_env["PYTHONPATH"] = str(REPO / "python" / "src") + os.pathsep + cls.base_env.get("PYTHONPATH", "")
+        proj = api()
+        cls.discovered = proj.discover_project(cls.project)
+        cls.build = proj.build_project(cls.discovered)
+        cls.lib = proj.CoreLibrary.load(cls.build.kernels[0].manifest_path)
+        cls.analytics, cls.benchmark = _load_mixed_modules(cls.project)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.procs: list[subprocess.Popen] = []
+
+    def tearDown(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+    def _start_server(self):
+        port_file = self.tmp / f"mixed-port-{len(self.procs)}-{time.monotonic_ns()}.json"
+        env = dict(self.base_env)
+        env["KEEL_PROJECT_BUILD_DIR"] = str(self.build.build_dir)
+        proc = subprocess.Popen(
+            [sys.executable, str(self.project / "host" / "main.py"), "--port", "0", "--port-file", str(port_file)],
+            cwd=str(self.project),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.procs.append(proc)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                self.fail(f"mixed server exited early rc={proc.returncode}: stdout={out!r} stderr={err!r}")
+            if port_file.is_file():
+                try:
+                    info = json.loads(port_file.read_text(encoding="utf-8"))
+                    return proc, f"http://{info['host']}:{info['port']}"
+                except (OSError, ValueError, KeyError):
+                    pass
+            time.sleep(0.05)
+        self.fail("mixed server did not publish port file in time")
+
+    def _http(self, base_url: str, method: str, path: str, payload=None, raw_body: bytes | None = None):
+        data = None
+        headers = {"Accept": "application/json"}
+        if raw_body is not None:
+            data = raw_body
+            headers["Content-Type"] = "application/json"
+        elif payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(base_url + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, dict(response.headers), json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), json.loads(exc.read().decode("utf-8"))
+
+    @staticmethod
+    def _reference(values):
+        total = 0.0
+        sumsq = 0.0
+        vmin = float(values[0])
+        vmax = float(values[0])
+        for raw in values:
+            x = float(raw)
+            total += x
+            sumsq += x * x
+            if x < vmin:
+                vmin = x
+            if x > vmax:
+                vmax = x
+        n = len(values)
+        mean = total / n
+        variance = sumsq / n - mean * mean
+        return {
+            "count": n,
+            "total": total,
+            "mean": mean,
+            "variance": variance,
+            "min": vmin,
+            "max": vmax,
+        }
+
+    def test_project_builds_summarize_kernel_record_abi_and_example_tests_pass(self):
+        self.assertEqual(self.discovered.host_entry.name, "main.py")
+        self.assertEqual([(k.name, k.source.name) for k in self.discovered.kernels], [("summarize", "summarize.core")])
+        self.assertEqual(len(self.build.kernels), 1)
+        kernel = self.build.kernels[0]
+        manifest = json.loads(Path(kernel.manifest_path).read_text(encoding="utf-8"))
+        self.assertIn("summarize", manifest["functions"])
+        self.assertEqual(manifest["functions"]["summarize"]["return"]["shape"], "record")
+        records = {r["name"]: r for r in manifest.get("records", [])}
+        self.assertIn("Stats", records)
+        self.assertEqual(
+            [f["name"] for f in records["Stats"]["fields"]],
+            ["count", "total", "sumsq", "vmin", "vmax"],
+        )
+        self.assertIn("Stats", self.lib.records)
+        self.assertIsNotNone(self.lib.record_type("Stats"))
+
+        tested = run_keel(["project", "test", str(self.project)], env_extra=self.base_env, cwd=self.project, timeout=120)
+        self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
+        self.assertIn("KEEL_PROJECT_TEST_RESULT", tested.stdout)
+        self.assertIn("failures=0", tested.stdout)
+
+    def test_service_in_process_core1_and_python_match_reference_and_validation(self):
+        analytics = self.analytics
+        service = analytics.AnalyticsService(self.lib)
+        values = [1.0, -2.5, 4.0, 0.0, 9.5, -0.25]
+        ref = self._reference(values)
+
+        core = service.analyze({"values": values})
+        python_result = service.analyze({"values": values, "engine": "python"})
+        self.assertEqual(core["schema"], "keel.m13.mixed_analytics.v1")
+        self.assertEqual(core["engine"], "core1")
+        self.assertEqual(python_result["engine"], "python")
+        for key, expected in ref.items():
+            self.assertAlmostEqual(core[key], expected, places=12, msg=key)
+            self.assertAlmostEqual(python_result[key], expected, places=12, msg=key)
+        direct = analytics.pure_python_summarize(values)
+        for key, expected in ref.items():
+            self.assertAlmostEqual(direct[key], expected, places=12, msg=key)
+
+        # Integer elements are normalized to float and empty/negative-only inputs work.
+        ints = service.analyze({"values": [1, 2, 3]})
+        self.assertAlmostEqual(ints["mean"], 2.0, places=12)
+        self.assertEqual(ints["count"], 3)
+        negatives = service.analyze({"values": [-5.0, -1.0, -3.0]})
+        self.assertEqual((negatives["min"], negatives["max"]), (-5.0, -1.0))
+
+        bad_payloads = [
+            ([], "body"),
+            ({}, "values"),
+            ({"values": "not-a-list"}, "values"),
+            ({"values": []}, "values"),
+            ({"values": [1, True]}, "values"),
+            ({"values": [1, "2"]}, "values"),
+            ({"values": [1, float("nan")]}, "values"),
+            ({"values": [1], "engine": "rust"}, "engine"),
+            ({"values": [1], "extra": 1}, "extra"),
+        ]
+        for payload, field in bad_payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(analytics.AnalyticsRequestError) as ctx:
+                    service.analyze(payload)
+                self.assertEqual(ctx.exception.code, "validation_error")
+                self.assertEqual(ctx.exception.details["field"], field)
+
+        with self.assertRaises(analytics.AnalyticsRequestError) as ctx:
+            service.analyze({"values": [1.0] * (analytics.MAX_VALUES + 1)})
+        self.assertEqual(ctx.exception.code, "validation_error")
+        self.assertEqual(ctx.exception.details["field"], "values")
+
+    def test_http_end_to_end_mixed_chain_and_graceful_shutdown(self):
+        proc, base = self._start_server()
+        values = [round(math.sin(i * 0.017) * 100.0 + (i % 13) * 0.25, 6) for i in range(1200)]
+        ref = self._reference(values)
+
+        status, _, health = self._http(base, "GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(health["service"], "m13-mixed-analytics")
+        self.assertEqual(health["kernel"], "summarize")
+
+        for _ in range(3):
+            status, headers, result = self._http(base, "POST", "/analyze", {"values": values})
+            self.assertEqual(status, 200, result)
+            self.assertEqual(headers.get("Content-Type", "").split(";")[0], "application/json")
+            self.assertEqual(result["schema"], "keel.m13.mixed_analytics.v1")
+            self.assertEqual(result["engine"], "core1")
+            for key, expected in ref.items():
+                self.assertAlmostEqual(result[key], expected, places=9, msg=key)
+
+        status, _, py_result = self._http(base, "POST", "/analyze", {"values": values, "engine": "python"})
+        self.assertEqual(status, 200)
+        self.assertEqual(py_result["engine"], "python")
+        for key, expected in ref.items():
+            self.assertAlmostEqual(py_result[key], expected, places=9, msg=key)
+
+        # Error responses through the whole HTTP chain.
+        status, _, body = self._http(base, "POST", "/analyze", raw_body=b"{bad")
+        self.assertEqual((status, body["error"]["code"]), (400, "invalid_json"))
+        status, _, body = self._http(base, "POST", "/analyze", {"values": [1, False]})
+        self.assertEqual((status, body["error"]["code"]), (400, "validation_error"))
+        self.assertEqual(body["error"]["details"]["field"], "values")
+        status, _, body = self._http(base, "POST", "/analyze", {"values": [1], "engine": "nope"})
+        self.assertEqual((status, body["error"]["code"]), (400, "validation_error"))
+        self.assertEqual(body["error"]["details"]["field"], "engine")
+        status, _, body = self._http(base, "POST", "/analyze", raw_body=b'{"values":[NaN]}')
+        self.assertEqual((status, body["error"]["code"]), (400, "validation_error"))
+        status, _, body = self._http(base, "POST", "/nope", {"values": [1]})
+        self.assertEqual((status, body["error"]["code"]), (404, "not_found"))
+        status, headers, body = self._http(base, "GET", "/analyze")
+        self.assertEqual((status, body["error"]["code"]), (405, "method_not_allowed"))
+
+        proc.terminate()
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, out + err)
+        self.assertNotIn("Traceback", err)
+        events = [json.loads(line) for line in out.splitlines() if line.strip().startswith("{")]
+        self.assertTrue(any(e.get("event") == "listening" for e in events), out)
+        self.assertTrue(any(e.get("event") == "stopped" for e in events), out)
+        with self.assertRaises((urllib.error.URLError, ConnectionError, TimeoutError)):
+            urllib.request.urlopen(base + "/health", timeout=1)
+
+    def test_benchmark_cli_records_real_small_and_large_data_with_core1_gain(self):
+        env = dict(self.base_env)
+        env["KEEL_PROJECT_BUILD_DIR"] = str(self.build.build_dir)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.project / "host" / "benchmark.py"),
+                "--sizes", "16,200000",
+                "--repeats", "3",
+                "--warmup", "1",
+            ],
+            cwd=str(self.project),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["schema"], "keel.m13.mixed_bench.v1")
+        results = {item["values"]: item for item in report["results"]}
+        self.assertEqual(sorted(results), [16, 200000])
+        for size, item in results.items():
+            self.assertLessEqual(item["max_abs_diff"], 1e-9, f"size={size} diff={item['max_abs_diff']}")
+            self.assertGreater(item["compute"]["python_median_ms"], 0)
+            self.assertGreater(item["compute"]["core1_median_ms"], 0)
+            self.assertGreater(item["http"]["core1_median_ms"], 0)
+            self.assertGreater(item["http"]["python_median_ms"], 0)
+            self.assertGreater(item["service"]["core1_median_ms"], 0)
+        small = results[16]
+        large = results[200000]
+        self.assertGreater(large["compute"]["speedup"], 2.0, large)
+        self.assertLess(small["service"]["core1_median_ms"], 5.0, small)
+        self.assertLess(small["cross_layer"]["core1_overhead_ms"], 5.0, small)
+
+
+def _load_mixed_modules(project: Path):
+    host_dir = str(project / "host")
+    old_path = list(sys.path)
+    sys.path.insert(0, host_dir)
+    try:
+        for name in ("analytics", "benchmark", "api", "main"):
+            sys.modules.pop(name, None)
+        import analytics  # type: ignore
+        import benchmark  # type: ignore
+        sys.modules.pop("benchmark", None)
+        sys.modules.pop("analytics", None)
+        return analytics, benchmark
+    finally:
+        sys.path[:] = old_path
 
 
 def _load_crawler_module(project: Path):
