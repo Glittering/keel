@@ -11,7 +11,7 @@
 - [x] **Phase 1：Host 与 Core-1 最小互操作**（已完成，2026-12-27，`docs/M13_PHASE1_RESULT.md`）
 - [x] Phase 2：Keel 双层项目结构（已完成，2026-12-27，`docs/M13_PHASE2_RESULT.md`）
 - [x] Phase 3：Host 应用开发能力（爬虫 / Web API / 混合计算）
-- [ ] Phase 4：Service Runtime 与能力授权（P4.1、P4.2 已完成；P4.3 待办）
+- [x] Phase 4：Service Runtime 与能力授权（P4.1、P4.2、P4.3 已完成，出口门通过）
 - [ ] Phase 5：AI 项目构建与优化工作流
 - [ ] Phase 6：完整回归、性能评估与三大真实任务总验收
 
@@ -44,7 +44,7 @@
 | M13-P3.3 | 3 | Host+Core-1 混合计算 API 示例与链路基准 | `examples/m13_mixed_analytics/`、同上 | 已完成 |
 | M13-P4.1 | 4 | 独立 Service Runtime 生命周期管理 | `tests/test_m13_service.py`、`examples/` 服务 fixture | 已完成 |
 | M13-P4.2 | 4 | 能力授权模型 + macOS/Linux 隔离测试 | `tests/test_m13_capabilities.py` | 已完成（Linux 实机未测，见 Phase 4 文档） |
-| M13-P4.3 | 4 | Batch 回归、崩溃/重启/端口/长稳测试 | `tests/test_m13_service.py`、旧测试 | 待办 |
+| M13-P4.3 | 4 | Batch 回归、崩溃/重启/端口/长稳测试 | `tests/test_m13_service.py`、旧测试 | 已完成（Phase 4 出口门通过） |
 | M13-P5.1 | 5 | AI 工作流、项目模板、`skills/keel` 文档 | 文档检查测试、`examples/` 模板 | 待办 |
 | M13-P5.2 | 5 | AI 项目构建评测 harness 与真实指标 | `bench/m13_ai/`、`tests/test_m13_ai_workflow.py` | 待办 |
 | M13-P6.1 | 6 | 保留 A 类 Core-1 基准 + 新增 B/C 类基准报告 | `bench/` 报告、`tests/test_m13_bench.py` | 待办 |
@@ -170,7 +170,7 @@ my_project/
 - **做什么**：在 `policy.py`/`sandbox.py` 增加能力字段：文件系统读写路径白名单（区分读/写）、网络能力/目标范围、监听端口白名单、子进程能力、资源配额、依赖允许来源；Batch 默认最小权限，Service 显式申请并记录在项目/服务配置；macOS `sandbox-exec` 与 Linux `bwrap` 实现/适配；对平台无法内核级精确限制的项（如 macOS 端口白名单/细粒度网络目标）做运行时准入 + 实测证明并如实文档化，不宣称等价隔离。
 - **验收**：路径越权读/写拒绝、网络拒绝/允许、端口越权/冲突、子进程越权拒绝在真实测试中验证；Batch 默认策略回归；分别记录 macOS 与 Linux 实机测试结果（Linux 无 bwrap 环境明确标记未测/安装后测试，不伪造）；CI 增加对应作业（如可行）。
 
-### M13-P4.3 Batch 回归与长稳/崩溃测试（待办）
+### M13-P4.3 Batch 回归与长稳/崩溃测试（已完成）
 - **做什么**：补服务长稳（连续请求/定时运行）、重启循环、崩溃恢复、超时/内存限制、日志轮转、端口占用后的重启、孤儿进程清理；回归现有 Batch 权限/配额/`keel run` 所有测试与基准。
 - **验收**：Batch 原有行为与门槛不变；Service 长稳/崩溃场景通过；进程组清理无残留；测试有可复现命令/结果；Phase 4 出口门通过后再进 Phase 5。
 

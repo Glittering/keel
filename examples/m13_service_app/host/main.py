@@ -6,6 +6,7 @@ Endpoints:
   GET /echo?msg=...    -> echo back msg + pid
   GET /log?lines=N&size=M -> print N deterministic lines to stdout (for log tests)
   GET /crash           -> print marker then exit with status 9 (crash simulation)
+  GET /allocate?mb=N   -> allocate and hold N MiB resident memory (limit tests)
 
 Options:
   --port / KEEL_SERVICE_PORT (Service Runtime injects the allocated port)
@@ -29,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class _State:
     def __init__(self) -> None:
         self.pid = os.getpid()
+        self.memory_hold: list[bytearray] = []
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -75,6 +77,25 @@ def _make_handler(state: _State):
                 for index in range(lines):
                     print(f"LOG {index} " + ("x" * size), flush=True)
                 self._send_json(200, {"logged": lines})
+                return
+            if parsed.path == "/allocate":
+                try:
+                    mb = max(1, min(2048, int(query.get("mb", ["64"])[0])))
+                except ValueError:
+                    self._send_json(400, {"error": "bad_query"})
+                    return
+                size = mb * 1024 * 1024
+                try:
+                    buf = bytearray(size)
+                    for offset in range(0, size, 4096):
+                        buf[offset] = 1
+                    state.memory_hold.append(buf)
+                except MemoryError:
+                    self._send_json(500, {"error": "memory_error", "mb": mb})
+                    return
+                self._send_json(
+                    200, {"allocated_mb": mb, "held_mb": len(state.memory_hold) * mb, "pid": state.pid}
+                )
                 return
             if parsed.path == "/crash":
                 print("serviceapp.crashing", file=sys.stderr, flush=True)

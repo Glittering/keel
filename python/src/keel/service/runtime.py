@@ -169,6 +169,8 @@ def start_service(
     max_restarts: int = 0,
     log_max_bytes: int = 1_000_000,
     log_backups: int = 2,
+    wall_ms: int | None = None,
+    mem_mb: int | None = None,
     args: list[str] | None = None,
     wait_ready: bool = True,
     read_paths: list[str] | tuple[str, ...] = (),
@@ -257,6 +259,10 @@ def start_service(
         raise ServiceError("service.invalid_option", "log_backups 不能为负数")
     if int(graceful_timeout_ms) < 1 or int(start_timeout_ms) < 1:
         raise ServiceError("service.invalid_option", "超时时间必须为正整数毫秒")
+    if wall_ms is not None and int(wall_ms) <= 0:
+        raise ServiceError("service.invalid_option", "wall_ms 必须为正整数毫秒（或省略表示不限制）")
+    if mem_mb is not None and int(mem_mb) <= 0:
+        raise ServiceError("service.invalid_option", "mem_mb 必须为正整数（或省略表示不限制）")
 
     svc_dir = service_dir(root, svc_name)
     state_path = svc_dir / "state.json"
@@ -337,6 +343,8 @@ def start_service(
         "max_restarts": int(max_restarts),
         "log_max_bytes": int(log_max_bytes),
         "log_backups": int(log_backups),
+        "wall_ms": None if wall_ms is None else int(wall_ms),
+        "mem_mb": None if mem_mb is None else int(mem_mb),
         "created_at": utc_now_iso(),
     }
     spec_path = svc_dir / "spec.json"
@@ -428,10 +436,26 @@ def stop_service(
         current = get_state(root, name) or latest
         latest = current
         sup_alive = _pid_alive(current.get("supervisor_pid"))
+        child_alive = _pid_alive(current.get("pid"))
         if current.get("status") in ("stopped", "crashed") and not sup_alive:
             return current
-        if not sup_alive and not _pid_alive(current.get("pid")):
-            return current
+        if not sup_alive and not child_alive:
+            if current.get("status") in ("stopped", "crashed"):
+                return current
+            # Supervisor was killed without writing terminal state; no service
+            # process remains (watchdog already reaped it). Recover state cleanly.
+            recovered = dict(current)
+            recovered.update(
+                {
+                    "status": "stopped",
+                    "pid": None,
+                    "exit_code": -9,
+                    "stop_reason": "supervisor_lost",
+                    "updated_at": utc_now_iso(),
+                }
+            )
+            write_json_atomic(_state_path(root, name), recovered)
+            return recovered
         time.sleep(0.03)
 
     # Forced fallback: terminate child process group and supervisor.
@@ -502,6 +526,8 @@ def restart_service(project_root: str | Path, name: str | None = None) -> dict[s
         max_restarts=int(spec.get("max_restarts", 0)),
         log_max_bytes=int(spec.get("log_max_bytes", 1_000_000)),
         log_backups=int(spec.get("log_backups", 2)),
+        wall_ms=spec.get("wall_ms"),
+        mem_mb=spec.get("mem_mb"),
         args=list(spec.get("args", [])),
         read_paths=list(spec.get("read_paths", [])),
         write_paths=list(spec.get("write_paths", [])),

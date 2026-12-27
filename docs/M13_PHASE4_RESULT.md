@@ -65,3 +65,31 @@
   - 旧 9 模块回归（m10_permissions/m12_core_cli/m12_core1_array_boundary/m5_cli_surface/m9_core_cli/m9_core_data/m9_core_ir/m9_core_native/m9_core_types）：**79 tests OK**（37.108s，`/tmp/m13_p42_old_reg2.log`）。
   - `tests.test_policy_sandbox`：**12 tests OK**（`/tmp/m13_p42_policy_reg.log`）。
 - **CI 与后续**：现有 `.github/workflows/ci.yml` 的六矩阵（macOS/Ubuntu × Python 3.12/3.13/3.14）`python -m unittest discover -s tests` 已自动发现并运行 `tests.test_m13_capabilities`（macOS runner 执行真实 sandbox 测试；Linux runner 仅执行平台无关断言，macOS 真实分支会 Skip；Linux bwrap 实机能力测试尚未实现，故未新增独立作业以免伪造覆盖）；CI 实际运行结果待推送后由远端流水线验证。P4.3 继续做 Batch 全回归、长稳/崩溃/重启循环/内存限制/孤儿清理与 Phase 4 出口门。
+
+## P4.3 Batch 回归与长稳/崩溃测试（已完成）
+
+- **红测**：先提交 `tests/test_m13_service.py` 新增 6 项（提交 `9f93b3c test(m13-p4.3): 服务长稳、资源限制、端口恢复与孤儿清理红测`），在实现前运行：壁钟限制/内存限制因 CLI 无 `--wall-ms`/`--mem-mb` 失败、supervisor 被 SIGKILL 后子进程仍存活失败（`/tmp/m13_p43_red.log`）；连续请求、重启循环有界、端口占用恢复 3 项作为回归用例通过。端口恢复用例初版在关闭监听 socket 后立即重启，受 macOS 端口短暂不可绑定影响误报冲突，已改为等待端口可绑定后再重启（保留“占用时报 `service.port_conflict` + 释放后恢复”断言，不降低门槛），单测通过（`/tmp/m13_p43_red_port.log`）。
+- **实现内容**：
+  - `python/src/keel/cli.py` / `python/src/keel/service/runtime.py`：`service start` 新增可选资源限制 `--wall-ms`（壁钟超限停止）与 `--mem-mb`（RSS 超限停止），非法值（<=0）报 `service.invalid_option`；写入 `spec.json`/`state.json`（`wall_ms`、`mem_mb`、`peak_rss_mb`），`restart` 沿用。
+  - `python/src/keel/service/_supervisor.py`：循环中检查壁钟上限（SIGTERM 优雅停止，超时 SIGKILL）与内存上限（每 0.1s 用 `ps -o rss=` 采样当前服务进程 RSS，超过即 SIGKILL 进程组）；触发限制后记录 `status=stopped`、`stop_reason=limit_exceeded:wall|mem`、退出码并退出监督进程，不再自动重启；保留 `peak_rss_mb` 最近峰值记录。
+  - `python/src/keel/service/_watchdog.py`（新增）：父进程死亡看门狗。supervisor 创建 pipe，把读端 fd 传给独立 watchdog 进程并传入 Host 进程组 pid；正常/终态退出时 supervisor 写 `q` 关闭 pipe，watchdog 退出；supervisor 被 SIGKILL/异常崩溃导致 pipe EOF 时，watchdog 对 Host 进程组发 SIGKILL，避免孤儿服务残留。Host `pid` 语义不变（仍为状态文件内的服务进程 pid）。
+  - `python/src/keel/service/runtime.py`：`stop_service` 在 supervisor 与 Host 均不存在但状态仍非终态时恢复写入 `status=stopped`、`exit_code=-9`、`stop_reason=supervisor_lost`，避免 state 永久卡在 running。
+  - `examples/m13_service_app/host/main.py`：新增 `GET /allocate?mb=N` 测试端点（分配并触碰驻留 N MiB 并持有，用于内存限制真实测试）。
+- **覆盖场景与结果**：
+  - 连续请求稳定性：30 次 `/echo`（间隔 40ms）全部 200、pid 不变、健康检查正常、`restart_count=0`，stop 后进程退出。
+  - 重启循环有界：`on-failure --max-restarts 3` 且 Host 120ms 后 exit 7，state `crashed/exit_code=7/restart_count=3`，服务日志 `listening` 恰好 4 次（初次+3 重启），supervisor 退出无残留。
+  - 壁钟限制：`--wall-ms 500` 启动健康服务，超限后 `status=stopped`、`stop_reason=limit_exceeded:wall`，Host 与 supervisor 均退出；`--wall-ms 0 --mem-mb -1` 清晰报 `service.invalid_option` 无 traceback。
+  - 内存限制：`--mem-mb 96` 启动，调用 `/allocate?mb=160` 触发 `status=stopped`、`stop_reason=limit_exceeded:mem`，Host 与 supervisor 均退出。
+  - 端口占用后重启：显式端口启动→停止→外部监听占用端口→`restart` 返回 2 且 stderr 含 `service.port_conflict` 无 traceback、state 保持 `stopped`→释放端口后 `restart` 成功、同端口新 pid 健康。
+  - 孤儿清理：对 supervisor 发 SIGKILL，watchdog 在 4s 内杀掉 Host 进程组，Host 不存活；随后 `service stop` 返回 `status=stopped`、`stop_reason=supervisor_lost`。
+- **测试与回归证据**：
+  - `tests.test_m13_service`：**17 tests OK**（20.277s，`/tmp/m13_p43_service1.log`）。
+  - M13 全回归（core_abi/project/host_apps/service/capabilities）：**90 tests OK**（42.671s，`/tmp/m13_p43_m13_reg.log`）。
+  - 旧 9 模块回归：**79 tests OK**（38.114s，`/tmp/m13_p43_old_reg.log`）。
+  - Batch 权限/配额/隔离/run 回归 8 模块（policy_sandbox/quotas/isolation/kernel_guard/m10_permissions/run_basic/m5_cli_surface/m2_integration）：**60 tests OK**（24.460s，`/tmp/m13_p43_batch_reg.log`）。
+  - CI 基准门禁：`PYTHON=.venv/bin/python KEEL_BENCH_OUT=/tmp/m13_p43_bench.json bash bench/run_ci.sh` 通过（`/tmp/m13_p43_bench.log`）：5/5 编译覆盖率 100%，回退率 0%，几何平均 vs Python 25.29x、vs C 1.54x，冷启动中位数 152ms→热启动 49ms。
+  - 测试后进程检查：无残留 `keel.service._supervisor` / `keel.service._watchdog` / `m13_service_app` 进程。
+- **限制说明**：
+  - `--mem-mb` 是监督进程周期采样（约 0.1s）后 SIGKILL，不是内核 RLIMIT 硬限制，采样间隙内可能有短暂超调；`--wall-ms` 按当前 Host 进程实例从启动起的壁钟计算，重启后重新计时；触发任一限制直接终态 `stopped`，不触发 on-failure 自动重启。
+  - `_watchdog.py` 与 supervisor 同属控制面，运行在 Batch 沙箱之外；若 watchdog 自身被外部强杀则失去父死保护；暂未记录 watchdog pid 到 state。
+  - 长稳测试当前为本地约 1.2s/30 次连续请求级别的短时长验证，未做小时/天级浸泡测试；CI 远端真实流水线仍待推送后验证。Phase 4 出口门（P4.1+P4.2+P4.3 验收与回归/基准通过）已满足，可进入 Phase 5。

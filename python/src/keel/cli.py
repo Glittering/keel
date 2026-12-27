@@ -281,6 +281,8 @@ def cmd_service_start(args: argparse.Namespace) -> int:
             max_restarts=int(args.max_restarts),
             log_max_bytes=int(args.log_max_bytes),
             log_backups=int(args.log_backups),
+            wall_ms=getattr(args, "wall_ms", None),
+            mem_mb=getattr(args, "mem_mb", None),
             args=forwarded,
             read_paths=tuple(getattr(args, "allow_read", None) or ()),
             write_paths=tuple(getattr(args, "allow_write", None) or ()),
@@ -1272,6 +1274,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_service_start.add_argument("--max-restarts", type=int, default=0)
     p_service_start.add_argument("--log-max-bytes", type=int, default=1_000_000)
     p_service_start.add_argument("--log-backups", type=int, default=2)
+    p_service_start.add_argument("--wall-ms", type=int, default=None, help="stop service after wall time limit (optional)")
+    p_service_start.add_argument("--mem-mb", type=int, default=None, help="stop service when RSS exceeds MiB limit (optional)")
     _add_capability_args(p_service_start)
     p_service_start.add_argument(
         "--dependency-source",

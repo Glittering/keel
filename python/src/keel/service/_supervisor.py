@@ -116,10 +116,21 @@ class _Supervisor:
         )
         self.child: subprocess.Popen[bytes] | None = None
         self.child_threads: list[threading.Thread] = []
+        self._watchdog_proc: subprocess.Popen[bytes] | None = None
+        self._watchdog_fd: int | None = None
         self.port = int(self.spec["port"])
         self.restart_count = 0
         self.phase = "starting"
         self.started_at = utc_now_iso()
+        self.child_started_at = time.monotonic()
+        self.wall_ms: int | None = (
+            int(self.spec["wall_ms"]) if self.spec.get("wall_ms") is not None else None
+        )
+        self.mem_mb: int | None = (
+            int(self.spec["mem_mb"]) if self.spec.get("mem_mb") is not None else None
+        )
+        self.peak_rss_mb: float | None = None
+        self.next_mem_check = 0.0
         self.last_exit_code: int | None = None
         self.health: dict[str, Any] = {
             "ok": False,
@@ -167,6 +178,9 @@ class _Supervisor:
             "log_path": str(self.log_path),
             "log_max_bytes": int(self.spec.get("log_max_bytes", 1_000_000)),
             "log_backups": int(self.spec.get("log_backups", 2)),
+            "wall_ms": self.wall_ms,
+            "mem_mb": self.mem_mb,
+            "peak_rss_mb": self.peak_rss_mb,
             "healthcheck": self.health_spec,
             "health": dict(self.health),
             "capabilities": {
@@ -266,6 +280,9 @@ class _Supervisor:
         )
         self.child = proc
         self.child_threads = []
+        self.child_started_at = time.monotonic()
+        self.next_mem_check = 0.0
+        self.peak_rss_mb = None
         for stream, name in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
             if stream is None:
                 continue
@@ -277,6 +294,81 @@ class _Supervisor:
             )
             thread.start()
             self.child_threads.append(thread)
+        self._start_watchdog(proc.pid)
+
+    def _start_watchdog(self, child_pid: int) -> None:
+        self._retire_watchdog()
+        read_fd, write_fd = os.pipe()
+        try:
+            self._watchdog_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "keel.service._watchdog",
+                    str(child_pid),
+                    str(read_fd),
+                    str(os.getpid()),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(read_fd,),
+                close_fds=True,
+                start_new_session=True,
+                env=os.environ.copy(),
+            )
+            self._watchdog_fd = write_fd
+        except Exception:
+            self._watchdog_proc = None
+            self._watchdog_fd = None
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
+        finally:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+
+    def _retire_watchdog(self) -> None:
+        fd = self._watchdog_fd
+        self._watchdog_fd = None
+        if fd is not None:
+            try:
+                os.write(fd, b"q")
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        proc = self._watchdog_proc
+        self._watchdog_proc = None
+        if proc is not None:
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _process_rss_mb(pid: int) -> float | None:
+        try:
+            out = subprocess.check_output(
+                ["ps", "-o", "rss=", "-p", str(pid)],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.0,
+            )
+            parts = out.strip().split()
+            if not parts:
+                return None
+            return float(parts[0]) / 1024.0
+        except Exception:
+            return None
 
     def _join_log_threads(self) -> None:
         for thread in self.child_threads:
@@ -297,26 +389,46 @@ class _Supervisor:
             except Exception:
                 pass
 
-    def _terminate_child(self) -> int | None:
+    def _terminate_child(self, *, force: bool = False) -> int | None:
         child = self.child
         if child is None:
             return self.last_exit_code
         if child.poll() is None:
-            self._signal_child_group(signal.SIGTERM)
-            deadline = time.monotonic() + int(self.spec.get("graceful_timeout_ms", 3000)) / 1000.0
-            while child.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.03)
-            if child.poll() is None:
+            if force:
                 self._signal_child_group(signal.SIGKILL)
                 try:
                     child.wait(timeout=3.0)
                 except Exception:
                     pass
+            else:
+                self._signal_child_group(signal.SIGTERM)
+                deadline = time.monotonic() + int(self.spec.get("graceful_timeout_ms", 3000)) / 1000.0
+                while child.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.03)
+                if child.poll() is None:
+                    self._signal_child_group(signal.SIGKILL)
+                    try:
+                        child.wait(timeout=3.0)
+                    except Exception:
+                        pass
         # Best-effort cleanup of any remaining descendants in the child group.
         self._signal_child_group(signal.SIGKILL)
         rc = child.returncode
         self._join_log_threads()
         return rc
+
+    def _finish_limit_exceeded(self, kind: str, *, force: bool) -> int:
+        rc = self._terminate_child(force=force)
+        self.child = None
+        self.last_exit_code = rc
+        self._retire_watchdog()
+        self._write_state(
+            status="stopped",
+            pid=None,
+            exit_code=rc,
+            stop_reason=f"limit_exceeded:{kind}",
+        )
+        return 0
 
     def run(self) -> int:
         self._install_signals()
@@ -349,6 +461,7 @@ class _Supervisor:
                     rc = self._terminate_child()
                     self.last_exit_code = rc
                     self.child = None
+                    self._retire_watchdog()
                     self._write_state(
                         status="stopped",
                         pid=None,
@@ -365,6 +478,7 @@ class _Supervisor:
                     self.last_exit_code = rc
                     self._join_log_threads()
                     self.child = None
+                    self._retire_watchdog()
                     # Unexpected exit: perform bounded on-failure restart or record crash.
                     if (
                         self.spec.get("restart_policy", "never") == "on-failure"
@@ -413,6 +527,16 @@ class _Supervisor:
                     return 0
 
                 now = time.monotonic()
+                if self.wall_ms is not None and (now - self.child_started_at) * 1000.0 > self.wall_ms:
+                    return self._finish_limit_exceeded("wall", force=False)
+                if self.mem_mb is not None and now >= self.next_mem_check:
+                    self.next_mem_check = now + 0.1
+                    rss_mb = self._process_rss_mb(child.pid)
+                    if rss_mb is not None:
+                        if self.peak_rss_mb is None or rss_mb > self.peak_rss_mb:
+                            self.peak_rss_mb = round(rss_mb, 2)
+                        if rss_mb > float(self.mem_mb):
+                            return self._finish_limit_exceeded("mem", force=True)
                 if self.health_spec is not None and now >= next_health:
                     result = probe_health(self.health_spec, timeout_ms=min(800, int(self.spec.get("health_interval_ms", 300)) * 2))
                     self.health = {
@@ -445,6 +569,7 @@ class _Supervisor:
             )
             return 1
         finally:
+            self._retire_watchdog()
             self.log_writer.close()
         return 0
 
