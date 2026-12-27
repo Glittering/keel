@@ -50,7 +50,7 @@ my_project/
 |---|---|---|
 | `schema` | 是 | 必须等于 `keel.project.v1` |
 | `name` | 否 | 非空字符串；缺省为项目根目录名 |
-| `host` | 否 | 对象，仅允许 `entry`；`entry` 为项目内相对路径、存在的 `.py` 文件 |
+| `host` | 否 | 对象，仅允许 `entry` 与可选 `dependencies`；`entry` 为项目内相对路径、存在的 `.py` 文件；`dependencies` 为项目内相对路径、存在的依赖声明文本文件 |
 | `kernels` | 否 | 数组；每项 `{name, source}`；`name` 为合法标识符且唯一，`source` 为项目内相对路径、存在的 `.core` 或 `.py` 文件 |
 | `kernels` 省略 | 否 | 自动发现 `kernels/` 下 `.core`/`.py` 文件（按文件名排序，文件 stem 为内核名；忽略 `_` 开头文件与隐藏文件）；`.core`/`.py` 同名冲突报错 |
 | `tests` | 否 | 非空相对路径列表，每项必须存在（文件或目录）且在项目内；缺省时若 `tests/` 目录存在则使用 `["tests"]`，否则 `[]` |
@@ -75,15 +75,26 @@ my_project/
 | `project.manifest.schema` | 校验 | schema 缺失或不匹配 |
 | `project.manifest.field` | 校验 | 未知字段、字段缺失、类型/标识符非法 |
 | `project.manifest.path` | 校验 | 路径非法/逃逸项目根 |
-| `project.manifest.path_missing` | 校验 | 声明的 Host 入口、内核源码或测试路径不存在 |
+| `project.manifest.path_missing` | 校验 | 声明的 Host 入口、依赖声明文件、内核源码或测试路径不存在 |
 | `project.manifest.kernel_extension` | 校验 | 内核源码不是 `.core`/`.py` |
 | `project.manifest.duplicate_kernel` | 校验 | 内核名重复（含自动发现同名冲突） |
 | `project.manifest.empty` | 校验 | 既没有 Host 入口也没有内核 |
+| `project.deps.missing` | 依赖 | Host 依赖声明中的包在当前 Python 环境未安装（不自动联网安装，附手动 `pip install` 命令） |
+| `project.deps.version` | 依赖 | 当前环境已安装依赖版本不满足声明约束 |
+| `project.deps.unsupported` | 依赖 | 依赖声明包含不安全/不支持的形式（git+/URL/本地路径/`-e`/非法语法） |
 | `project.build.compile_failed` | 构建 | 内核 Core-1 检查/编译失败（带内核名/源文件/原因/改法） |
 | `project.build.abi_mismatch` | 构建 | 内核没有可导出的 ABI v1 纯函数（类型不在标量/一维数组/固定 record 范围或全是副作用函数） |
 | `project.build.invalid_artifact` | 构建 | 生成产物缺失/哈希不符/Host 绑定加载校验失败 |
 | `project.run.failed` | 运行 | Host/内核执行失败（退出码、被沙箱拒绝等） |
 | `project.test.failed` | 测试 | 项目测试存在失败 |
+
+### 4.1 Host 依赖声明与检查（P3.1）
+
+- 清单 `host.dependencies` 指向项目内 UTF-8 文本文件（示例 `host/dependencies.txt`）；每行一个包名与可选版本比较符（`==`、`!=`、`>=`、`<=`、`>`、`<`，可逗号组合），`#` 起为注释，空行忽略；
+- 依赖检查只读取**当前 Python 环境**（`importlib.metadata`），不联网、不自动安装、不修改环境；`build_project`（含 `keel project build/run/test`）在构建任何内核前调用 `check_project_dependencies`，缺失/版本不满足即按稳定错误码失败，并给出手动 `pip install` 命令与改法；
+- 依赖白名单基础（安全声明面）：仅允许 `包名[可选 extras]` + 简单版本比较符；明确拒绝 `git+`、`http(s)://`、本地路径、`-e`、`-r`、任意 pip 选项及无法解析的行，防止项目清单隐式引入任意安装源/代码执行；仅标准库项目可声明空文件或只写注释；
+- API：`check_project_dependencies(project) -> report`（失败抛错，成功返回 `mode/file/declared/missing/version_mismatches`）、`inspect_project_dependencies(project) -> report`（只检查不抛错）、`parse_requirements_file(path)`；错误类 `ProjectDependencyError(ProjectError)` 已从 `keel.project` 导出；
+- 版本比较采用数字分段比较（忽略预发布后缀，仅支撑项目声明的常见约束）。
 
 ## 5. 构建契约（P2.2）
 

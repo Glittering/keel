@@ -39,7 +39,7 @@
 | M13-P2.1 | 2 | 项目清单格式/发现/结构红测 | `tests/test_m13_project.py` | 已完成 |
 | M13-P2.2 | 2 | 构建图、内核声明解析、统一 `keel project build` | 同上 | 已完成 |
 | M13-P2.3 | 2 | 统一 `keel project run/test` + 旧命令回归 | 同上 + 旧测试 | 已完成 |
-| M13-P3.1 | 3 | 依赖声明/检查、显式权限 + 爬虫示例 | `examples/m13_crawler/`、`tests/test_m13_host_apps.py` | 待办 |
+| M13-P3.1 | 3 | 依赖声明/检查、显式权限 + 爬虫示例 | `examples/m13_crawler/`、`tests/test_m13_host_apps.py` | 已完成 |
 | M13-P3.2 | 3 | 纯 Host Web API 示例与生命周期验收 | `examples/m13_web_api/`、同上 | 待办 |
 | M13-P3.3 | 3 | Host+Core-1 混合计算 API 示例与链路基准 | `examples/m13_mixed_analytics/`、同上 | 待办 |
 | M13-P4.1 | 4 | 独立 Service Runtime 生命周期管理 | `tests/test_m13_service.py`、`examples/` 服务 fixture | 待办 |
@@ -136,7 +136,7 @@ my_project/
 **Phase 目标**：证明 Keel 可以构建普通完整软件应用，不重新发明生态；先保证完整应用正确运行，再优化适合的计算部分。所有示例项目必须真实运行测试，不能只检查生成代码。
 **场景约束**：不修改 Core-1 语法来实现这些功能；所有网络/写入使用显式权限声明；优先用 Python 标准库（`urllib.request`、`html.parser`、`http.server`、`json`、`sqlite3` 等）降低外部依赖；需要第三方库时走项目依赖声明/检查。
 
-### M13-P3.1 Host 依赖/权限与爬虫示例（待办）
+### M13-P3.1 Host 依赖/权限与爬虫示例（已完成）
 - **做什么**：
   - 增加最小项目依赖声明/检查（例如 `host/requirements.txt` 或清单字段）：构建/运行时检查缺失依赖并给明确错误；提供受控安装入口或明确声明使用当前环境（设计以安全/I/O 范围最小为准；不得静默联网安装）；记录依赖白名单基础。
   - 新增 `examples/m13_crawler/` 完整爬虫：HTTP 请求、URL 处理、HTML 解析、内容提取、JSON 输出、超时、错误重试、请求速率限制、结果持久化；测试使用本地确定性 HTTP fixture（必要时真实抓取作为人工/可选 smoke，不依赖公网稳定性）；网络/写入权限由 Keel 显式管理。

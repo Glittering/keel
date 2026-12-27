@@ -12,6 +12,7 @@ from typing import Any
 
 from ..corelang import CoreCompileError, NativeCompileError, compile_core_library, compile_library_cached
 from ..host.core_abi import CoreAbiError, CoreLibrary
+from .dependencies import check_project_dependencies
 from .errors import ProjectBuildError
 from .manifest import Project, discover_project
 
@@ -219,6 +220,7 @@ def build_project(
     """Build all declared Core-1 kernels and write a unified project build manifest."""
 
     project = path_or_project if isinstance(path_or_project, Project) else discover_project(path_or_project)
+    check_project_dependencies(project)
     build_dir = Path(out_dir).expanduser().resolve() if out_dir is not None else default_build_dir(project)
     if clean and build_dir.exists():
         shutil.rmtree(build_dir)

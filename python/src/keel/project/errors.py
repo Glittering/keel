@@ -42,6 +42,10 @@ class KernelDiscoveryError(ManifestError):
     """Kernel discovery/declaration failure."""
 
 
+class ProjectDependencyError(ProjectError):
+    """Host dependency declaration/checking failure (no auto-install)."""
+
+
 class ProjectBuildError(ProjectError):
     """Project kernel compilation or artifact validation failure."""
 
@@ -56,6 +60,7 @@ class ProjectTestError(ProjectError):
 
 __all__ = [
     "KernelDiscoveryError",
+    "ProjectDependencyError",
     "ManifestError",
     "ProjectBuildError",
     "ProjectError",

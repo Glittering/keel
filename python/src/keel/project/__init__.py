@@ -11,10 +11,16 @@ from .builder import (
     build_project,
     default_build_dir,
 )
+from .dependencies import (
+    check_project_dependencies,
+    inspect_project_dependencies,
+    parse_requirements_file,
+)
 from .errors import (
     KernelDiscoveryError,
     ManifestError,
     ProjectBuildError,
+    ProjectDependencyError,
     ProjectError,
     ProjectNotFoundError,
     ProjectRunError,
@@ -35,6 +41,7 @@ __all__ = [
     "Project",
     "ProjectBuildError",
     "ProjectBuildResult",
+    "ProjectDependencyError",
     "ProjectError",
     "ProjectNotFoundError",
     "ProjectRunError",
@@ -43,8 +50,11 @@ __all__ = [
     "ProjectTestResult",
     "SCHEMA",
     "build_project",
+    "check_project_dependencies",
     "default_build_dir",
     "discover_project",
+    "inspect_project_dependencies",
+    "parse_requirements_file",
     "run_project",
     "test_project",
 ]

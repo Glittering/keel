@@ -1,0 +1,2 @@
+# m13_crawler 只使用 Python 标准库（urllib.request / html.parser / json），无需第三方依赖。
+# Keel 只检查“当前 Python 环境”，不会自动联网安装；如需第三方包，请一行写一个包名及可选版本约束。

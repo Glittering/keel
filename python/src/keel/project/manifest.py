@@ -28,6 +28,7 @@ class Project:
     manifest_format: str
     name: str
     host_entry: Path | None
+    host_dependencies: Path | None
     kernels: list[KernelSpec]
     tests: list[Path]
 
@@ -110,20 +111,20 @@ def _resolve_relative(root: Path, raw: Any, *, label: str, manifest_path: Path) 
     return resolved
 
 
-def _validate_host(root: Path, raw: Any, manifest_path: Path) -> Path:
+def _validate_host(root: Path, raw: Any, manifest_path: Path) -> tuple[Path, Path | None]:
     if not isinstance(raw, dict):
         raise ManifestError(
             "project.manifest.field",
             f"项目清单 {manifest_path} 的 host 必须是对象",
             path=manifest_path,
         )
-    extra = set(raw) - {"entry"}
+    extra = set(raw) - {"entry", "dependencies"}
     if extra:
         raise ManifestError(
             "project.manifest.field",
             f"项目清单 {manifest_path} 的 host 含未知字段：{sorted(extra)}",
             path=manifest_path,
-            hint="host 目前只支持 entry 字段",
+            hint="host 只支持 entry 与可选的 dependencies 字段",
         )
     if "entry" not in raw:
         raise ManifestError(
@@ -146,7 +147,27 @@ def _validate_host(root: Path, raw: Any, manifest_path: Path) -> Path:
             f"Host 入口必须是 .py 文件：{entry}",
             path=manifest_path,
         )
-    return entry
+    dependencies: Path | None = None
+    if "dependencies" in raw:
+        raw_deps = raw["dependencies"]
+        if not isinstance(raw_deps, str) or not raw_deps:
+            raise ManifestError(
+                "project.manifest.field",
+                f"项目清单 {manifest_path} 的 host.dependencies 必须是非空相对路径字符串，得到 {raw_deps!r}",
+                path=manifest_path,
+                hint='例如 "dependencies": "host/dependencies.txt"',
+            )
+        dependencies = _resolve_relative(
+            root, raw_deps, label="host.dependencies", manifest_path=manifest_path
+        )
+        if not dependencies.is_file():
+            raise ManifestError(
+                "project.manifest.path_missing",
+                f"Host 依赖声明文件不存在：{dependencies}",
+                path=manifest_path,
+                hint="创建 host/dependencies.txt（每行一个依赖，可为空/仅注释表示只用标准库）",
+            )
+    return entry, dependencies
 
 
 def _validate_kernel_name(name: Any, manifest_path: Path, *, index: int) -> str:
@@ -310,7 +331,10 @@ def _build_project_from_raw(root: Path, manifest_path: Path, raw: dict[str, Any]
             f"项目清单 {manifest_path} 的 name 必须是非空字符串",
             path=manifest_path,
         )
-    host_entry = _validate_host(root, raw["host"], manifest_path) if "host" in raw else None
+    if "host" in raw:
+        host_entry, host_dependencies = _validate_host(root, raw["host"], manifest_path)
+    else:
+        host_entry, host_dependencies = None, None
     kernels = _validate_kernels(root, raw.get("kernels"), manifest_path) if "kernels" in raw else _discover_kernels(root, manifest_path)
     if host_entry is None and not kernels:
         raise ManifestError(
@@ -326,6 +350,7 @@ def _build_project_from_raw(root: Path, manifest_path: Path, raw: dict[str, Any]
         manifest_format=fmt,
         name=name,
         host_entry=host_entry,
+        host_dependencies=host_dependencies,
         kernels=kernels,
         tests=tests,
     )
