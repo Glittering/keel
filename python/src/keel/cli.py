@@ -49,12 +49,16 @@ def cmd_status(_: argparse.Namespace) -> int:
         path = docs / name
         print(f"  [{'x' if path.exists() else ' '}] {name}")
     print()
-    print("run:   `keel run <script.py> [--out DIR] [--verbose]`")
-    print("build: `keel build <script.py> [--out DIR] [--fix] [--agent-cmd CMD]`")
-    print("optimize: `keel optimize <script.py> [--out DIR] [--agent-cmd CMD] [--rounds N] [--json]`")
-    print("doctor: `keel doctor [--aot DIR]`")
-    print("bench:  `keel bench [--only a,b] [--check bench/baseline.json] [--out FILE]`")
-    print("internal (AI/acceptance): `keel internal manifest|evidence|agent ...`")
+    print("Core-1 主入口（受限核心语言 -> 本机机器码，AI 生成优先）:")
+    print("  keel core check <file.py> [--json]")
+    print("  keel core build <file.py> [--out DIR]")
+    print("  keel core run <file.py> [--out DIR] [--verbose]")
+    print("  keel core migrate <file.py> --function NAME [--out DIR] [--apply]")
+    print("可选兼容（普通 Python 热点加速；仅非 Core-1 文件自动回退此路径）:")
+    print("  keel run  <script.py> [--out DIR] [--verbose]")
+    print("  keel build <script.py> [--out DIR] [--fix] [--agent-cmd CMD]")
+    print("  keel optimize <script.py> [--out DIR] [--agent-cmd CMD] [--rounds N] [--json]")
+    print("工具: `keel doctor [--aot DIR]` | `keel bench [...]` | `keel internal manifest|evidence|agent ...`")
     return 0
 
 
@@ -123,6 +127,71 @@ def cmd_core_migrate(args: argparse.Namespace) -> int:
     for reason in payload.get("reasons") or []:
         print(f"  - {reason}", file=sys.stderr)
     return 1
+
+
+def _core_validate_for_exec(args: argparse.Namespace, command: str) -> int | None:
+    from .corelang import check_file, render_result
+
+    path = Path(args.file)
+    if not path.is_file():
+        print(f"keel core {command}: 文件不存在: {path}", file=sys.stderr)
+        return 2
+    try:
+        diagnostics = check_file(path)
+    except OSError as exc:
+        print(f"keel core {command}: 无法读取 {path}: {exc}", file=sys.stderr)
+        return 2
+    if diagnostics:
+        print(f"keel core {command}: {path.name} 不是合法 Core-1 文件，未执行/未编译。")
+        sys.stdout.write(render_result(path, diagnostics, as_json=False) + "\n")
+        sys.stdout.flush()
+        return 1
+    return None
+
+
+def cmd_core_run(args: argparse.Namespace) -> int:
+    failed = _core_validate_for_exec(args, "run")
+    if failed is not None:
+        return failed
+    run_args = argparse.Namespace(
+        script=args.file,
+        out=getattr(args, "out", None),
+        verbose=bool(getattr(args, "verbose", False)),
+        aot=None,
+        no_aot=False,
+        profile_startup=False,
+        observe_lib=None,
+        network=getattr(args, "network", None),
+        workspace=getattr(args, "workspace", None),
+        long_running=bool(getattr(args, "long_running", False)),
+        wall_ms=getattr(args, "wall_ms", None),
+        cpu_ms=getattr(args, "cpu_ms", None),
+        mem_mb=getattr(args, "mem_mb", None),
+    )
+    return cmd_run(run_args)
+
+
+def cmd_core_build(args: argparse.Namespace) -> int:
+    failed = _core_validate_for_exec(args, "build")
+    if failed is not None:
+        return failed
+    build_args = argparse.Namespace(
+        script=args.file,
+        out=getattr(args, "out", None),
+        verbose=bool(getattr(args, "verbose", False)),
+        network=getattr(args, "network", None),
+        workspace=getattr(args, "workspace", None),
+        long_running=bool(getattr(args, "long_running", False)),
+        wall_ms=getattr(args, "wall_ms", None),
+        cpu_ms=getattr(args, "cpu_ms", None),
+        mem_mb=getattr(args, "mem_mb", None),
+        aot=None,
+        fix=False,
+        agent_cmd=None,
+        tests=None,
+        auto=False,
+    )
+    return cmd_build(build_args)
 
 
 def _policy_from_args(args: argparse.Namespace):
@@ -637,7 +706,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.set_defaults(func=cmd_plan)
 
     p_core = sub.add_parser(
-        "core", help="Core-1 limited core language tools (M9: check)"
+        "core", help="Core-1 main entry: check/build/run/migrate a limited core language file"
     )
     core_sub = p_core.add_subparsers(dest="core_command", required=True)
     p_core_check = core_sub.add_parser(
@@ -662,6 +731,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="write the candidate back to the source after git-clean/proposal checks (with backup + diff)",
     )
     p_core_migrate.set_defaults(func=cmd_core_migrate)
+    p_core_build = core_sub.add_parser(
+        "build",
+        help="validate, compile to native machine code and cache a Core-1 file",
+    )
+    p_core_build.add_argument("file", help="Core-1 Python file")
+    p_core_build.add_argument("--verbose", action="store_true", help="print detailed build output")
+    _add_quota_args(p_core_build)
+    p_core_build.set_defaults(func=cmd_core_build)
+    p_core_run = core_sub.add_parser(
+        "run",
+        help="validate and run a Core-1 file as native machine code (explicit Core-1 path)",
+    )
+    p_core_run.add_argument("file", help="Core-1 Python file")
+    p_core_run.add_argument("--verbose", action="store_true", help="print full detail summary")
+    _add_quota_args(p_core_run)
+    p_core_run.set_defaults(func=cmd_core_run)
 
     p_run = sub.add_parser(
         "run",

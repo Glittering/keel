@@ -804,3 +804,10 @@
 - **背景/证据**：S2 实现 4 个数组边界与场景时，回归 S1 三场景门禁发现 `batch_metrics` 反复在 vs_C 0.68–0.85x 波动；独立以相同 `-O3 -ffp-contract=off` 复测，C 参考的仿射循环被 clang 向量化（每迭代约 1.1ns），Core-1 因必须检查 int64 溢出无法向量化（约 2.3ns），真实 vs_C 约 0.5x；S1 的 0.97x 是两类进程在 macOS P/E 核调度漂移下的偶然值（C 慢、Core 快）。该场景无法稳定复现，也不能靠降低 0.8x 门槛或改计时方式掩盖。
 - **决定**：① 保留门槛（vs C ≥0.8x、vs Python ≥10x）与测量方式（子进程 CPU min）；② 将 `batch_metrics` 换成有状态有界遥测计数器（`state+13` 越过 1e6 回绕并统计 total/peak），避免 C 参考靠自动向量化拉开语义不等价差距，仍为 Core-1 真实热路径；③ S2 新增 `array_pipeline` 仅作数组边界差分示例，不纳入性能门禁（I/O 主导，Python C 层 split/join 本来很快，强塞 ≥10x 会失真）；④ 后续若要让 `batch_metrics` 回到向量化核，需要 Core-1 codegen 提供带溢出检查的向量化/区间分析能力，不在 S2 范围。
 - **结果**：`--repeats 3 --warmup 2` 复测 `batch_metrics` 0.9091x C / 18.2465x Python，`risk_rules` 1.2584x / 38.5966x，`mc_pricing` 1.6213x / 86.6897x，3/3 输出一致；S2 定向测试 5/5 + S1 3/3 通过（`/tmp/test_m12_s2_all.log`）。未修改任何阈值。
+
+
+## D079：M12-S3 入口收敛 —— `keel core run/build` 成为 Core-1 显式主入口
+
+- **背景**：M12 定位要求 Core-1 是 AI/人写热点的主路径；旧 `keel build/run` 会自动检测并按文件类型分流，但缺少“只允许 Core-1、失败就明确报诊断”的显式入口，用户也不知道哪条是主路径。
+- **决定**：新增 `keel core build FILE` 与 `keel core run FILE`（支持 `--out/--verbose` 与 M10 权限参数），执行前先跑 `core check`；有诊断则打印问题、退出 1、不运行也不写 `runs.jsonl`，非 Core-1 文件绝不静默回退到普通 Python 字节码加速。`keel status` 首屏先列 Core-1 四个入口（check/build/run/migrate），普通 Python `keel run/build/optimize` 标为“可选兼容”。README 顶部快速开始改为 Core-1 优先、普通 Python 作为兼容层；保留 `0.19.0`/`Core-1`/`keel core check/migrate`/`core1-native`/`普通 Python` 等既有文档契约关键字。
+- **验证**：`tests/test_m12_core_cli.py` 5/5；回归 `test_m9_core_cli.py`、`test_m9_release.py`（见 `/tmp/test_m12_s3_reg.log`）。

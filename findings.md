@@ -749,3 +749,8 @@
 - Core-1 数组边界：`input_int_array(n)`/`input_float_array(n)` 从下一行读 n 个空白分隔数值，`print_int_array`/`print_float_array` 空格分隔输出一行；仅 `main` 可调用；解释器、C 后端、类型检查、IR 与 migrate 同步；7 类坏输入统一 `core.runtime.input_error`（EOF、数量少/多、坏 int、int 溢出、负长度、坏 float）。C 侧动态行缓冲支持超长单行（`array_pipeline` 20000 项验证），长行不受 256 字节栈缓冲限制。
 - `batch_metrics` 校准：原仿射循环 C 参考被自动向量化 vs Core-1 带溢出检查标量（实测 0.5–0.7x，S1 的 0.97x 为调度噪声）；改为有状态遥测计数器后 0.9091x C / 18.25x Python，门槛未变（D078）。
 - 测试：`tests/test_m12_core1_array_boundary.py` 5/5（含 `array_pipeline` 三方差分）；`tests/test_m12_core1_scenarios.py` 3/3；日志 `/tmp/test_m12_s2_all.log`。
+
+
+## F069（2026-12-27，M12-S3）
+- `keel core build/run` 显式入口：先静态 `core check`，失败打印诊断并退出 1，非 Core-1 文件不执行、不写 runs 记录；成功路径复用既有 `core1-native` 原生编译/缓存/沙箱/配额/报告；`core build` 冷编译后 `core run` 命中缓存。
+- 信息层级：`keel status` 首屏 Core-1 四入口在前，普通 Python 明确标为可选兼容；README 顶部与 Core-1 节同步 `keel core check/build/run/migrate`。

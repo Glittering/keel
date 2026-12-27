@@ -1,6 +1,6 @@
 # Keel M12 计划：Core-1 真实场景验证、边界补齐、入口收敛与项目定位
 
-> 状态：进行中（S1、S2 完成，S3–S4 待做）。执行纪律：每阶段先写红测 → 实现 → 定向测试 → 全量回归 → 文档同步 → 本地提交；不降低验收阈值、不伪造基准或 AI 统计数据。
+> 状态：进行中（S1–S3 完成，S4 待做）。执行纪律：每阶段先写红测 → 实现 → 定向测试 → 全量回归 → 文档同步 → 本地提交；不降低验收阈值、不伪造基准或 AI 统计数据。
 >
 > 背景：D077/F067 证明“叶函数字节码编译”在 jieba 短块上受 Python↔C 调用边界限制，无法作为通用 Python 极致优化主线。M12 按第一性原理收敛到 **Core-1 受限核心语言 + 原生编译 + AI 生成门禁**，并补齐可用边界与用户入口。
 
@@ -18,10 +18,11 @@
 - 产物：`bench/core1_scenarios/cases/array_pipeline/`（Core-1/Python/C 参考与 20000 项数值输入）；`docs/CORE1_SPEC.md` 与 `agent_gate.py` 已同步四个边界。
 - 完成说明：S2 实施中发现 S1 的 `batch_metrics` 原用可被 clang 向量化的仿射循环，Core-1 带溢出检查语义无法向量化，独立复测 vs C 约 0.5–0.7x，原 0.97x 来自高负载下 C 进程偶发落到能效核的调度噪声；已记录 D078/F068，将场景改为仓库目标更贴切的有状态遥测计数器（防止依赖伪随机/越界），门槛不变，复测 0.9091x vs C、18.25x vs Python。
 
-## S3 用户入口收敛与定位更新（待做）
+## S3 用户入口收敛与定位更新（完成）
 - 目标：对外明确两条路径：① Core-1 主入口 `keel core check/build/run`（受限核心语言，AI 生成优先）；② 可选 `keel build/run` 热点加速（保留兼容，不作通用 Python 承诺）。
 - 产物：`keel core run/build` 明确入口；`keel status` 信息层级调整；README 定位与边界重写（保留旧命令兼容）。
-- 测试先行：`tests/test_m12_core_cli.py`。
+- 测试先行：`tests/test_m12_core_cli.py`（5 tests：core build/run 原生缓存链路、非 Core-1 拒绝且不执行/不写记录、status Core-1 优先、README 主入口优先）。
+- 实现：`keel core build/run FILE` 显式 Core-1 入口；先 `check_file`，失败打印诊断并退出 1，绝不静默回退普通 Python；`keel status` 将 Core-1 主入口置顶、普通 Python 标为可选兼容；README 顶部改为 Core-1 主入口与普通 Python 可选兼容两层，保留旧文档契约关键字。
 
 ## S4 项目定位/作品集文档与总验收（待做）
 - 目标：沉淀项目适合做什么、怎么用、未来前景、明确优势；完整回归、场景门禁与文档同步。

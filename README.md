@@ -1,6 +1,17 @@
 # Keel（龙骨）
 
-> **普通 Python 的一键加速器：安全运行、把热点自动编译成 C 内核、没加速的地方告诉你原因和改法。**
+> **Core-1：用 Python 语法子集写核心热路径，交给 Keel 编译成本机机器码；AI 生成优先只写 Core-1。**
+
+Core-1 主入口（推荐）：
+
+```sh
+keel core check hot.py                  # 语法/类型/别名/效应/IR 静态门禁
+keel core build hot.py --out .keel-out  # 原生 C 编译 + 缓存 + 报告（execution_backend=core1-native）
+keel core run   hot.py --out .keel-out  # 直接运行本机机器码；非 Core-1 文件报诊断，不静默回退
+keel core migrate old.py --function sum_list  # 旧 Python 纯函数 -> Core-1 候选（可选）
+```
+
+> **普通 Python（可选兼容）：安全运行、把热点自动编译成 C 内核、没加速的地方告诉你原因和改法。**
 
 写的时候是普通 Python；`keel build` 摸底并预编译，`keel run` 直接跑（自动命中内核）；不符合条件的自动退回纯 Python，结果永远一致。
 
@@ -187,8 +198,8 @@ Core-1 是 Keel 的显式类型有限核心语言（仍是 Python 语法子集�
 keel core check example.py                          # 语法+类型+别名+效应+IR 可编译门禁（失败退出 1）
 keel core migrate hot.py --function sum_list --json # 旧 Python 纯函数 -> Core-1 候选（默认不改源文件）
 keel core migrate hot.py --function sum_list --out .keel-core1
-keel build .keel-core1/hot.sum_list.core1.py --out .keel-out  # 记录 execution_backend=core1-native
-keel run   .keel-core1/hot.sum_list.core1.py
+keel core build .keel-core1/hot.sum_list.core1.py --out .keel-out  # 记录 execution_backend=core1-native
+keel core run   .keel-core1/hot.sum_list.core1.py
 ```
 
 - 支持：`int/float/bool`、`list[int]`/`list[float]`/`list[bool]`、固定字段 record、标签联合 enum、`Result[T, E]`、`Option[T]`、受限 `match` 穷尽分支、`if/while/for i in range(...)`、纯函数/递归、`main` 中 `print_int/print_float/print_bool` 与 `input_int/input_float`。
