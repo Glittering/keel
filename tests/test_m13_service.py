@@ -587,6 +587,10 @@ class ServiceRuntimeTests(unittest.TestCase):
         self.assertEqual(lines.count("\"event\": \"listening\""), 4, lines)
 
     def test_wall_timeout_stops_service_cleanly(self):
+        # Shared CI runners can spend >300ms on Python startup plus the first
+        # health probe; with a 500ms wall limit that left no room for the 180ms
+        # readiness stability window even though the timeout itself is correct.
+        # 2000ms still exercises the same launch-time wall limit and cleanup.
         proc = self._start(
             "--port",
             "0",
@@ -595,7 +599,7 @@ class ServiceRuntimeTests(unittest.TestCase):
             "--health-url",
             "http://127.0.0.1:{port}/health",
             "--wall-ms",
-            "500",
+            "2000",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         start = json.loads(proc.stdout)

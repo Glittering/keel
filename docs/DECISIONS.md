@@ -836,3 +836,15 @@
 - **背景/证据**：首次全量 614 tests 有 12 项旧 warm cache/AOT 用例失败（`/tmp/m13_p62_full.log`）：`dlopen(/var/folders/.../cache/<key>/bytecode_kernel.dylib) (blocked by sandbox)`。P4.2 默认受限 `read_paths=()` 只放行 runtime/workspace/本次 tmp，遗漏 Keel 自己在 `KEEL_CACHE_DIR`（测试与用户可覆盖）或 `--aot`/`KEEL_AOT_DIR` 下的已验证产物；这不是测试夹具问题，而是默认 `keel run` 在受限策略下无法加载外部缓存内核的真实回归。
 - **决定**：保留 P4.2 默认最小权限（不恢复 `read_paths=None` 宽读，不放开 workspace 父目录、写路径、网络、子进程）；`runner.py` 新增 `_sandbox_read_paths(policy, extra_paths)`，只在受限策略下将 `cache_dir`、AOT 命中目录与 Core-1 `cached.cache_dir` 追加为只读根。缓存/AOT 条目加载前已有内容哈希/硬件/平台校验，因此只读放行不扩大用户可控路径的攻击面。
 - **验证**：定向 10 模块 65 tests OK（`/tmp/m13_p62_rerun12.log`）；二次全量 **614 tests OK (skipped=2)**，510.446s（`/tmp/m13_p62_full2.log`）；M13 验收 `tests.test_m13_acceptance` 5/5（`/tmp/m13_p62_accept.log`）。未修改任何性能/安全阈值。
+
+
+## D083：M13 发布前共享 runner 计时稳定化（混合基准 CPU 时钟；wall 超时测试启动预算）
+
+- **背景/证据**：
+  1. GitHub Actions macOS Python 3.12（run `52118947400`，提交 `daed7bd`）全量回归 615 tests 仅 `test_m13_host_apps.MixedAnalyticsExampleTests.test_benchmark_cli_records_real_small_and_large_data_with_core1_gain` 失败：`large compute speedup=1.9904 < 2.0`，样本显示 Core-1 计算出现 7.758ms 调度离群值（min 4.948ms、median 5.894ms），纯 Python median 11.731ms；同一负载的 `compute` 用墙钟 `perf_counter` 计时，共享 runner 调度抖动直接扭曲加速比。与 D/f55adfe 已修复的 ABI/C 基准同类问题一致。
+  2. GitHub Actions macOS Python 3.14（run `52130072031`，提交 `3449286`）全量回归 615 tests 仅 `test_m13_service.ServiceRuntimeTests.test_wall_timeout_stops_service_cleanly` 失败：`--wall-ms 500` 启动时 Host 已输出 `listening` 后退出，`service start_failed ... 状态 stopped，退出码 0`；共享 runner 上 Python 启动 + 首次健康探测超过 200ms，叠加 0.18s 就绪稳定窗口后超过 500ms，触发 `limit_exceeded:wall` 先于 `running`，不是 wall 限额实现错误。
+- **决定**：
+  1. `examples/m13_mixed_analytics/host/benchmark.py` 的纯计算对比（`pure_python_summarize` vs Core-1 ABI）改用 `time.process_time` 进程 CPU 时间，`service`/`http` 仍用墙钟延迟；报告新增 `compute_clock="process_time"` 明确口径，`tests/test_m13_host_apps.py` 增加该字段契约断言；`speedup > 2.0` 门槛与 `--repeats 3` 调用保持不变，不伪造数据。
+  2. `tests/test_m13_service.py` 的 wall 超时用例输入由 `--wall-ms 500` 调整为 `--wall-ms 2000`（仍是启动时起算的真实 wall 限额与同一清理路径，非性能/安全阈值），为共享 runner 启动与就绪稳定窗口留出余量；Service Runtime 实现与文档化语义不变。
+  3. 基线/门槛文件一律未改；两处均先复现 CI 红（`/tmp/mac_312_fail.log`、`/tmp/mac_314_fail.log`），本地 3.12/3.13/3.14 定向验证通过（`/tmp/mixed_red.log` 红测及 3 版本绿测；wall 用例 3 版本 OK）。
+- **验证**：新提交 CI 六矩阵全绿结果与最终发布证据见 `docs/RELEASE_v0.20.0.md`。
