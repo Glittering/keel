@@ -148,7 +148,8 @@ def run_a_core1(profile: str, work_root: Path) -> dict:
     a_dir = work_root / "a_core1"
     a_dir.mkdir(parents=True, exist_ok=True)
     quick = profile == "quick"
-    scen_repeats, scen_warmup = (2, 1) if quick else (3, 1)
+    # Multiple repetitions reduce shared-runner scheduling noise; gates/thresholds unchanged.
+    scen_repeats, scen_warmup = (6, 1)
     core_repeats, core_warmup = (1, 0) if quick else (3, 1)
     commands: dict[str, str] = {}
 
@@ -156,7 +157,7 @@ def run_a_core1(profile: str, work_root: Path) -> dict:
     scen_attempts = []
     scen_last = None
     final_scen_cmd = None
-    for attempt in range(1, 3):
+    for attempt in range(1, 4):
         scen_out = a_dir / f"core1_scenarios_attempt{attempt}.json"
         scen_cmd = [
             sys.executable,

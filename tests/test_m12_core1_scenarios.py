@@ -51,7 +51,7 @@ class Core1ScenarioGateTests(unittest.TestCase):
                     "--work-dir",
                     str(root / "work"),
                     "--repeats",
-                    "2",
+                    "6",
                     "--warmup",
                     "1",
                 ],

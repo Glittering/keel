@@ -17,7 +17,7 @@ from . import cache
 from . import record as _record
 
 DEFAULT_THRESHOLD = 1.2
-DEFAULT_REPS = 5
+DEFAULT_REPS = 21
 DEFAULT_SEED = 7
 
 
