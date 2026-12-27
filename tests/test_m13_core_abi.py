@@ -198,6 +198,52 @@ class CoreAbiArtifactTests(unittest.TestCase):
         self.assertEqual(lib.abi_version, 1)
         self.assertEqual(lib.add(2, 3), 5)
 
+    def test_core_cli_build_emit_lib(self):
+        from tests.helpers import run_keel
+
+        with tempfile.TemporaryDirectory(prefix="keel-m13-cli-") as td:
+            root = Path(td)
+            script = root / "kernels.py"
+            script.write_text(SRC, encoding="utf-8")
+            out = root / "libout"
+            proc = run_keel(
+                ["core", "build", str(script), "--emit-lib", str(out)],
+                env_extra={"KEEL_HOME": str(root / "home"), "KEEL_CACHE_DIR": str(root / "cache")},
+                cwd=root,
+                timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("ABI 共享库已构建", proc.stdout)
+            self.assertTrue((out / "manifest.json").is_file())
+            lib = _load_api()["CoreLibrary"].load(str(out))
+            self.assertEqual(lib.add(20, 22), 42)
+
+    def test_library_cache_hit_and_tamper_rebuild(self):
+        from keel.corelang import compile_library_cached
+
+        with tempfile.TemporaryDirectory(prefix="keel-m13-cache-") as td:
+            workspace = Path(td) / "ws"
+            workspace.mkdir()
+            first = compile_library_cached(SRC, filename="kernels.py", workspace=workspace)
+            self.assertFalse(first.hit)
+            self.assertEqual(first.status, "compiled")
+            self.assertTrue(Path(first.library_path).is_file())
+            self.assertTrue(Path(first.manifest_path).is_file())
+            api = _load_api()
+            self.assertEqual(api["CoreLibrary"].load(first.manifest_path).add(2, 3), 5)
+
+            second = compile_library_cached(SRC, filename="kernels.py", workspace=workspace)
+            self.assertTrue(second.hit)
+            self.assertEqual(second.status, "cache_hit")
+            self.assertEqual(Path(second.library_path).read_bytes(), Path(first.library_path).read_bytes())
+
+            lib_path = Path(second.library_path)
+            lib_path.write_bytes(lib_path.read_bytes() + b"tamper")
+            rebuilt = compile_library_cached(SRC, filename="kernels.py", workspace=workspace)
+            self.assertFalse(rebuilt.hit)
+            self.assertEqual(rebuilt.status, "rebuilt")
+            self.assertEqual(api["CoreLibrary"].load(rebuilt.manifest_path).add(4, 5), 9)
+
 
 class CoreAbiScalarTests(unittest.TestCase):
     def test_scalar_calls_match_reference_and_strict_types(self):
@@ -217,10 +263,11 @@ class CoreAbiScalarTests(unittest.TestCase):
             with self.subTest(fn="sub_float", args=args):
                 with self.assertRaises(api["CoreAbiTypeError"]):
                     lib.sub_float(*args)
-        for value in (1, "4", 4.0, None):
+        for value in (True, "4", 4.0, None):
             with self.subTest(fn="is_even", value=value):
                 with self.assertRaises(api["CoreAbiTypeError"]):
                     lib.is_even(value)
+        self.assertIs(lib.is_even(1), False)
         with self.assertRaises(api["CoreAbiTypeError"]):
             lib.add(1)
         with self.assertRaises(api["CoreAbiTypeError"]):
@@ -279,7 +326,7 @@ class CoreAbiArrayTests(unittest.TestCase):
             with self.subTest(fn="count_true", seq=seq):
                 with self.assertRaises(api["CoreAbiTypeError"]):
                     lib.count_true(seq)
-        for seq in ([1, 2], [True, False, True], "", [True, 0]):
+        for seq in ([1, 0], [True, 0], "", [True, None]):
             with self.subTest(fn="flip_pair", seq=seq):
                 with self.assertRaises(api["CoreAbiTypeError"]):
                     lib.flip_pair(seq)

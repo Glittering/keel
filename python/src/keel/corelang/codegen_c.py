@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Optional
 
 from .ir import BasicBlock, CoreFunction, CoreModule, Inst, Term
@@ -98,22 +99,37 @@ typedef struct {
     int64_t len;
 } CoreListB;
 
-static const char *core_err_code = NULL;
-static const char *core_err_msg = "";
-static jmp_buf core_err_jmp;
-
-static _Noreturn void core_fail(const char *code, const char *msg) {
-    core_err_code = code;
-    core_err_msg = msg;
-    longjmp(core_err_jmp, 1);
-}
-
 typedef struct CoreAlloc {
     void *ptr;
     struct CoreAlloc *next;
 } CoreAlloc;
 
-static CoreAlloc *core_allocs = NULL;
+typedef struct CoreCallCtx {
+    jmp_buf jmp;
+    const char *err_code;
+    const char *err_msg;
+    CoreAlloc *allocs;
+} CoreCallCtx;
+
+static _Thread_local CoreCallCtx core_ctx;
+static _Thread_local int core_ctx_active = 0;
+static _Thread_local const char *core_last_err_code = NULL;
+static _Thread_local const char *core_last_err_msg = "";
+
+static void core_set_last_error(const char *code, const char *msg) {
+    core_last_err_code = code;
+    core_last_err_msg = msg ? msg : "";
+}
+
+static _Noreturn void core_fail(const char *code, const char *msg) {
+    if (!core_ctx_active) {
+        fprintf(stderr, "%s: %s\n", code ? code : "core.runtime.unknown", msg ? msg : "");
+        abort();
+    }
+    core_ctx.err_code = code;
+    core_ctx.err_msg = msg;
+    longjmp(core_ctx.jmp, 1);
+}
 
 static void *core_alloc(size_t bytes) {
     void *p = calloc(bytes == 0 ? 1 : bytes, 1);
@@ -126,20 +142,27 @@ static void *core_alloc(size_t bytes) {
         core_fail("core.runtime.alloc_failed", "内存分配失败");
     }
     node->ptr = p;
-    node->next = core_allocs;
-    core_allocs = node;
+    if (!core_ctx_active) {
+        free(node);
+        core_fail("core.runtime.internal", "Core-1 运行时上下文未初始化");
+    }
+    node->next = core_ctx.allocs;
+    core_ctx.allocs = node;
     return p;
 }
 
 static void core_cleanup(void) {
-    CoreAlloc *node = core_allocs;
+    if (!core_ctx_active) {
+        return;
+    }
+    CoreAlloc *node = core_ctx.allocs;
     while (node != NULL) {
         CoreAlloc *next = node->next;
         free(node->ptr);
         free(node);
         node = next;
     }
-    core_allocs = NULL;
+    core_ctx.allocs = NULL;
 }
 
 static inline int64_t core_add_i(int64_t a, int64_t b) {
@@ -1044,13 +1067,8 @@ def _gen_term(block: BasicBlock, fn: CoreFunction) -> list[str]:
     raise ValueError(f"unsupported terminator {term.op}")
 
 
-def generate_c(module: CoreModule) -> str:
-    """Generate a self-contained C11 program for a Core-1 module."""
-
-    if module.entry not in module.functions:
-        raise ValueError(f"Core-1 entry function missing: {module.entry!r}")
-    tenv = _TypeEnv(module)
-    parts: list[str] = [_RUNTIME_PRELUDE]
+def _lowered_parts(module: CoreModule, tenv: "_TypeEnv") -> list[str]:
+    parts: list[str] = []
     if tenv.typedefs:
         parts.append("/* Core-1 fixed-layout data types */")
         parts.extend(tenv.typedefs)
@@ -1061,6 +1079,17 @@ def generate_c(module: CoreModule) -> str:
     safety = analyze_safety(module)
     for fn in module.functions.values():
         parts.append(_gen_function(fn, counter, safety, tenv))
+    return parts
+
+
+def generate_c(module: CoreModule) -> str:
+    """Generate a self-contained C11 program for a Core-1 module."""
+
+    if module.entry not in module.functions:
+        raise ValueError(f"Core-1 entry function missing: {module.entry!r}")
+    tenv = _TypeEnv(module)
+    parts: list[str] = [_RUNTIME_PRELUDE]
+    parts.extend(_lowered_parts(module, tenv))
     main_fn = module.functions[module.entry]
     ret_c = tenv.c_type(main_fn.ret_type)
     if main_fn.ret_type == "int":
@@ -1074,16 +1103,266 @@ def generate_c(module: CoreModule) -> str:
     parts.append(
         f"""
 int main(void) {{
-    if (setjmp(core_err_jmp) != 0) {{
-        fprintf(stderr, "%s: %s\\n", core_err_code ? core_err_code : "core.runtime.unknown", core_err_msg ? core_err_msg : "");
+    core_last_err_code = NULL;
+    core_last_err_msg = "";
+    core_ctx_active = 1;
+    core_ctx.err_code = NULL;
+    core_ctx.err_msg = "";
+    core_ctx.allocs = NULL;
+    if (setjmp(core_ctx.jmp) != 0) {{
+        fprintf(stderr, "%s: %s\\n", core_ctx.err_code ? core_ctx.err_code : "core.runtime.unknown", core_ctx.err_msg ? core_ctx.err_msg : "");
         core_cleanup();
+        core_ctx_active = 0;
         return 1;
     }}
     {ret_c} core_result = core_fn_{module.entry}();
     {writer}(core_result);
     core_cleanup();
+    core_ctx_active = 0;
     return 0;
 }}
 """
     )
     return "\n".join(parts)
+
+
+_ABI_VERSION = 1
+_ABI_SCALAR_C = {"int": "int64_t", "float": "double", "bool": "uint8_t"}
+_ABI_ARRAY_C = {"list[int]": "int64_t", "list[float]": "double", "list[bool]": "uint8_t"}
+_ABI_LIST_SUFFIX = {"int": "i", "float": "f", "bool": "b"}
+
+
+@dataclass
+class LibraryCode:
+    c_source: str
+    header_source: str
+    exports: list[dict]
+
+
+def _abi_type_info(type_str: str) -> Optional[dict]:
+    if type_str in _ABI_SCALAR_C:
+        return {"type": type_str, "shape": "scalar"}
+    if type_str in _ABI_ARRAY_C:
+        return {"type": type_str, "shape": "array", "element": type_str[5:-1]}
+    return None
+
+
+def _abi_exports(module: CoreModule) -> list[dict]:
+    """Select pure, top-level Core-1 functions with ABI-v1-compatible types."""
+
+    impure: set[str] = set()
+    for name, fn in module.functions.items():
+        if name == module.entry:
+            impure.add(name)
+        for block in fn.blocks:
+            for inst in block.insts:
+                if inst.op in ("print", "extern"):
+                    impure.add(name)
+    changed = True
+    while changed:
+        changed = False
+        for name, fn in module.functions.items():
+            if name in impure:
+                continue
+            for block in fn.blocks:
+                for inst in block.insts:
+                    if inst.op == "call" and inst.value in impure:
+                        impure.add(name)
+                        changed = True
+                        break
+                if name in impure:
+                    break
+    exports: list[dict] = []
+    for name in sorted(module.functions):
+        if name in impure:
+            continue
+        fn = module.functions[name]
+        params = []
+        supported = True
+        for idx, preg in enumerate(fn.params):
+            info = _abi_type_info(fn.reg_types[preg])
+            if info is None:
+                supported = False
+                break
+            params.append({"name": f"arg{idx}", **info})
+        ret_info = _abi_type_info(fn.ret_type)
+        if not supported or ret_info is None:
+            continue
+        exports.append(
+            {
+                "name": name,
+                "symbol": f"keel_core1_fn_{name}",
+                "params": params,
+                "return": ret_info,
+            }
+        )
+    return exports
+
+
+def _abi_param_decls(info: dict) -> list[str]:
+    args: list[str] = []
+    for idx, param in enumerate(info["params"]):
+        if param["shape"] == "scalar":
+            args.append(f"{_ABI_SCALAR_C[param['type']]} arg{idx}")
+        else:
+            elem = _ABI_ARRAY_C[param["type"]]
+            args.extend([f"const {elem} *arg{idx}", f"int64_t arg{idx}_len"])
+    ret = info["return"]
+    if ret["shape"] == "scalar":
+        args.append(f"{_ABI_SCALAR_C[ret['type']]} *out")
+    else:
+        elem = _ABI_ARRAY_C[ret["type"]]
+        args.extend([f"{elem} *out", "int64_t out_cap", "int64_t *out_len"])
+    return args
+
+
+def _abi_proto(info: dict) -> str:
+    return f"int32_t {info['symbol']}({', '.join(_abi_param_decls(info))})"
+
+
+def _generate_header(exports: list[dict]) -> str:
+    lines = [
+        "/* Generated by Keel Core-1 ABI v1. Do not edit by hand. */",
+        "#ifndef KEEL_CORE1_H",
+        "#define KEEL_CORE1_H",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        f"#define KEEL_CORE1_ABI_VERSION {_ABI_VERSION}",
+        "#define KEEL_CORE1_OK 0",
+        "#define KEEL_CORE1_ERR_RUNTIME 1",
+        "#define KEEL_CORE1_ERR_INVALID_ARGUMENT 2",
+        "#define KEEL_CORE1_ERR_BUFFER_TOO_SMALL 3",
+        "#ifdef __cplusplus",
+        'extern "C" {',
+        "#endif",
+        "int32_t keel_core1_abi_version(void);",
+        "const char *keel_core1_last_error_code(void);",
+        "const char *keel_core1_last_error_message(void);",
+    ]
+    for info in exports:
+        lines.append(_abi_proto(info) + ";")
+    lines.extend(["#ifdef __cplusplus", "}", "#endif", "#endif /* KEEL_CORE1_H */", ""])
+    return "\n".join(lines)
+
+
+def _gen_abi_wrapper(info: dict) -> str:
+    name = info["name"]
+    params = info["params"]
+    ret = info["return"]
+    lines = [f"KEEL_CORE1_EXPORT {_abi_proto(info)} {{"]
+    lines.append("    core_last_err_code = NULL;")
+    lines.append('    core_last_err_msg = "";')
+    if ret["shape"] == "scalar":
+        lines.append(
+            '    if (out == NULL) { core_set_last_error("core.abi.null_argument", "输出指针不能为空"); return KEEL_CORE1_ERR_INVALID_ARGUMENT; }'
+        )
+    else:
+        lines.append(
+            '    if (out_len == NULL) { core_set_last_error("core.abi.null_argument", "输出长度指针不能为空"); return KEEL_CORE1_ERR_INVALID_ARGUMENT; }'
+        )
+        lines.append(
+            '    if (out_cap < 0) { core_set_last_error("core.abi.invalid_argument", "输出容量不能为负"); return KEEL_CORE1_ERR_INVALID_ARGUMENT; }'
+        )
+        lines.append(
+            '    if (out_cap > 0 && out == NULL) { core_set_last_error("core.abi.null_argument", "输出缓冲区指针不能为空"); return KEEL_CORE1_ERR_INVALID_ARGUMENT; }'
+        )
+    for idx, param in enumerate(params):
+        if param["shape"] != "array":
+            continue
+        elem = _ABI_ARRAY_C[param["type"]]
+        lines.append(
+            f'    if (arg{idx}_len < 0) {{ core_set_last_error("core.abi.invalid_argument", "数组长度不能为负"); return KEEL_CORE1_ERR_INVALID_ARGUMENT; }}'
+        )
+        lines.append(
+            f'    if (arg{idx}_len > 0 && arg{idx} == NULL) {{ core_set_last_error("core.abi.null_argument", "输入数组指针不能为空"); return KEEL_CORE1_ERR_INVALID_ARGUMENT; }}'
+        )
+        lines.append(
+            f'    if (arg{idx}_len > (INT64_MAX / (int64_t)sizeof({elem}))) {{ core_set_last_error("core.abi.invalid_argument", "数组长度过大"); return KEEL_CORE1_ERR_INVALID_ARGUMENT; }}'
+        )
+    lines.append(
+        '    if (core_ctx_active) { core_set_last_error("core.abi.reentrant", "同一线程不允许重入 Core-1 导出函数"); return KEEL_CORE1_ERR_INVALID_ARGUMENT; }'
+    )
+    lines.extend(
+        [
+            "    core_ctx_active = 1;",
+            "    core_ctx.err_code = NULL;",
+            '    core_ctx.err_msg = "";',
+            "    core_ctx.allocs = NULL;",
+            "    volatile int32_t status = KEEL_CORE1_ERR_RUNTIME;",
+            "    if (setjmp(core_ctx.jmp) != 0) {",
+            '        core_set_last_error(core_ctx.err_code ? core_ctx.err_code : "core.runtime.unknown", core_ctx.err_msg ? core_ctx.err_msg : "");',
+            "        status = KEEL_CORE1_ERR_RUNTIME;",
+            "    } else {",
+        ]
+    )
+    call_args: list[str] = []
+    for idx, param in enumerate(params):
+        if param["shape"] == "scalar":
+            call_args.append(f"arg{idx}")
+        else:
+            suffix = _ABI_LIST_SUFFIX[param["element"]]
+            call_args.append(f"core_new_list_{suffix}(arg{idx}_len, arg{idx})")
+    joined = ", ".join(call_args)
+    if ret["shape"] == "scalar":
+        lines.append(f"        *out = core_fn_{name}({joined});")
+        lines.append("        status = KEEL_CORE1_OK;")
+    else:
+        list_c = _C_TYPE[ret["type"]]
+        elem = _ABI_ARRAY_C[ret["type"]]
+        lines.append(f"        {list_c} res = core_fn_{name}({joined});")
+        lines.append("        *out_len = res.len;")
+        lines.append("        if (res.len > 0 && (out == NULL || out_cap < res.len)) {")
+        lines.append('            core_set_last_error("core.abi.buffer_too_small", "输出缓冲区容量不足");')
+        lines.append("            status = KEEL_CORE1_ERR_BUFFER_TOO_SMALL;")
+        lines.append("        } else {")
+        lines.append(f"            if (res.len > 0) memcpy(out, res.data, (size_t)res.len * sizeof({elem}));")
+        lines.append("            status = KEEL_CORE1_OK;")
+        lines.append("        }")
+    lines.extend(
+        [
+            "    }",
+            "    core_cleanup();",
+            "    core_ctx_active = 0;",
+            "    return (int32_t)status;",
+            "}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def generate_c_library(module: CoreModule) -> LibraryCode:
+    """Generate a C11 shared library implementation + stable C header.
+
+    Only pure, non-main Core-1 functions with Phase-1-compatible types are
+    exported.  The executable code path in ``generate_c`` is unchanged in
+    semantics and output protocol.
+    """
+
+    exports = _abi_exports(module)
+    if not exports:
+        raise ValueError("Core-1 模块没有可导出的纯函数（需非 main 且参数/返回为 int/float/bool 或一维数值数组）")
+    tenv = _TypeEnv(module)
+    header = _generate_header(exports)
+    parts: list[str] = [
+        _RUNTIME_PRELUDE,
+        "",
+        '#include "core1.h"',
+        "",
+        "/* Core-1 C ABI v1 exports (visibility-controlled) */",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        '#define KEEL_CORE1_EXPORT __attribute__((visibility("default")))',
+        "#else",
+        "#define KEEL_CORE1_EXPORT",
+        "#endif",
+        f"#define KEEL_CORE1_ABI_VERSION {_ABI_VERSION}",
+        "",
+    ]
+    parts.extend(_lowered_parts(module, tenv))
+    parts.append(
+        "\nKEEL_CORE1_EXPORT int32_t keel_core1_abi_version(void) { return KEEL_CORE1_ABI_VERSION; }\n"
+        "KEEL_CORE1_EXPORT const char *keel_core1_last_error_code(void) { return core_last_err_code; }\n"
+        'KEEL_CORE1_EXPORT const char *keel_core1_last_error_message(void) { return core_last_err_msg ? core_last_err_msg : ""; }'
+    )
+    for info in exports:
+        parts.append(_gen_abi_wrapper(info))
+    return LibraryCode(c_source="\n".join(parts), header_source=header, exports=exports)

@@ -175,6 +175,23 @@ def cmd_core_build(args: argparse.Namespace) -> int:
     failed = _core_validate_for_exec(args, "build")
     if failed is not None:
         return failed
+    if getattr(args, "emit_lib", None):
+        from .corelang import NativeCompileError, compile_core_library
+
+        try:
+            source = Path(args.file).read_text(encoding="utf-8")
+            artifact = compile_core_library(
+                source,
+                filename=str(args.file),
+                out_dir=args.emit_lib,
+            )
+        except (OSError, NativeCompileError) as exc:
+            print(f"keel core build --emit-lib 失败：{exc}", file=sys.stderr)
+            return 1
+        print(f"Core-1 ABI 共享库已构建：{artifact.library_path}")
+        print(f"头文件：{artifact.header_path}")
+        print(f"Manifest：{artifact.manifest_path}")
+        return 0
     build_args = argparse.Namespace(
         script=args.file,
         out=getattr(args, "out", None),
@@ -737,6 +754,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_core_build.add_argument("file", help="Core-1 Python file")
     p_core_build.add_argument("--verbose", action="store_true", help="print detailed build output")
+    p_core_build.add_argument(
+        "--emit-lib",
+        metavar="DIR",
+        default=None,
+        help="emit a Core-1 C ABI v1 shared library + header + manifest into DIR",
+    )
     _add_quota_args(p_core_build)
     p_core_build.set_defaults(func=cmd_core_build)
     p_core_run = core_sub.add_parser(

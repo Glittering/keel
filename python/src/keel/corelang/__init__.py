@@ -19,12 +19,17 @@ from .interp import (
     interpret,
 )
 from .ir_opt import optimize_ir
-from .codegen_c import generate_c
+from .codegen_c import LibraryCode, generate_c, generate_c_library
+from .native_cache import CachedLibrary, compile_library_cached
 from .native import (
+    ABI_SCHEMA,
+    ABI_VERSION,
     NativeArtifact,
     NativeCompileError,
+    NativeLibraryArtifact,
     NativeRunResult,
     compile_core,
+    compile_core_library,
     find_c_compiler,
     run_native,
 )
@@ -55,10 +60,18 @@ __all__ = [
     "interpret",
     "optimize_ir",
     "generate_c",
+    "generate_c_library",
+    "LibraryCode",
+    "ABI_SCHEMA",
+    "ABI_VERSION",
     "NativeArtifact",
+    "NativeLibraryArtifact",
     "NativeCompileError",
     "NativeRunResult",
     "compile_core",
+    "compile_core_library",
+    "CachedLibrary",
+    "compile_library_cached",
     "find_c_compiler",
     "run_native",
 ]
