@@ -526,6 +526,204 @@ class ServiceRuntimeTests(unittest.TestCase):
         self.assertEqual(stop.returncode, 0, stop.stderr)
         self.assertEqual(json.loads(stop.stdout)["status"], "stopped")
 
+    def test_long_run_continuous_requests_and_health_stability(self):
+        proc = self._start(
+            "--port",
+            "0",
+            "--network",
+            "allow",
+            "--health-url",
+            "http://127.0.0.1:{port}/health",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        start = json.loads(proc.stdout)
+        port, pid = int(start["port"]), int(start["pid"])
+        for index in range(30):
+            code, body = _http_json(port, f"/echo?msg=long-{index}")
+            self.assertEqual(code, 200, body)
+            self.assertEqual(body["msg"], f"long-{index}")
+            self.assertEqual(body["pid"], pid)
+            time.sleep(0.04)
+        state = self._wait_state(lambda s: s.get("status") == "running")
+        self.assertEqual(state["pid"], pid)
+        self.assertEqual(state["restart_count"], 0)
+        self.assertTrue(state.get("health", {}).get("ok"))
+        self.assertTrue(_is_alive(pid))
+        stop = run_keel(["service", "stop", str(self.root), "--name", NAME, "--json"])
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        self.assertEqual(json.loads(stop.stdout)["status"], "stopped")
+        self.assertFalse(_is_alive(pid))
+
+    def test_restart_loop_bounded_no_residual_processes(self):
+        proc = self._start(
+            "--port",
+            "0",
+            "--network",
+            "allow",
+            "--health-url",
+            "http://127.0.0.1:{port}/health",
+            "--restart-policy",
+            "on-failure",
+            "--max-restarts",
+            "3",
+            "--start-timeout-ms",
+            "6000",
+            args=["--exit-after-ms", "120", "--exit-code", "7"],
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("service.start_failed", proc.stderr)
+        state = self._read_state()
+        self.assertIsNotNone(state)
+        self.assertEqual(state["status"], "crashed")
+        self.assertEqual(state["exit_code"], 7)
+        self.assertEqual(state["restart_count"], 3)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and state.get("supervisor_pid") and _is_alive(state["supervisor_pid"]):
+            time.sleep(0.05)
+        self.assertFalse(state.get("supervisor_pid") and _is_alive(state["supervisor_pid"]))
+        logs = run_keel(["service", "logs", str(self.root), "--name", NAME, "--lines", "200", "--json"])
+        self.assertEqual(logs.returncode, 0, logs.stderr)
+        lines = "\n".join(json.loads(logs.stdout)["lines"])
+        self.assertEqual(lines.count("\"event\": \"listening\""), 4, lines)
+
+    def test_wall_timeout_stops_service_cleanly(self):
+        proc = self._start(
+            "--port",
+            "0",
+            "--network",
+            "allow",
+            "--health-url",
+            "http://127.0.0.1:{port}/health",
+            "--wall-ms",
+            "500",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        start = json.loads(proc.stdout)
+        pid = int(start["pid"])
+        state = self._wait_state(
+            lambda s: s.get("status") == "stopped"
+            and str(s.get("stop_reason", "")).startswith("limit_exceeded:wall"),
+            timeout=5,
+        )
+        self.assertFalse(_is_alive(pid))
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and state.get("supervisor_pid") and _is_alive(state["supervisor_pid"]):
+            time.sleep(0.03)
+        self.assertFalse(state.get("supervisor_pid") and _is_alive(state["supervisor_pid"]))
+
+        bad = self._start(
+            "--port", "0", "--network", "allow", "--wall-ms", "0", "--mem-mb", "-1"
+        )
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("service.invalid_option", bad.stderr)
+        self.assertNotIn("Traceback", bad.stderr)
+
+    def test_memory_limit_stops_service_cleanly(self):
+        proc = self._start(
+            "--port",
+            "0",
+            "--network",
+            "allow",
+            "--health-url",
+            "http://127.0.0.1:{port}/health",
+            "--mem-mb",
+            "96",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        start = json.loads(proc.stdout)
+        port, pid = int(start["port"]), int(start["pid"])
+        try:
+            _http_json(port, "/allocate?mb=160", timeout=1.0)
+        except Exception:
+            pass
+        state = self._wait_state(
+            lambda s: s.get("status") == "stopped"
+            and str(s.get("stop_reason", "")).startswith("limit_exceeded:mem"),
+            timeout=5,
+        )
+        self.assertFalse(_is_alive(pid))
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and state.get("supervisor_pid") and _is_alive(state["supervisor_pid"]):
+            time.sleep(0.03)
+        self.assertFalse(state.get("supervisor_pid") and _is_alive(state["supervisor_pid"]))
+
+    def test_port_occupied_after_restart_reports_conflict_and_recovers(self):
+        port = _free_port()
+        proc = self._start(
+            "--port",
+            str(port),
+            "--network",
+            "allow",
+            "--health-url",
+            "http://127.0.0.1:{port}/health",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        first_pid = int(json.loads(proc.stdout)["pid"])
+        stop = run_keel(["service", "stop", str(self.root), "--name", NAME, "--json"])
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        self.assertFalse(_is_alive(first_pid))
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen(1)
+        try:
+            blocked = run_keel(["service", "restart", str(self.root), "--name", NAME, "--json"], timeout=20)
+        finally:
+            listener.close()
+        # macOS may briefly keep the port unavailable after close; wait until it is bindable.
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                probe.bind(("127.0.0.1", port))
+                probe.close()
+                break
+            except OSError:
+                probe.close()
+                time.sleep(0.05)
+        self.assertEqual(blocked.returncode, 2)
+        self.assertIn("service.port_conflict", blocked.stderr)
+        self.assertNotIn("Traceback", blocked.stderr)
+        state = self._read_state()
+        self.assertIsNotNone(state)
+        self.assertEqual(state["status"], "stopped")
+
+        recovered = run_keel(["service", "restart", str(self.root), "--name", NAME, "--json"], timeout=20)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        data = json.loads(recovered.stdout)
+        self.assertEqual(data["status"], "running")
+        self.assertEqual(data["port"], port)
+        self.assertNotEqual(data["pid"], first_pid)
+        self.assertEqual(_http_json(port, "/health")[0], 200)
+        stop2 = run_keel(["service", "stop", str(self.root), "--name", NAME, "--json"])
+        self.assertEqual(stop2.returncode, 0, stop2.stderr)
+
+    def test_supervisor_killed_cleans_child_orphan_and_stop_recovers(self):
+        proc = self._start(
+            "--port",
+            "0",
+            "--network",
+            "allow",
+            "--health-url",
+            "http://127.0.0.1:{port}/health",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        start = json.loads(proc.stdout)
+        pid, supervisor_pid = int(start["pid"]), int(start["supervisor_pid"])
+        self.assertTrue(_is_alive(pid))
+        self.assertTrue(_is_alive(supervisor_pid))
+        os.kill(supervisor_pid, signal.SIGKILL)
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and (_is_alive(pid) or _is_alive(supervisor_pid)):
+            time.sleep(0.05)
+        self.assertFalse(_is_alive(supervisor_pid))
+        self.assertFalse(_is_alive(pid), "supervisor 被强杀后子进程不应成为孤儿继续运行")
+        stop = run_keel(["service", "stop", str(self.root), "--name", NAME, "--json"], timeout=10)
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        final = json.loads(stop.stdout)
+        self.assertEqual(final["status"], "stopped")
+        self.assertEqual(final.get("stop_reason"), "supervisor_lost")
+
     def test_service_state_not_created_by_batch_project_run(self):
         # Batch 路径不应在 services 状态目录留下服务记录；Service Runtime 是长驻服务的受管入口。
         proc = run_keel(
