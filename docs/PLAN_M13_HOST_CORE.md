@@ -40,7 +40,7 @@
 | M13-P2.2 | 2 | 构建图、内核声明解析、统一 `keel project build` | 同上 | 已完成 |
 | M13-P2.3 | 2 | 统一 `keel project run/test` + 旧命令回归 | 同上 + 旧测试 | 已完成 |
 | M13-P3.1 | 3 | 依赖声明/检查、显式权限 + 爬虫示例 | `examples/m13_crawler/`、`tests/test_m13_host_apps.py` | 已完成 |
-| M13-P3.2 | 3 | 纯 Host Web API 示例与生命周期验收 | `examples/m13_web_api/`、同上 | 待办 |
+| M13-P3.2 | 3 | 纯 Host Web API 示例与生命周期验收 | `examples/m13_web_api/`、同上 | 已完成 |
 | M13-P3.3 | 3 | Host+Core-1 混合计算 API 示例与链路基准 | `examples/m13_mixed_analytics/`、同上 | 待办 |
 | M13-P4.1 | 4 | 独立 Service Runtime 生命周期管理 | `tests/test_m13_service.py`、`examples/` 服务 fixture | 待办 |
 | M13-P4.2 | 4 | 能力授权模型 + macOS/Linux 隔离测试 | `tests/test_m13_capabilities.py` | 待办 |
@@ -142,7 +142,7 @@ my_project/
   - 新增 `examples/m13_crawler/` 完整爬虫：HTTP 请求、URL 处理、HTML 解析、内容提取、JSON 输出、超时、错误重试、请求速率限制、结果持久化；测试使用本地确定性 HTTP fixture（必要时真实抓取作为人工/可选 smoke，不依赖公网稳定性）；网络/写入权限由 Keel 显式管理。
 - **验收**：真实运行测试覆盖成功抓取、网络错误/超时/重试、提取结果、写文件持久化、速率限制、权限拒绝/允许路径；缺失依赖错误清晰；未修改 Core-1 语法；独立 commit。
 
-### M13-P3.2 Web API 示例与生命周期验收（待办）
+### M13-P3.2 Web API 示例与生命周期验收（已完成）
 - **做什么**：新增 `examples/m13_web_api/` 纯 Host Web API：监听端口、GET/POST、JSON 请求/响应、路由、参数验证、错误响应、启动/停止；用外部 HTTP 客户端发多次请求；测试用临时端口避免冲突，外部 subprocess 管理启停（Phase 4 前不依赖 Service Runtime）；验收服务崩溃/退出可被识别。
 - **验收**：可以启动服务并能从外部客户端访问；GET/POST/JSON/路由/参数校验/错误响应工作；连续多次请求正常；可正常退出；端口冲突/启动失败报错清晰；不依赖 Core-1；独立 commit。
 

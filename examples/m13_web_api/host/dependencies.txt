@@ -1,0 +1,2 @@
+# m13_web_api 只使用 Python 标准库（http.server / json / urllib.parse / signal）。
+# Keel 只检查当前 Python 环境，不会自动联网安装第三方包。
