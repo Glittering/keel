@@ -285,15 +285,19 @@ def run_verification(config: dict) -> dict:
         env["TEMP"] = str(work)
         env["TMP"] = str(work)
         try:
-            proc = subprocess.Popen(
-                list(sandbox.argv),
-                cwd=str(workspace),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
+            try:
+                proc = subprocess.Popen(
+                    list(sandbox.argv),
+                    cwd=str(workspace),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                    pass_fds=sandbox.pass_fds,
+                )
+            finally:
+                sandbox.close()
         except OSError as exc:
             return _error_result(
                 f"verifier could not start: {type(exc).__name__}: {exc}", shapes

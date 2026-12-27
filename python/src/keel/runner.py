@@ -487,15 +487,19 @@ def _run_core1_script(
         started = time.monotonic()
         stderr_fh = open(stderr_path, "wb")
         try:
-            proc = subprocess.Popen(
-                list(sandbox_plan.argv),
-                cwd=str(workspace),
-                env=env,
-                start_new_session=True,
-                preexec_fn=None if cpu_soft_seconds is None else _make_cpu_limit(cpu_soft_seconds),
-                stdout=subprocess.DEVNULL if quiet else None,
-                stderr=subprocess.DEVNULL if quiet else stderr_fh,
-            )
+            try:
+                proc = subprocess.Popen(
+                    list(sandbox_plan.argv),
+                    cwd=str(workspace),
+                    env=env,
+                    start_new_session=True,
+                    preexec_fn=None if cpu_soft_seconds is None else _make_cpu_limit(cpu_soft_seconds),
+                    stdout=subprocess.DEVNULL if quiet else None,
+                    stderr=subprocess.DEVNULL if quiet else stderr_fh,
+                    pass_fds=sandbox_plan.pass_fds,
+                )
+            finally:
+                sandbox_plan.close()
             try:
                 returncode, rusage, reason, sampled_peak_mb = _wait_with_limits(
                     proc, policy, started
@@ -786,6 +790,8 @@ def run_script(
                 (
                     cache_dir,
                     (aot_info or {}).get("dir") if aot_info and aot_info.get("hit") else None,
+                    entry_path.parent,
+                    entry_path.parent.resolve(),
                 ),
             ),
             write_paths=policy.write_paths,
@@ -824,15 +830,19 @@ def run_script(
         )
         started = time.monotonic()
         spawn_started = started
-        proc = subprocess.Popen(
-            list(sandbox_plan.argv),
-            cwd=str(workspace),
-            env=env,
-            start_new_session=True,
-            preexec_fn=None if cpu_soft_seconds is None else _make_cpu_limit(cpu_soft_seconds),
-            stdout=subprocess.DEVNULL if quiet else None,
-            stderr=subprocess.DEVNULL if quiet else None,
-        )
+        try:
+            proc = subprocess.Popen(
+                list(sandbox_plan.argv),
+                cwd=str(workspace),
+                env=env,
+                start_new_session=True,
+                preexec_fn=None if cpu_soft_seconds is None else _make_cpu_limit(cpu_soft_seconds),
+                stdout=subprocess.DEVNULL if quiet else None,
+                stderr=subprocess.DEVNULL if quiet else None,
+                pass_fds=sandbox_plan.pass_fds,
+            )
+        finally:
+            sandbox_plan.close()
         try:
             returncode, rusage, reason, sampled_peak_mb = _wait_with_limits(
                 proc, policy, started

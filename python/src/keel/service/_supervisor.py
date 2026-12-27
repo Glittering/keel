@@ -115,6 +115,10 @@ class _Supervisor:
             backups=int(self.spec.get("log_backups", 2)),
         )
         self.child: subprocess.Popen[bytes] | None = None
+        self.wrapper_pid: int | None = None
+        self.service_pid: int | None = None
+        self._pending_plan: Any = None
+        self._pending_pass_fds: tuple[int, ...] = ()
         self.child_threads: list[threading.Thread] = []
         self._watchdog_proc: subprocess.Popen[bytes] | None = None
         self._watchdog_fd: int | None = None
@@ -232,6 +236,8 @@ class _Supervisor:
             write_paths=tuple(self.spec.get("write_paths", [])),
             allow_subprocess=self.spec.get("subprocess", "deny") == "allow",
         )
+        self._pending_plan = plan
+        self._pending_pass_fds = plan.pass_fds
         return list(plan.argv)
 
     def _child_env(self) -> dict[str, str]:
@@ -266,19 +272,64 @@ class _Supervisor:
             except Exception:
                 pass
 
+    @staticmethod
+    def _resolve_service_pid(wrapper_pid: int) -> int:
+        """Resolve the actual Host pid when a sandbox wrapper (Linux bwrap) forks.
+
+        bwrap keeps a parent process and runs COMMAND as its child; state/health
+        contract reports the Host pid. On macOS sandbox-exec execs in place, so
+        no child appears and the wrapper pid is already the Host pid.
+        """
+        children_path = Path(f"/proc/{wrapper_pid}/task/{wrapper_pid}/children")
+        if not children_path.exists():
+            return wrapper_pid
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            try:
+                raw = children_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                return wrapper_pid
+            if raw:
+                try:
+                    return int(raw.split()[0])
+                except ValueError:
+                    return wrapper_pid
+            time.sleep(0.01)
+        return wrapper_pid
+
+    def _state_pid(self) -> int | None:
+        if self.service_pid is not None:
+            return self.service_pid
+        if self.child is not None:
+            return self.child.pid
+        return None
+
     def _launch_child(self) -> None:
         argv = self._build_argv()
-        proc = subprocess.Popen(
-            argv,
-            cwd=str(self.spec["project_root"]),
-            env=self._child_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            close_fds=True,
-        )
+        try:
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=str(self.spec["project_root"]),
+                    env=self._child_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                    close_fds=True,
+                    pass_fds=self._pending_pass_fds,
+                )
+            finally:
+                plan = self._pending_plan
+                self._pending_plan = None
+                self._pending_pass_fds = ()
+                if plan is not None:
+                    plan.close()
+        except BaseException:
+            raise
         self.child = proc
+        self.wrapper_pid = proc.pid
+        self.service_pid = self._resolve_service_pid(proc.pid)
         self.child_threads = []
         self.child_started_at = time.monotonic()
         self.next_mem_check = 0.0
@@ -356,19 +407,48 @@ class _Supervisor:
 
     @staticmethod
     def _process_rss_mb(pid: int) -> float | None:
+        """Sum RSS (MiB) for a process and all of its descendants.
+
+        On Linux the sandbox adds the bwrap parent process; monitoring only the
+        wrapper would see ~2 MiB and miss the Host's real memory usage.
+        """
         try:
             out = subprocess.check_output(
-                ["ps", "-o", "rss=", "-p", str(pid)],
+                ["ps", "-axo", "pid=,ppid=,rss="],
                 stderr=subprocess.DEVNULL,
                 text=True,
                 timeout=1.0,
             )
-            parts = out.strip().split()
-            if not parts:
-                return None
-            return float(parts[0]) / 1024.0
         except Exception:
             return None
+        rows: dict[int, tuple[int, float]] = {}
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            try:
+                pid_i = int(parts[0])
+                ppid_i = int(parts[1])
+                rss = float(parts[2]) / 1024.0
+            except ValueError:
+                continue
+            rows[pid_i] = (ppid_i, rss)
+        if pid not in rows:
+            return None
+        children: dict[int, list[int]] = {}
+        for child_pid, (parent_pid, _rss) in rows.items():
+            children.setdefault(parent_pid, []).append(child_pid)
+        total = 0.0
+        stack = [pid]
+        seen: set[int] = set()
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            total += rows.get(current, (0, 0.0))[1]
+            stack.extend(children.get(current, ()))
+        return total
 
     def _join_log_threads(self) -> None:
         for thread in self.child_threads:
@@ -401,7 +481,15 @@ class _Supervisor:
                 except Exception:
                     pass
             else:
-                self._signal_child_group(signal.SIGTERM)
+                # Signal the real Host pid first so wrappers (bwrap) observe the
+                # Host's graceful exit code instead of dying from SIGTERM first.
+                target = self.service_pid or child.pid
+                try:
+                    os.kill(target, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    self._signal_child_group(signal.SIGTERM)
                 deadline = time.monotonic() + int(self.spec.get("graceful_timeout_ms", 3000)) / 1000.0
                 while child.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.03)
@@ -414,6 +502,7 @@ class _Supervisor:
         # Best-effort cleanup of any remaining descendants in the child group.
         self._signal_child_group(signal.SIGKILL)
         rc = child.returncode
+        self.service_pid = None
         self._join_log_threads()
         return rc
 
@@ -448,16 +537,19 @@ class _Supervisor:
         assert self.child is not None
         if self.health_spec is None:
             self.phase = "running"
-            self._write_state(status="running", pid=self.child.pid, exit_code=None)
+            self._write_state(status="running", pid=self._state_pid(), exit_code=None)
         else:
             self.phase = "starting"
-            self._write_state(status="starting", pid=self.child.pid, exit_code=None)
+            self._write_state(status="starting", pid=self._state_pid(), exit_code=None)
         health_interval = max(0.05, int(self.spec.get("health_interval_ms", 300)) / 1000.0)
-        next_health = time.monotonic()
+        # Give the Host a short startup window before the first probe so a
+        # fixture that binds then exits almost immediately is observed as
+        # crashed instead of being reported ready during a microsecond race.
+        next_health = time.monotonic() + min(0.2, health_interval)
         try:
             while True:
                 if self.stop_requested.is_set():
-                    self._write_state(status="stopping", pid=self.child.pid if self.child else None, exit_code=None)
+                    self._write_state(status="stopping", pid=self._state_pid(), exit_code=None)
                     rc = self._terminate_child()
                     self.last_exit_code = rc
                     self.child = None
@@ -478,6 +570,7 @@ class _Supervisor:
                     self.last_exit_code = rc
                     self._join_log_threads()
                     self.child = None
+                    self.service_pid = None
                     self._retire_watchdog()
                     # Unexpected exit: perform bounded on-failure restart or record crash.
                     if (
@@ -509,12 +602,12 @@ class _Supervisor:
                         assert self.child is not None
                         if self.health_spec is None:
                             self.phase = "running"
-                            self._write_state(status="running", pid=self.child.pid, exit_code=None)
+                            self._write_state(status="running", pid=self._state_pid(), exit_code=None)
                         else:
                             self._write_state(
-                                status="restarting", pid=self.child.pid, exit_code=None
+                                status="restarting", pid=self._state_pid(), exit_code=None
                             )
-                        next_health = time.monotonic()
+                        next_health = time.monotonic() + min(0.2, health_interval)
                         continue
                     status = "crashed" if rc != 0 else "stopped"
                     reason = "crashed" if rc != 0 else "unexpected_exit"
@@ -531,7 +624,7 @@ class _Supervisor:
                     return self._finish_limit_exceeded("wall", force=False)
                 if self.mem_mb is not None and now >= self.next_mem_check:
                     self.next_mem_check = now + 0.1
-                    rss_mb = self._process_rss_mb(child.pid)
+                    rss_mb = self._process_rss_mb(self.wrapper_pid or child.pid)
                     if rss_mb is not None:
                         if self.peak_rss_mb is None or rss_mb > self.peak_rss_mb:
                             self.peak_rss_mb = round(rss_mb, 2)
@@ -552,7 +645,7 @@ class _Supervisor:
                     if result["ok"]:
                         self.phase = "running"
                     status = "running" if self.phase == "running" else self.phase
-                    self._write_state(status=status, pid=child.pid, exit_code=None)
+                    self._write_state(status=status, pid=self._state_pid(), exit_code=None)
                     next_health = now + health_interval
 
                 self.stop_requested.wait(timeout=0.04)

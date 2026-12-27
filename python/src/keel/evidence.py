@@ -323,25 +323,33 @@ def _run_sandboxed(
         env["PYTHONPATH"] = str(cwd) + ((os.pathsep + existing) if existing else "")
         if env_extra:
             env.update(env_extra)
+        plan = None
         if use_sandbox:
             from .sandbox import build_sandbox
 
             plan = build_sandbox(command, workspace=cwd, writable_dir=work)
             argv = list(plan.argv)
             strength = plan.strength
+            pass_fds = plan.pass_fds
         else:
             argv = list(command)
             strength = "none"
+            pass_fds = ()
         try:
-            proc = subprocess.Popen(
-                argv,
-                cwd=str(cwd),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=str(cwd),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                    pass_fds=pass_fds,
+                )
+            finally:
+                if plan is not None:
+                    plan.close()
         except OSError as exc:
             return {
                 "returncode": None,
@@ -534,15 +542,19 @@ def _run_eval_child(mode: str, config: Mapping[str, Any], *, timeout: float = 60
         env["PYTHONPATH"] = src_root + ((os.pathsep + existing) if existing else "")
         plan = build_sandbox(command, workspace=workspace, writable_dir=work)
         try:
-            proc = subprocess.Popen(
-                list(plan.argv),
-                cwd=str(workspace),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
+            try:
+                proc = subprocess.Popen(
+                    list(plan.argv),
+                    cwd=str(workspace),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                    pass_fds=plan.pass_fds,
+                )
+            finally:
+                plan.close()
         except OSError as exc:
             return {
                 "error": f"evaluation child could not start: {type(exc).__name__}: {exc}"

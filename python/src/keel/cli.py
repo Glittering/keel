@@ -1340,6 +1340,20 @@ def _rewrite_legacy_alias(argv: list[str]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw = _rewrite_legacy_alias(list(sys.argv[1:] if argv is None else argv))
+    # Split "--" ourselves: Python <=3.12.3 argparse loses the separator when
+    # subcommand options (e.g. --network allow) precede it.
+    forwarded: list[str] | None = None
+    if "--" in raw:
+        sep = raw.index("--")
+        raw, forwarded = raw[:sep], raw[sep + 1 :]
     parser = build_parser()
-    args = parser.parse_args(_rewrite_legacy_alias(list(sys.argv[1:] if argv is None else argv)))
+    args = parser.parse_args(raw)
+    if forwarded is not None:
+        if args.func is cmd_project_run:
+            args.args = list(forwarded)
+        elif args.func is cmd_service_start:
+            args.service_args = list(forwarded)
+        else:
+            parser.error("unrecognized arguments: -- " + " ".join(forwarded))
     return args.func(args)

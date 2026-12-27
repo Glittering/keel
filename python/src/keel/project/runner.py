@@ -77,19 +77,28 @@ def _run_sandboxed(
     policy: Policy,
     *,
     env_extra: dict[str, str] | None = None,
+    read_paths_extra: tuple[Path | str, ...] = (),
 ) -> tuple[int, str, str, str | None]:
     tmp_dir = Path(tempfile.mkdtemp(prefix="keel-project-run-")).resolve()
     stdout_path = tmp_dir / "stdout.txt"
     stderr_path = tmp_dir / "stderr.txt"
     reason: str | None = None
     try:
+        if policy.read_paths is None:
+            read_paths = None
+        else:
+            read_paths = list(policy.read_paths)
+            for extra in read_paths_extra:
+                text = str(extra)
+                if text and text not in read_paths:
+                    read_paths.append(text)
         plan = build_sandbox(
             argv,
             workspace=project.root,
             writable_dir=tmp_dir,
             allow_network=policy.network == "allow",
             allow_workspace_write=policy.workspace == "rw",
-            read_paths=policy.read_paths,
+            read_paths=read_paths,
             write_paths=policy.write_paths,
             allow_subprocess=policy.subprocess == "allow",
         )
@@ -112,15 +121,19 @@ def _run_sandboxed(
         out_fh = open(stdout_path, "wb")
         err_fh = open(stderr_path, "wb")
         try:
-            proc = subprocess.Popen(
-                list(plan.argv),
-                cwd=str(project.root),
-                env=env,
-                start_new_session=True,
-                preexec_fn=None if cpu_soft_seconds is None else _make_cpu_limit(cpu_soft_seconds),
-                stdout=out_fh,
-                stderr=err_fh,
-            )
+            try:
+                proc = subprocess.Popen(
+                    list(plan.argv),
+                    cwd=str(project.root),
+                    env=env,
+                    start_new_session=True,
+                    preexec_fn=None if cpu_soft_seconds is None else _make_cpu_limit(cpu_soft_seconds),
+                    stdout=out_fh,
+                    stderr=err_fh,
+                    pass_fds=plan.pass_fds,
+                )
+            finally:
+                plan.close()
             try:
                 returncode, _rusage, reason, _peak = _wait_with_limits(proc, policy, started)
             except BaseException:
@@ -169,6 +182,7 @@ def _run_core_kernel(project: Project, build: ProjectBuildResult, kernel: Kernel
         project,
         policy,
         env_extra=_build_env(build),
+        read_paths_extra=(cached.cache_dir,),
     )
     return ProjectRunResult(
         project=project,

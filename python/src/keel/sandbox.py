@@ -27,15 +27,18 @@ The runtime never silently claims isolation it does not have.
 
 from __future__ import annotations
 
+import platform as _machine_platform
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 
 class SandboxPlan:
-    __slots__ = ("strength", "kind", "argv", "warn")
+    __slots__ = ("strength", "kind", "argv", "warn", "pass_fds", "_fd_file")
 
     def __init__(
         self,
@@ -43,14 +46,89 @@ class SandboxPlan:
         kind: str,
         argv: tuple[str, ...],
         warn: str | None = None,
+        *,
+        pass_fds: tuple[int, ...] = (),
+        fd_file: object | None = None,
     ) -> None:
         object.__setattr__(self, "strength", strength)
         object.__setattr__(self, "kind", kind)
         object.__setattr__(self, "argv", argv)
         object.__setattr__(self, "warn", warn)
+        object.__setattr__(self, "pass_fds", tuple(pass_fds))
+        object.__setattr__(self, "_fd_file", fd_file)
+
+    def close(self) -> None:
+        """Release any auxiliary fd/file held for the next sandbox launch."""
+        fh = getattr(self, "_fd_file", None)
+        if fh is not None:
+            object.__setattr__(self, "_fd_file", None)
+            object.__setattr__(self, "pass_fds", ())
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("SandboxPlan is immutable")
+
+
+# syscall numbers for bind(2) on Linux architectures Keel targets.
+_BIND_SYSCALL_NUMBERS = {
+    "x86_64": 49,
+    "amd64": 49,
+    "aarch64": 200,
+    "arm64": 200,
+    "i386": 361,
+    "i686": 361,
+    "armv7l": 282,
+    "ppc64le": 327,
+    "s390x": 362,
+    "riscv64": 200,
+}
+_BIND_DENY_BPF_CACHE: dict[str, bytes | None] = {}
+
+
+def _linux_bind_deny_bpf() -> bytes | None:
+    """Return a cBPF program that rejects bind(2) with EACCES.
+
+    Linux network namespaces isolate sockets but still allow a process to
+    bind its private loopback; the default policy (like macOS sandbox-exec)
+    must reject listener binding itself so Host apps fail fast with EACCES.
+    """
+    machine = _machine_platform.machine().lower()
+    if machine in _BIND_DENY_BPF_CACHE:
+        return _BIND_DENY_BPF_CACHE[machine]
+    nr = _BIND_SYSCALL_NUMBERS.get(machine)
+    if nr is None:
+        _BIND_DENY_BPF_CACHE[machine] = None
+        return None
+    # struct sock_filter { u16 code; u8 jt; u8 jf; u32 k; }
+    insns = (
+        (0x20, 0, 0, 0),  # BPF_LD | BPF_W | BPF_ABS: seccomp_data.nr
+        (0x15, 0, 1, nr),  # BPF_JMP | BPF_JEQ | BPF_K: if nr == bind
+        (0x06, 0, 0, 0x00050000 | 13),  # SECCOMP_RET_ERRNO | EACCES
+        (0x06, 0, 0, 0x7FFF0000),  # SECCOMP_RET_ALLOW
+    )
+    data = b"".join(struct.pack("<HBBI", *insn) for insn in insns)
+    _BIND_DENY_BPF_CACHE[machine] = data
+    return data
+
+
+def _open_bind_deny_seccomp() -> tuple[int, object] | None:
+    data = _linux_bind_deny_bpf()
+    if data is None:
+        return None
+    fh = tempfile.TemporaryFile(prefix="keel-seccomp-")
+    fh.write(data)
+    fh.flush()
+    fh.seek(0)
+    return fh.fileno(), fh
 
 
 def _sbpl_quote(value: str) -> str:
@@ -386,10 +464,17 @@ def build_sandbox(
                         which,
                         detail_override=f"bwrap unusable: {detail}",
                     )
+            seccomp = _open_bind_deny_seccomp() if not allow_network else None
+            seccomp_fd = seccomp[0] if seccomp else None
+            seccomp_file = seccomp[1] if seccomp else None
+            pass_fds = (seccomp_fd,) if seccomp_fd is not None else ()
+
             if read_paths is None:
                 argv_list: list[str] = [exe, "--die-with-parent"]
                 if not allow_network:
                     argv_list.append("--unshare-net")
+                    if seccomp_fd is not None:
+                        argv_list.extend(["--seccomp", str(seccomp_fd)])
                 argv_list.extend(
                     [
                         "--ro-bind",
@@ -412,6 +497,8 @@ def build_sandbox(
                     kind="linux-bwrap",
                     argv=tuple(argv_list),
                     warn=None,
+                    pass_fds=pass_fds,
+                    fd_file=seccomp_file,
                 )
 
             reads, writes = _resolve_capability_paths(
@@ -424,6 +511,8 @@ def build_sandbox(
             argv_list = [exe, "--die-with-parent"]
             if not allow_network:
                 argv_list.append("--unshare-net")
+                if seccomp_fd is not None:
+                    argv_list.extend(["--seccomp", str(seccomp_fd)])
             argv_list.extend(["--tmpfs", "/"])
             for root in reads:
                 if root in ("/proc", "/dev", "/sys"):
@@ -448,6 +537,8 @@ def build_sandbox(
                     if allow_subprocess
                     else "linux bwrap: subprocess deny is not kernel-enforced (untested platform)"
                 ),
+                pass_fds=pass_fds,
+                fd_file=seccomp_file,
             )
         return _no_sandbox(cmd, plat, which)
 
