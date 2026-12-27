@@ -8,9 +8,12 @@ codes + thread-local error details into structured Python exceptions.
 from __future__ import annotations
 
 import array as _array
+import atexit
 import ctypes
 import hashlib
 import json
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -248,9 +251,31 @@ class CoreLibrary:
                 if _sha256_file(aux) != _normalize_hash(str(manifest[key])):
                     raise CoreAbiError(f"Core-1 {label}校验失败（可能被篡改）")
 
+        # dlopen (glibc) and dyld cache loaded images by pathname.  A rebuilt
+        # cache entry reuses the same path, so loading it in a long-lived host
+        # process can otherwise return the stale mapping (and on Linux crash
+        # when the previous mapping's file was overwritten in place).  Load
+        # each CoreLibrary from a private copy with a unique pathname.
+        temp_dir = Path(tempfile.mkdtemp(prefix="keel-coreabi-load-"))
+        loaded_path = temp_dir / library_path.name
         try:
-            dll = ctypes.CDLL(str(library_path))
+            shutil.copyfile(library_path, loaded_path)
         except OSError as exc:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise CoreAbiError(f"无法准备 Core-1 共享库加载副本：{exc}") from exc
+
+        def _cleanup_loaded_copy() -> None:
+            try:
+                loaded_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+        atexit.register(_cleanup_loaded_copy)
+        try:
+            dll = ctypes.CDLL(str(loaded_path))
+        except OSError as exc:
+            _cleanup_loaded_copy()
             raise CoreAbiError(f"无法加载 Core-1 共享库：{exc}") from exc
         try:
             dll.keel_core1_abi_version.argtypes = []
@@ -399,6 +424,9 @@ class CoreLibrary:
 
         invoke.__name__ = name
         invoke.__doc__ = f"Call Core-1 ABI function {name}({', '.join(p['type'] for p in meta['params'])}) -> {meta['return']['type']}"
+        # Cache the bound invoker so hot call paths do not rebuild a closure
+        # and docstring on every attribute access.
+        self.__dict__[name] = invoke
         return invoke
 
     def call(self, name: str, args: tuple[Any, ...] | list[Any], *, out_capacity: int | None = None) -> Any:
@@ -496,7 +524,11 @@ class CoreLibrary:
             if n > 0 and set(map(type, value)) != {int}:
                 raise CoreAbiTypeError(f"{label} 期望元素全部为 int（严格拒绝 bool/float/字符串等）")
             try:
-                arr = _array.array("q", value)
+                if type(value) is list:
+                    arr = _array.array("q")
+                    arr.fromlist(value)
+                else:
+                    arr = _array.array("q", value)
             except OverflowError as exc:
                 raise CoreAbiTypeError(f"{label} 存在超出 int64 范围的元素") from exc
             if n == 0:
@@ -506,7 +538,12 @@ class CoreLibrary:
         if elem == "float":
             if n > 0 and set(map(type, value)) != {float}:
                 raise CoreAbiTypeError(f"{label} 期望元素全部为 float（严格拒绝 int/bool/字符串等）")
-            arr = _array.array("d", value)
+            # list.fromlist avoids the generic iterable constructor path.
+            if type(value) is list:
+                arr = _array.array("d")
+                arr.fromlist(value)
+            else:
+                arr = _array.array("d", value)
             if n == 0:
                 return None, ctypes.c_int64(0), arr
             ptr_value = arr.buffer_info()[0]

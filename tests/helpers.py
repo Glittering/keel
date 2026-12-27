@@ -60,7 +60,9 @@ _DENIAL_LINE = re.compile(
 _ALLOWED_LINE = re.compile(r"^(?:WRITE|OUTSIDE_WRITE|NETWORK)_ALLOWED$", re.MULTILINE)
 _DENIAL_ERRNOS = {
     "WRITE_DENIED": {None, 30, 13, 1},
-    "OUTSIDE_WRITE_DENIED": {None, 30, 13, 1},
+    # Linux bwrap restricted-root mode returns ENOENT (2) for writes whose
+    # parent directory is not mounted inside the sandbox.
+    "OUTSIDE_WRITE_DENIED": {None, 30, 13, 1, 2},
     "NETWORK_DENIED": {None, 13, 111},
 }
 
@@ -79,7 +81,12 @@ def denial_matches(output: str, marker: str) -> bool:
         kind, exc_name, errno_text = match.groups()
         if kind != marker:
             continue
-        if exc_name not in ("PermissionError", "OSError", "ConnectionRefusedError"):
+        if exc_name not in (
+            "PermissionError",
+            "OSError",
+            "ConnectionRefusedError",
+            "FileNotFoundError",
+        ):
             continue
         errno = int(errno_text) if errno_text is not None else None
         if errno not in _DENIAL_ERRNOS[marker]:

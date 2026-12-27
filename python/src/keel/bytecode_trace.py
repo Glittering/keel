@@ -40,6 +40,7 @@ SUPPORTED_OPS = frozenset(
         "LOAD_FAST_BORROW",
         "LOAD_FAST_BORROW_LOAD_FAST_BORROW",
         "LOAD_DEREF",
+        "LOAD_CLOSURE",
         "STORE_DEREF",
         "LOAD_FAST_AND_CLEAR",
         "MAKE_CELL",
@@ -439,6 +440,7 @@ def trace_call(
                     "LOAD_FAST_CHECK",
                     "LOAD_FAST_BORROW",
                     "LOAD_DEREF",
+                    "LOAD_CLOSURE",
                 ):
                     name = ins.argval
                     if name in frame.f_locals:

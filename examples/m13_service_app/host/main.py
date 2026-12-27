@@ -20,11 +20,21 @@ import errno
 import json
 import os
 import signal
+import socketserver
 import sys
 import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class _ServiceHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # Avoid HTTPServer.server_bind's blocking socket.getfqdn() lookup.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 class _State:
@@ -113,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         port = int(os.environ.get("KEEL_SERVICE_PORT", "8080"))
     try:
-        server = ThreadingHTTPServer((args.host, port), _make_handler(_State()))
+        server = _ServiceHTTPServer((args.host, port), _make_handler(_State()))
     except OSError as exc:
         reason = "address in use" if exc.errno == errno.EADDRINUSE else str(exc)
         print(f"serviceapp.bind_failed: {args.host}:{port}: {reason}", file=sys.stderr, flush=True)

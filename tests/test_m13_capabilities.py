@@ -130,23 +130,70 @@ class CapabilityModelTests(unittest.TestCase):
         def which_linux(name):
             return "/usr/bin/bwrap" if name == "bwrap" else None
 
-        linux = build_sandbox(
+        with tempfile.TemporaryDirectory(prefix="keel-m13-sandbox-") as td:
+            base = Path(td)
+            ws = base / "work"
+            run = base / "run"
+            out = base / "out"
+            for path in (ws, run, out):
+                path.mkdir()
+            missing = base / "missing-read-root"
+            linux = build_sandbox(
+                ["python", "script.py"],
+                workspace=ws,
+                writable_dir=run,
+                platform="linux",
+                which=which_linux,
+                read_paths=(missing,),
+                write_paths=(out,),
+                allow_subprocess=False,
+            )
+        argv = list(linux.argv)
+        self.assertIn("--unshare-net", argv)
+        self.assertIn("--tmpfs", argv)
+        pairs = list(zip(argv, argv[1:]))
+        self.assertNotIn(("/", "/"), pairs)
+        self.assertIn((str(ws), str(ws)), pairs)
+        self.assertIn((str(out), str(out)), pairs)
+        self.assertNotIn((str(missing), str(missing)), pairs)
+        self.assertEqual(argv[-2:], ["python", "script.py"])
+
+    def test_linux_runtime_roots_exist_and_unusable_bwrap_falls_back(self):
+        from keel.sandbox import _runtime_read_roots
+
+        roots = _runtime_read_roots()
+        missing = [root for root in roots if not Path(root).exists()]
+        self.assertEqual(missing, [], f"bwrap would fail to bind missing roots: {missing}")
+
+        def which_linux(name):
+            return "/usr/bin/bwrap" if name == "bwrap" else None
+
+        fallback = build_sandbox(
             ["python", "script.py"],
             workspace=Path("/work"),
             writable_dir=Path("/tmp/run"),
             platform="linux",
             which=which_linux,
             read_paths=(),
-            write_paths=(Path("/data/out"),),
-            allow_subprocess=False,
+            bwrap_probe=lambda exe: (False, "bwrap: setting up uid map: Permission denied"),
         )
-        argv = list(linux.argv)
-        self.assertIn("--unshare-net", argv)
-        self.assertIn("--tmpfs", argv)
-        self.assertNotIn(("/", "/"), list(zip(argv, argv[1:])))
-        self.assertIn(("/work", "/work"), list(zip(argv, argv[1:])))
-        self.assertIn(("/data/out", "/data/out"), list(zip(argv, argv[1:])))
-        self.assertEqual(argv[-2:], ["python", "script.py"])
+        self.assertEqual(fallback.strength, "none")
+        self.assertEqual(fallback.kind, "none")
+        self.assertEqual(fallback.argv, ("python", "script.py"))
+        self.assertIn("bwrap unusable", fallback.warn)
+        self.assertIn("Permission denied", fallback.warn)
+
+        working = build_sandbox(
+            ["python", "script.py"],
+            workspace=Path("/work"),
+            writable_dir=Path("/tmp/run"),
+            platform="linux",
+            which=which_linux,
+            read_paths=(),
+            bwrap_probe=lambda exe: (True, ""),
+        )
+        self.assertEqual(working.strength, "full")
+        self.assertEqual(working.kind, "linux-bwrap")
 
 
 class _MacRealCapabilityTests(unittest.TestCase):

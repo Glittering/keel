@@ -28,6 +28,7 @@ The runtime never silently claims isolation it does not have.
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -77,7 +78,6 @@ def _runtime_read_roots() -> list[str]:
         sys.base_prefix,
         sys.exec_prefix,
         sys.base_exec_prefix,
-        Path(sys.executable),
         Path(sys.executable).resolve().parent,
         Path(sys.executable).parent,
         "/usr",
@@ -101,6 +101,13 @@ def _runtime_read_roots() -> list[str]:
     roots: list[str] = []
     for candidate in candidates:
         path = Path(candidate)
+        # Only bind paths that exist: Linux bwrap ro-bind fails on missing
+        # sources (e.g. macOS-only /System and /Library on Linux).
+        try:
+            if not path.exists():
+                continue
+        except OSError:
+            continue
         _add_path(seen, roots, path)
         try:
             resolved = path.resolve()
@@ -256,10 +263,52 @@ def macos_profile(
     )
 
 
+_LINUX_BWRAP_PROBE_CACHE: dict[str, tuple[bool, str]] = {}
+
+
+def _probe_linux_bwrap(exe: str) -> tuple[bool, str]:
+    """Return (usable, detail) for a bwrap binary.
+
+    Ubuntu 24.04 ships bwrap but restricts unprivileged user namespaces via
+    AppArmor by default, so `which("bwrap")` alone is not proof that sandboxing
+    works.  Probe a minimal network-unshared invocation once per executable.
+    """
+    cached = _LINUX_BWRAP_PROBE_CACHE.get(exe)
+    if cached is not None:
+        return cached
+    true_bin = "/bin/true" if Path("/bin/true").exists() else "/usr/bin/true"
+    probe = [exe, "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--", true_bin]
+    try:
+        result = subprocess.run(
+            probe,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        outcome = (False, f"{type(exc).__name__}: {exc}")
+    else:
+        if result.returncode == 0:
+            outcome = (True, "")
+        else:
+            lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
+            detail = lines[-1] if lines else f"exit code {result.returncode}"
+            outcome = (False, detail)
+    _LINUX_BWRAP_PROBE_CACHE[exe] = outcome
+    return outcome
+
+
 def _no_sandbox(
-    command: Sequence[str], platform: str, which: Callable[[str], str | None]
+    command: Sequence[str],
+    platform: str,
+    which: Callable[[str], str | None],
+    *,
+    detail_override: str | None = None,
 ) -> SandboxPlan:
-    if platform == "darwin":
+    if detail_override is not None:
+        detail = detail_override
+    elif platform == "darwin":
         detail = "sandbox-exec not found"
     elif platform.startswith("linux"):
         detail = "bwrap not found"
@@ -284,6 +333,7 @@ def build_sandbox(
     read_paths: Iterable[Path | str] | None = None,
     write_paths: Iterable[Path | str] = (),
     allow_subprocess: bool = True,
+    bwrap_probe: Callable[[str], tuple[bool, str]] | None = None,
 ) -> SandboxPlan:
     cmd = list(command)
     plat = platform if platform is not None else sys.platform
@@ -324,6 +374,18 @@ def build_sandbox(
     if plat.startswith("linux"):
         exe = which("bwrap")
         if exe:
+            probe = bwrap_probe
+            if probe is None and which is shutil.which:
+                probe = _probe_linux_bwrap
+            if probe is not None:
+                usable, detail = probe(exe)
+                if not usable:
+                    return _no_sandbox(
+                        cmd,
+                        plat,
+                        which,
+                        detail_override=f"bwrap unusable: {detail}",
+                    )
             if read_paths is None:
                 argv_list: list[str] = [exe, "--die-with-parent"]
                 if not allow_network:
@@ -342,7 +404,8 @@ def build_sandbox(
                     argv_list.extend(["--bind", str(workspace), str(workspace)])
                 if write_paths:
                     for path in write_paths:
-                        argv_list.extend(["--bind", str(path), str(path)])
+                        if Path(path).exists():
+                            argv_list.extend(["--bind", str(path), str(path)])
                 argv_list.extend(["--chdir", str(workspace), "--", *cmd])
                 return SandboxPlan(
                     strength="full",
@@ -365,8 +428,14 @@ def build_sandbox(
             for root in reads:
                 if root in ("/proc", "/dev", "/sys"):
                     continue
+                # bwrap rejects ro-bind sources that do not exist (e.g. an
+                # as-yet-uncreated cache/AOT directory or a file path root).
+                if not Path(root).exists():
+                    continue
                 argv_list.extend(["--ro-bind", root, root])
             for path in writes:
+                if not Path(path).exists():
+                    continue
                 argv_list.extend(["--bind", path, path])
             argv_list.extend(["--proc", "/proc", "--dev", "/dev"])
             argv_list.extend(["--chdir", str(workspace), "--", *cmd])

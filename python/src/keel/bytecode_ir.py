@@ -707,20 +707,25 @@ def _rewrite_genexpr_max(
             idx += 1
             continue
         # Match: max; <closure value loads>; BUILD_TUPLE k;
-        # LOAD_CONST <genexpr>; MAKE_FUNCTION; SET_FUNCTION_ATTRIBUTE 8;
+        # LOAD_CONST <genexpr>; MAKE_FUNCTION [closure flag inline on 3.12
+        # or via SET_FUNCTION_ATTRIBUTE 8 on 3.13+];
         # <iterable>; GET_ITER; CALL 0; CALL 1.
         j = idx + 1
         closure_names: list[str] = []
-        while j < len(instructions) and instructions[j].opname in ("LOAD_FAST", "LOAD_DEREF"):
+        while j < len(instructions) and instructions[j].opname in (
+            "LOAD_FAST",
+            "LOAD_DEREF",
+            "LOAD_CLOSURE",
+            "LOAD_FAST_BORROW",
+        ):
             closure_names.append(instructions[j].argval)
             j += 1
         if (
-            j + 4 >= len(instructions)
+            j + 3 >= len(instructions)
             or instructions[j].opname != "BUILD_TUPLE"
             or instructions[j + 1].opname != "LOAD_CONST"
             or not isinstance(instructions[j + 1].argval, types.CodeType)
             or instructions[j + 2].opname != "MAKE_FUNCTION"
-            or instructions[j + 3].opname != "SET_FUNCTION_ATTRIBUTE"
         ):
             result.append(ins)
             idx += 1
@@ -736,8 +741,22 @@ def _rewrite_genexpr_max(
             result.append(ins)
             idx += 1
             continue
+        after_make = j + 3
+        make_fn = instructions[j + 2]
+        has_closure_flag = isinstance(make_fn.arg, int) and bool(make_fn.arg & 8)
+        if after_make < len(instructions) and instructions[after_make].opname == "SET_FUNCTION_ATTRIBUTE":
+            if instructions[after_make].arg != 8:
+                result.append(ins)
+                idx += 1
+                continue
+            has_closure_flag = True
+            after_make += 1
+        if not has_closure_flag:
+            result.append(ins)
+            idx += 1
+            continue
         free_map = dict(zip(gen_code.co_freevars, closure_names))
-        j += 4
+        j = after_make
         iter_start = j
         while j < len(instructions) and instructions[j].opname != "GET_ITER":
             if instructions[j].opname in JUMPS or instructions[j].opname in BRANCHES:
@@ -814,28 +833,36 @@ def _rewrite_genexpr_max(
         bi = 0
         while bi < len(body_clean):
             b = body_clean[bi]
-            if (
-                b.opname == "COPY"
-                and bi + 7 < len(body_clean)
-                and body_clean[bi + 1].opname == "TO_BOOL"
-                and body_clean[bi + 2].opname == "POP_JUMP_IF_TRUE"
-                and body_clean[bi + 3].opname == "POP_TOP"
-                and body_clean[bi + 4].opname == "LOAD_CONST"
-            ):
-                target = body_clean[bi + 2].argval
-                default_const = body_clean[bi + 4].argval
-                # Find target index (instruction after target offset).
-                target_pos = None
-                for bj in range(bi + 5, len(body_clean)):
-                    if body_clean[bj].offset == target:
-                        target_pos = bj
-                        break
-                if target_pos is not None:
-                    processed_body.append(
-                        _SyntheticIns("KEEL_OBJ_OR", fresh(), payload=default_const)
-                    )
-                    bi = target_pos
-                    continue
+            if b.opname == "COPY":
+                bp = bi + 1
+                if bp < len(body_clean) and body_clean[bp].opname == "TO_BOOL":
+                    bp += 1
+                if bp < len(body_clean) and body_clean[bp].opname == "POP_JUMP_IF_TRUE":
+                    q = bp + 1
+                    while q < len(body_clean) and body_clean[q].opname in ("NOT_TAKEN", "NOP"):
+                        q += 1
+                    if (
+                        q + 1 < len(body_clean)
+                        and body_clean[q].opname == "POP_TOP"
+                        and body_clean[q + 1].opname in ("LOAD_CONST", "LOAD_SMALL_INT")
+                    ):
+                        target = body_clean[bp].argval
+                        default_const = body_clean[q + 1].argval
+                        # Find target index (instruction after target offset).
+                        target_pos = None
+                        for bj in range(q + 2, len(body_clean)):
+                            if body_clean[bj].offset == target:
+                                target_pos = bj
+                                break
+                        if target_pos is not None:
+                            processed_body.append(
+                                _SyntheticIns("KEEL_OBJ_OR", fresh(), payload=default_const)
+                            )
+                            bi = target_pos
+                            continue
+            if b.opname in ("NOT_TAKEN", "NOP"):
+                bi += 1
+                continue
             processed_body.append(b)
             bi += 1
 
@@ -885,7 +912,7 @@ def _rewrite_genexpr_max(
         for b in body_to_emit:
             if b.opname == "LOAD_DEREF":
                 result.append(_SyntheticIns("LOAD_DEREF", fresh(), argval=free_map.get(b.argval, b.argval)))
-            elif b.opname == "LOAD_FAST":
+            elif b.opname in ("LOAD_FAST", "LOAD_FAST_BORROW"):
                 nm = b.argval
                 if nm in free_map:
                     # Free variables are parent locals in the inlined loop.
@@ -2901,7 +2928,12 @@ def build_ir(
                         raise NotCompilable(
                             f"unsupported return value at offset {offset}"
                         )
-                    if value["type"] not in NUMERIC_TYPES and value["type"] not in ("dict", "ostr", "pobj"):
+                    if value["type"] not in NUMERIC_TYPES and value["type"] not in (
+                        "dict",
+                        "ostr",
+                        "pobj",
+                        "none",
+                    ):
                         raise NotCompilable(
                             f"unsupported return type {value['type']!r} at offset {offset}"
                         )
