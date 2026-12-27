@@ -11,7 +11,6 @@ import array as _array
 import ctypes
 import hashlib
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -109,11 +108,15 @@ class CoreLibrary:
         manifest: dict[str, Any],
         dll: ctypes.CDLL,
         functions: dict[str, dict[str, Any]],
+        record_types: dict[str, type[ctypes.Structure]],
+        record_fields: dict[str, list[dict[str, str]]],
     ):
         self.manifest_path = manifest_path
         self.manifest = manifest
         self._dll = dll
         self._functions = functions
+        self._record_types = record_types
+        self._record_fields = record_fields
         self._abi_version = int(dll.keel_core1_abi_version())
         if self._abi_version != int(manifest["abi_version"]):
             raise CoreAbiError(
@@ -127,6 +130,88 @@ class CoreLibrary:
     @property
     def functions(self) -> list[str]:
         return sorted(self._functions)
+
+    @property
+    def records(self) -> list[str]:
+        return sorted(self._record_types)
+
+    def record_type(self, name: str) -> type[ctypes.Structure]:
+        """Return the ctypes Structure class whose layout matches core1.h."""
+        cls = self._record_types.get(name)
+        if cls is None:
+            raise CoreAbiError(f"Core-1 ABI 库没有导出 record 类型：{name}")
+        return cls
+
+    @staticmethod
+    def _build_record_types(raw_records: Any) -> tuple[dict[str, type[ctypes.Structure]], dict[str, list[dict[str, str]]]]:
+        if raw_records is None:
+            raw_records = []
+        if not isinstance(raw_records, list):
+            raise CoreAbiError("manifest.records 必须是列表")
+        fields_by_name: dict[str, list[dict[str, str]]] = {}
+        for raw in raw_records:
+            if not isinstance(raw, dict):
+                raise CoreAbiError("manifest record 条目必须是对象")
+            name = raw.get("name")
+            if not isinstance(name, str) or not name.isidentifier():
+                raise CoreAbiError(f"manifest record 名称非法：{name!r}")
+            if name in fields_by_name:
+                raise CoreAbiError(f"manifest record 重复：{name}")
+            raw_fields = raw.get("fields")
+            if not isinstance(raw_fields, list):
+                raise CoreAbiError(f"record {name} 的 fields 必须是列表")
+            fields: list[dict[str, str]] = []
+            seen_fields: set[str] = set()
+            for rf in raw_fields:
+                if not isinstance(rf, dict):
+                    raise CoreAbiError(f"record {name} 的字段条目必须是对象")
+                fname = rf.get("name")
+                ftype = rf.get("type")
+                if not isinstance(fname, str) or not fname.isidentifier() or fname.startswith("_"):
+                    raise CoreAbiError(f"record {name} 字段名非法：{fname!r}")
+                if fname in seen_fields:
+                    raise CoreAbiError(f"record {name} 字段重复：{fname}")
+                if not isinstance(ftype, str) or (ftype not in _SCALAR_CTYPES and not ftype.startswith("record:")):
+                    raise CoreAbiError(f"record {name} 字段 {fname} 类型不受支持：{ftype!r}")
+                seen_fields.add(fname)
+                fields.append({"name": fname, "type": ftype})
+            fields_by_name[name] = fields
+
+        classes: dict[str, type[ctypes.Structure]] = {}
+        visiting: set[str] = set()
+
+        def build(name: str) -> type[ctypes.Structure]:
+            if name in classes:
+                return classes[name]
+            if name in visiting:
+                raise CoreAbiError(f"manifest record 存在递归定义：{name}")
+            if name not in fields_by_name:
+                raise CoreAbiError(f"record 引用了未声明类型：{name}")
+            visiting.add(name)
+            fields = fields_by_name[name]
+            c_fields: list[tuple[str, Any]] = []
+            for f in fields:
+                ftype = f["type"]
+                if ftype in _SCALAR_CTYPES:
+                    c_fields.append((f["name"], _SCALAR_CTYPES[ftype]))
+                else:
+                    nested = ftype[len("record:") :]
+                    c_fields.append((f["name"], build(nested)))
+            visiting.remove(name)
+            if not c_fields:
+                # Matches the generated C placeholder field for an empty record.
+                c_fields = [("_dummy", ctypes.c_int32)]
+            rec_cls = type(
+                f"CoreRecord_{name}",
+                (ctypes.Structure,),
+                {"_fields_": c_fields, "__module__": __name__},
+            )
+            classes[name] = rec_cls
+            return rec_cls
+
+        for name in fields_by_name:
+            build(name)
+        return classes, fields_by_name
 
     @classmethod
     def load(cls, path: str | Path) -> "CoreLibrary":
@@ -177,12 +262,13 @@ class CoreLibrary:
         except AttributeError as exc:
             raise CoreAbiError(f"Core-1 共享库缺少必要 ABI 辅助符号：{exc}") from exc
 
+        record_types, record_fields = cls._build_record_types(manifest.get("records"))
         manifest_funcs = manifest.get("functions")
         if not isinstance(manifest_funcs, list):
             raise CoreAbiError("manifest.functions 必须是列表")
         functions: dict[str, dict[str, Any]] = {}
         for raw in manifest_funcs:
-            meta = cls._validate_function_meta(raw)
+            meta = cls._validate_function_meta(raw, record_fields)
             name = meta["name"]
             if name in functions:
                 raise CoreAbiError(f"manifest 中函数重复：{name}")
@@ -190,7 +276,7 @@ class CoreLibrary:
                 fn = getattr(dll, meta["symbol"])
             except AttributeError as exc:
                 raise CoreAbiError(f"共享库缺少导出符号：{meta['symbol']}") from exc
-            fn.argtypes = cls._argtypes_for(meta)
+            fn.argtypes = cls._argtypes_for(meta, record_types)
             fn.restype = ctypes.c_int32
             meta["_c_fn"] = fn
             functions[name] = meta
@@ -205,7 +291,14 @@ class CoreLibrary:
                 except AttributeError as exc:
                     raise CoreAbiError(f"共享库缺少 manifest 声明导出符号：{symbol}") from exc
 
-        lib = cls(manifest_path=manifest_path, manifest=manifest, dll=dll, functions=functions)
+        lib = cls(
+            manifest_path=manifest_path,
+            manifest=manifest,
+            dll=dll,
+            functions=functions,
+            record_types=record_types,
+            record_fields=record_fields,
+        )
         if lib._abi_version != ABI_VERSION:
             raise CoreAbiError(
                 f"Core-1 共享库 ABI 版本不受支持：{lib._abi_version}（期望 {ABI_VERSION}）"
@@ -213,7 +306,12 @@ class CoreLibrary:
         return lib
 
     @staticmethod
-    def _validate_type_info(raw: Any, *, is_param: bool) -> dict[str, Any]:
+    def _validate_type_info(
+        raw: Any,
+        *,
+        is_param: bool,
+        record_fields: dict[str, list[dict[str, str]]] | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise CoreAbiError("manifest 类型信息必须是对象")
         type_name = raw.get("type")
@@ -229,10 +327,23 @@ class CoreLibrary:
             if raw.get("element") != elem:
                 raise CoreAbiError(f"类型 {type_name} 的 element 信息不匹配")
             return {"type": type_name, "shape": "array", "element": elem}
+        if isinstance(type_name, str) and type_name.startswith("record:"):
+            name = type_name[len("record:") :]
+            if shape != "record":
+                raise CoreAbiError(f"类型 {type_name} 的 shape 必须是 record")
+            if raw.get("name") != name:
+                raise CoreAbiError(f"类型 {type_name} 的 name 信息不匹配")
+            if record_fields is None or name not in record_fields:
+                raise CoreAbiError(f"manifest 引用了未声明 record：{name}")
+            return {"type": type_name, "shape": "record", "name": name}
         raise CoreAbiError(f"不支持的 ABI 类型：{type_name!r}")
 
     @classmethod
-    def _validate_function_meta(cls, raw: Any) -> dict[str, Any]:
+    def _validate_function_meta(
+        cls,
+        raw: Any,
+        record_fields: dict[str, list[dict[str, str]]] | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise CoreAbiError("manifest 函数条目必须是对象")
         name = raw.get("name")
@@ -246,24 +357,29 @@ class CoreLibrary:
             raise CoreAbiError(f"函数 {name} 的 params 必须是列表")
         params = []
         for idx, p in enumerate(raw_params):
-            info = cls._validate_type_info(p, is_param=True)
-            info["name"] = f"arg{idx}"
+            info = cls._validate_type_info(p, is_param=True, record_fields=record_fields)
+            if info["shape"] != "record":
+                info["name"] = f"arg{idx}"
             params.append(info)
-        ret = cls._validate_type_info(raw.get("return"), is_param=False)
+        ret = cls._validate_type_info(raw.get("return"), is_param=False, record_fields=record_fields)
         return {"name": name, "symbol": symbol, "params": params, "return": ret}
 
     @staticmethod
-    def _argtypes_for(meta: dict[str, Any]) -> list[Any]:
+    def _argtypes_for(meta: dict[str, Any], record_types: dict[str, type[ctypes.Structure]]) -> list[Any]:
         argtypes: list[Any] = []
         for p in meta["params"]:
             if p["shape"] == "scalar":
                 argtypes.append(_SCALAR_CTYPES[p["type"]])
+            elif p["shape"] == "record":
+                argtypes.append(record_types[p["name"]])
             else:
                 argtypes.append(ctypes.c_void_p)
                 argtypes.append(ctypes.c_int64)
         ret = meta["return"]
         if ret["shape"] == "scalar":
             argtypes.append(ctypes.POINTER(_SCALAR_CTYPES[ret["type"]]))
+        elif ret["shape"] == "record":
+            argtypes.append(ctypes.POINTER(record_types[ret["name"]]))
         else:
             argtypes.append(ctypes.c_void_p)
             argtypes.append(ctypes.c_int64)
@@ -321,6 +437,54 @@ class CoreLibrary:
         if type_name == "float":
             return ctypes.c_double(self._check_float(value, label))
         return ctypes.c_uint8(1 if self._check_bool(value, label) else 0)
+
+    def _prepare_record(self, record_name: str, value: Any, label: str) -> ctypes.Structure:
+        if type(value) is not dict:
+            raise CoreAbiTypeError(f"{label} 期望 record {record_name} 字典，得到 {type(value).__name__}")
+        fields = self._record_fields[record_name]
+        expected = {f["name"] for f in fields}
+        actual = set(value.keys())
+        if actual != expected:
+            missing = sorted(expected - actual)
+            extra = sorted(actual - expected)
+            parts = []
+            if missing:
+                parts.append(f"缺少字段 {missing}")
+            if extra:
+                parts.append(f"多余字段 {extra}")
+            raise CoreAbiTypeError(f"{label} record {record_name} 字段不匹配：{'；'.join(parts)}")
+        obj = self._record_types[record_name]()
+        for field in fields:
+            fname = field["name"]
+            ftype = field["type"]
+            flabel = f"{label}.{fname}"
+            fval = value[fname]
+            if ftype == "int":
+                setattr(obj, fname, self._check_int(fval, flabel))
+            elif ftype == "float":
+                setattr(obj, fname, self._check_float(fval, flabel))
+            elif ftype == "bool":
+                setattr(obj, fname, 1 if self._check_bool(fval, flabel) else 0)
+            else:
+                nested = ftype[len("record:") :]
+                setattr(obj, fname, self._prepare_record(nested, fval, flabel))
+        return obj
+
+    def _decode_record(self, record_name: str, obj: ctypes.Structure) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for field in self._record_fields[record_name]:
+            fname = field["name"]
+            ftype = field["type"]
+            raw = getattr(obj, fname)
+            if ftype == "bool":
+                out[fname] = bool(raw)
+            elif ftype == "int":
+                out[fname] = int(raw)
+            elif ftype == "float":
+                out[fname] = float(raw)
+            else:
+                out[fname] = self._decode_record(ftype[len("record:") :], raw)
+        return out
 
     def _prepare_array(self, meta: dict[str, Any], value: Any, label: str):
         if not isinstance(value, (list, tuple)):
@@ -384,8 +548,8 @@ class CoreLibrary:
                 f"函数 {meta['name']} 需要 {len(params)} 个参数，实际传入 {len(args)} 个"
             )
         ret = meta["return"]
-        if ret["shape"] == "scalar" and out_capacity is not None:
-            raise CoreAbiTypeError(f"函数 {meta['name']} 返回标量，不接受 out_capacity")
+        if ret["shape"] in ("scalar", "record") and out_capacity is not None:
+            raise CoreAbiTypeError(f"函数 {meta['name']} 返回 {ret['shape']}，不接受 out_capacity")
         capacity: int | None = None
         if ret["shape"] == "array" and out_capacity is not None:
             if type(out_capacity) is not int or out_capacity < 0:
@@ -399,6 +563,8 @@ class CoreLibrary:
             value = args[idx]
             if param["shape"] == "scalar":
                 c_args.append(self._prepare_scalar(param["type"], value, label))
+            elif param["shape"] == "record":
+                c_args.append(self._prepare_record(param["name"], value, label))
             else:
                 ptr, length, arr = self._prepare_array(param, value, label)
                 c_args.extend([ptr, length])
@@ -413,6 +579,12 @@ class CoreLibrary:
             if ret["type"] == "bool":
                 return bool(out.value)
             return out.value
+        if ret["shape"] == "record":
+            out = self._record_types[ret["name"]]()
+            status = fn(*c_args, ctypes.byref(out))
+            if status != 0:
+                self._raise_for_status(status)
+            return self._decode_record(ret["name"], out)
 
         # Array return: explicit capacity (one call) or automatic two-phase query.
         ctype = _ARRAY_ELEM_CTYPES[ret["type"]]

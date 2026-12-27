@@ -476,6 +476,160 @@ class CoreAbiLifecycleTests(unittest.TestCase):
         self.assertEqual(results, [("ok", 1), ("ok", 2), ("ok", 3), ("ok", 4)])
 
 
+RECORD_SRC = """\
+class Inner:
+    x: int
+    y: float
+
+
+class Pair:
+    left: Inner
+    flag: bool
+
+
+def make_inner(x: int, y: float) -> Inner:
+    return Inner(x, y)
+
+
+def shift_inner(p: Inner, dx: int, dy: float) -> Inner:
+    return Inner(p.x + dx, p.y + dy)
+
+
+def make_pair(x: int, y: float, flag: bool) -> Pair:
+    inner: Inner = Inner(x, y)
+    return Pair(inner, flag)
+
+
+def flip_pair(p: Pair) -> Pair:
+    return Pair(p.left, not p.flag)
+
+
+def nested_x(p: Pair) -> int:
+    return p.left.x
+
+
+def main() -> int:
+    p: Inner = make_inner(1, 0.5)
+    return p.x
+"""
+
+
+class CoreAbiRecordTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="keel-m13-record-")
+        api = _load_api()
+        cls.artifact = api["compile_core_library"](RECORD_SRC, out_dir=str(Path(cls._tmp.name) / "lib"))
+        cls.lib = api["CoreLibrary"].load(cls.artifact.manifest_path)
+        cls.api = api
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_manifest_records_and_record_types(self):
+        manifest = _read_manifest(self.artifact)
+        records = {r["name"]: r for r in manifest.get("records", [])}
+        self.assertIn("Inner", records)
+        self.assertIn("Pair", records)
+        self.assertEqual(
+            records["Inner"]["fields"],
+            [{"name": "x", "type": "int"}, {"name": "y", "type": "float"}],
+        )
+        self.assertEqual(
+            records["Pair"]["fields"],
+            [{"name": "left", "type": "record:Inner"}, {"name": "flag", "type": "bool"}],
+        )
+        funcs = {f["name"]: f for f in manifest["functions"]}
+        self.assertEqual(funcs["make_inner"]["return"]["shape"], "record")
+        self.assertEqual(funcs["make_inner"]["return"]["name"], "Inner")
+        self.assertEqual(funcs["shift_inner"]["params"][0]["shape"], "record")
+        inner_t = self.lib.record_type("Inner")
+        pair_t = self.lib.record_type("Pair")
+        self.assertEqual(ctypes.sizeof(inner_t), 16)
+        self.assertEqual(getattr(inner_t, "x").offset, 0)
+        self.assertEqual(getattr(inner_t, "y").offset, 8)
+        self.assertEqual(ctypes.sizeof(pair_t), 24)
+        self.assertEqual(getattr(pair_t, "left").offset, 0)
+        self.assertEqual(getattr(pair_t, "flag").offset, 16)
+        with self.assertRaises(self.api["CoreAbiError"]):
+            self.lib.record_type("Missing")
+
+    def test_record_layout_matches_generated_c_header(self):
+        manifest = _read_manifest(self.artifact)
+        root = Path(self.artifact.build_dir)
+        harness = Path(self._tmp.name) / "layout.c"
+        harness.write_text(
+            """\
+#include <stddef.h>
+#include <stdio.h>
+#include "core1.h"
+int main(void) {
+    printf("%zu %zu %zu %zu %zu %zu\\n",
+        sizeof(CoreT_r_Inner), offsetof(CoreT_r_Inner, x), offsetof(CoreT_r_Inner, y),
+        sizeof(CoreT_r_Pair), offsetof(CoreT_r_Pair, left), offsetof(CoreT_r_Pair, flag));
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        exe = Path(self._tmp.name) / "layout"
+        proc = subprocess.run(
+            [self.artifact.cc, "-std=c11", f"-I{root}", str(harness), "-o", str(exe)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        c_values = [int(x) for x in run.stdout.split()]
+        inner_t = self.lib.record_type("Inner")
+        pair_t = self.lib.record_type("Pair")
+        py_values = [
+            ctypes.sizeof(inner_t),
+            getattr(inner_t, "x").offset,
+            getattr(inner_t, "y").offset,
+            ctypes.sizeof(pair_t),
+            getattr(pair_t, "left").offset,
+            getattr(pair_t, "flag").offset,
+        ]
+        self.assertEqual(py_values, c_values)
+
+    def test_record_calls_and_nested_values(self):
+        lib = self.lib
+        api = self.api
+        self.assertEqual(lib.make_inner(7, 1.5), {"x": 7, "y": 1.5})
+        self.assertEqual(lib.shift_inner({"x": 7, "y": 1.5}, 2, 0.25), {"x": 9, "y": 1.75})
+        pair = lib.make_pair(3, 0.5, True)
+        self.assertEqual(pair, {"left": {"x": 3, "y": 0.5}, "flag": True})
+        self.assertEqual(lib.flip_pair(pair), {"left": {"x": 3, "y": 0.5}, "flag": False})
+        self.assertEqual(lib.nested_x(pair), 3)
+
+        bad_values = [
+            {"x": 7},  # missing field
+            {"x": 7, "y": 1.5, "z": 0},  # extra field
+            {"x": 7, "y": 1},  # int for float
+            {"x": True, "y": 1.5},  # bool for int
+            {"x": 7, "y": "1.5"},
+            None,
+            [7, 1.5],
+        ]
+        for value in bad_values:
+            with self.subTest(value=value):
+                with self.assertRaises(api["CoreAbiTypeError"]):
+                    lib.shift_inner(value, 1, 0.5)
+        for value in (
+            {"left": {"x": 1, "y": 0.5}},
+            {"left": {"x": 1, "y": 0.5}, "flag": 1},
+            {"left": None, "flag": True},
+            {"left": {"x": 1, "y": 0.5}, "flag": True, "extra": 0},
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(api["CoreAbiTypeError"]):
+                    lib.flip_pair(value)
+
+
 class CoreAbiPerformanceTests(unittest.TestCase):
     def test_in_process_abi_faster_than_subprocess_text_for_large_array(self):
         import statistics

@@ -1,6 +1,6 @@
 # Keel M13 Core-1 C ABI v1 契约（Phase 1 基线）
 
-> 状态：Phase 1.1 设计冻结稿；对应实现任务 M13-P1.2 ~ P1.5。
+> 状态：Phase 1 实现基线（P1.1 设计冻结，P1.2–P1.5 实现与验收）；ABI v1。
 > 目标：Host Python 与 Core-1 原生代码之间建立**最小、稳定、可验证、进程内**的调用边界；保留现有独立可执行文件路径，不把它替换掉。
 
 ## 1. 产物与命名
@@ -34,7 +34,7 @@ ABI 版本：`KEEL_CORE1_ABI_VERSION = 1`。
 3. 参数与返回值属于 Phase 1 ABI 支持的类型：
    - 标量：`int`（C `int64_t`）、`float`（C `double`）、`bool`（C `uint8_t`）；
    - 一维数组：`list[int]`、`list[float]`、`list[bool]`；
-   - P1.5 增量：固定字段 `record`（按值，显式布局；实现前先补布局测试）。
+   - 固定字段 `record`：字段只能是标量或嵌套 record，禁止递归/数组/动态类型；按值传递与写入输出指针，布局由生成头和 manifest 显式描述（P1.5 实现并测试）。
 4. 其他类型（enum/Result/Option/不支持的复合类型）不导出；后续阶段按需求另立任务，不在 Phase 1 静默扩展。
 
 如果模块没有任何可导出函数，`compile_core_library` 返回明确编译错误（含 `core.abi.no_exportable_functions` 语义的中文诊断），但不得影响现有 `compile_core` 可执行文件路径。
@@ -68,9 +68,16 @@ ABI 版本：`KEEL_CORE1_ABI_VERSION = 1`。
   - 空结果数组在 `out_cap >= 0` 时成功，`*out_len = 0`（`out` 可为 NULL）；
   - `out_len == NULL` 返回状态 2；`out_cap < 0` 返回状态 2。
 
+- record 参数：按值传入 `CoreT_r_<Name> argN`（类型定义在 `core1.h`，字段顺序即声明顺序，使用平台 C 自然对齐/填充）；
+- record 返回值：末尾增加 `CoreT_r_<Name> *out`（必须非 NULL，成功时写入结构体；嵌套 record 内嵌同布局）；
+- record 不含动态长度/指针字段，不涉及跨分配器内存；Host 传入 dict 时先按 manifest 严格校验键集合与字段类型，再转换成本地结构体。
+
 示例：
 
 ```c
+/* class Point { x: int; y: float }，def move(p: Point, dx: int) -> Point */
+int32_t keel_core1_fn_move(CoreT_r_Point arg0, int64_t arg1, CoreT_r_Point *out);
+
 /* def add(a: int, b: int) -> int */
 int32_t keel_core1_fn_add(int64_t arg0, int64_t arg1, int64_t *out);
 
@@ -126,13 +133,23 @@ int32_t keel_core1_fn_make_pair(int64_t arg0, int64_t arg1,
       "return": {"type": "list[int]", "shape": "array", "element": "int"}
     }
   ],
+  "records": [
+    {
+      "name": "Point",
+      "fields": [
+        {"name": "x", "type": "int"},
+        {"name": "y", "type": "float"}
+      ]
+    }
+  ],
   "exports": ["keel_core1_fn_add", "keel_core1_fn_make_pair"]
 }
 ```
 
 约定：
 
-- `shape`：`scalar` 或 `array`；数组元素类型写在 `element`；
+- `shape`：`scalar`、`array` 或 `record`；数组元素类型写在 `element`；record 类型字符串为 `record:<Name>`，并带 `"name": "<Name>"`；
+- `records`：所有可跨 ABI 的固定字段 record 声明（`fields` 顺序即 C 结构体字段顺序；支持嵌套 `record:<Inner>`）；生成头 `core1.h` 以 `CoreT_r_<Name>` 定义相同布局，Host 加载时构建对应 `ctypes.Structure` 并公开 `lib.record_type(name)`；
 - `exports` 至少包含所有 `functions[].symbol` 以及 ABI 固定辅助符号（manifest 可只列函数符号，加载时校验辅助符号存在；实现固定列出完整导出集合以便审计）；
 - 加载器必须校验：schema、`abi_version == 1`、文件存在、`library_sha256`/`header_sha256`/`c_sha256`（存在时）、函数符号存在；不匹配抛 `CoreAbiError`，不进入 `ctypes` 调用。
 - 缓存条目可在此 manifest 上增加缓存元数据（`base_key/entry_key/cache...`），但不得改变上述 ABI 字段语义。
@@ -144,6 +161,7 @@ int32_t keel_core1_fn_make_pair(int64_t arg0, int64_t arg1,
 - `CoreLibrary.load(path)`：`path` 可为产物目录或 `manifest.json` 路径；
 - `lib.<function_name>(*args, out_capacity=None)`：按 manifest 生成/校验调用代理；
 - `lib.call(name, args, out_capacity=None)`：显式按名称调用；
+- `lib.record_type(name)`：返回与 `core1.h` 布局一致的 `ctypes.Structure` 子类，`lib.records` 列出可用 record；
 - 异常：
   - `CoreAbiError`：加载/manifest/ABI 版本/哈希/符号问题；
   - `CoreAbiTypeError(CoreAbiError)`：Python 类型/参数个数/形状/范围预检失败（**在进入 C 之前**抛出）；
@@ -156,15 +174,17 @@ int32_t keel_core1_fn_make_pair(int64_t arg0, int64_t arg1,
 - `int`：仅 `type(value) is int`；拒绝 `bool`、`float`、字符串；范围 `[-2^63, 2^63-1]`；
 - `float`：仅 `type(value) is float`；拒绝 `int`/`bool`/字符串；
 - `bool`：仅 `type(value) is bool`；拒绝 `0/1` 整型；
-- 数组：接受 `list`/`tuple` 等序列？**实现统一为显式转换**：接受 Python `list`/`tuple`（逐元素严格类型检查）或内部数组容器；拒绝字符串/bytes、嵌套数组、元素类型不符；一维；对 bool 数组仅接受 `bool` 元素；对 int 数组拒绝 bool/float 元素；
-- 输出数组：默认 `out_capacity=None` 时先查询所需长度再分配重试（空结果一次完成）；显式 `out_capacity` 为 `int` 且 `>=0`，容量不足抛 `CoreBufferTooSmallError`（带 `required_length`）；标量函数传 `out_capacity` 抛 `CoreAbiTypeError`；
-- 返回 Python 原生值：int/float/bool 或 list（元素类型严格对应）。
+- 数组：**实现统一为显式转换**：接受 Python `list`/`tuple`（逐元素严格类型检查）或内部数组容器；拒绝字符串/bytes、嵌套数组、元素类型不符；一维；对 bool 数组仅接受 `bool` 元素；对 int 数组拒绝 bool/float 元素；
+- record：仅接受 `type(value) is dict`，键集合必须与字段集合完全一致（缺字段/多字段均拒绝），字段递归按上述标量/record 规则预检；返回值为嵌套 dict（标量严格对应 int/float/bool，嵌套 record 为 dict）；
+- 输出数组：默认 `out_capacity=None` 时先查询所需长度再分配重试（空结果一次完成）；显式 `out_capacity` 为 `int` 且 `>=0`，容量不足抛 `CoreBufferTooSmallError`（带 `required_length`）；标量/record 函数传 `out_capacity` 抛 `CoreAbiTypeError`；
+- 返回 Python 原生值：int/float/bool、list（元素类型严格对应）或 record dict。
 
 ## 6. 先写红测与验收映射
 
 红测文件：`tests/test_m13_core_abi.py`（P1.1 先写，运行应因 API 尚未实现而失败；记录失败输出后再实现）。
 验收覆盖：
 - 标量类型/范围/返回值与参考一致；
+- 固定 record：manifest/头文件/ctypes 布局一致（sizeof/offsetof 对比 C harness）、按值与嵌套传递/返回正确、非法 dict/字段类型预检拒绝；
 - 数组输入/输出、空数组、大数组、容量不足、输入不被修改；
 - 类型/长度/布局预检在 C 调用前生效；
 - 运行时错误码/消息映射、错误后恢复；

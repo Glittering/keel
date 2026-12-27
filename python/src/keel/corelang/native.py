@@ -331,6 +331,7 @@ def compile_core_library(
         "header_sha256": _sha256_file(header_path),
         "c_sha256": _sha256_file(c_path),
         "functions": code.exports,
+        "records": code.records,
         "exports": helper_symbols + [f["symbol"] for f in code.exports],
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
