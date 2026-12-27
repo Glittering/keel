@@ -42,7 +42,7 @@
   enum 体内只允许嵌套 variant `class`，variant 字段允许标量或 record，``pass`` 表示无载荷 variant；构造 `Shape.Circle(2.0)` / `Shape.Origin()`；只能用 `match` 分支解构，不能直接字段访问或算术/比较。
 - **Result / Option**：标注 `Result[T, E]`（成功 `T`、错误 `E`）与 `Option[T]`（`T` 仅允许标量或 record）；构造 `Ok(v)` / `Err(e)` / `Some(v)` / `Nothing()` 必须由赋值标注、返回值或形参提供明确类型上下文，否则报 `core.type.untyped_result` / `core.type.untyped_option`。错误以值显式返回，不使用隐式异常/`raise`/`try`。
 - **受限 `match`**：subject 必须是局部变量且类型为 enum/Result/Option；case 仅允许位置模式 `case Shape.Circle(r):`、`case Ok(v):`、`case Nothing():`；不支持 guard/字面量/通配 `case _`/OR 模式；静态穷尽检查要求每个 variant 恰好出现一次（缺失 `core.type.match_exhaustive`、重复 `core.type.match_duplicate`），运行时未知 tag 触发确定性错误 `core.runtime.invalid_tag`。
-- **基础外部边界（仅 `main` 可调用）**：`print_int(x: int)`、`print_float(x: float)`、`print_bool(x: bool)` 写 stdout（格式与 `print` 一致）；`input_int() -> int`、`input_float() -> float` 从 stdin 按行读取一个值；纯函数/普通函数内调用报 `core.effect.pure_function`；extern 作为独立 IR 指令，优化器不得删除、内联、移动或重排。输入 EOF/格式错误/超出 int64 统一报 `core.runtime.input_error`。
+- **基础外部边界（仅 `main` 可调用）**：`print_int(x: int)`、`print_float(x: float)`、`print_bool(x: bool)` 写 stdout（格式与 `print` 一致）；`input_int() -> int`、`input_float() -> float` 从 stdin 按行读取一个值；`input_int_array(n: int) -> list[int]`、`input_float_array(n: int) -> list[float]` 从下一行读取 n 个空白分隔的数值（长度不符/格式非法/越界/负长度统一 `core.runtime.input_error`）；`print_int_array(xs: list[int])`、`print_float_array(xs: list[float])` 以空格分隔打印一行；纯函数/普通函数内调用报 `core.effect.pure_function`；extern 作为独立 IR 指令，优化器不得删除、内联、移动或重排。输入 EOF/格式错误/超出 int64 统一报 `core.runtime.input_error`。
 - 标量：`int`、`float`、`bool`。
 
 - 标量：`int`、`float`、`bool`。

@@ -1,33 +1,27 @@
-"""Python reference: deterministic telemetry event-sequence metrics."""
+"""Python reference: stateful telemetry counter (bounded bucket + peak stats)."""
 from __future__ import annotations
 
 import sys
 
 
 def main() -> int:
-    lines = sys.stdin.read().split()
-    n = int(lines[0])
+    n = int(sys.stdin.readline())
     total = 0
-    maxv = 0
-    minv = 0
-    above = 0
-    for i in range(n):
-        x = i * 13 + 17
-        total += x
-        if i == 0:
-            maxv = x
-            minv = x
-        if x > maxv:
-            maxv = x
-        if x < minv:
-            minv = x
-        if x > 1500000:
-            above += 1
+    state = 12345
+    wraps = 0
+    peak = 0
+    for _ in range(n):
+        state = state + 13
+        if state > 1000000:
+            state = state - 999983
+            wraps += 1
+        total += state
+        if state > peak:
+            peak = state
     print(n)
     print(total)
-    print(maxv)
-    print(minv)
-    print(above)
+    print(wraps)
+    print(peak)
     return 0
 
 

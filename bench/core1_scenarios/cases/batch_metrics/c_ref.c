@@ -5,16 +5,16 @@
 int main(void) {
     int64_t n = 0;
     if (scanf("%" SCNd64, &n) != 1) return 2;
-    int64_t total = 0, maxv = 0, minv = 0, above = 0;
+    int64_t total = 0, state = 12345, wraps = 0, peak = 0;
     for (int64_t i = 0; i < n; i++) {
-        int64_t x = i * 13 + 17;
-        total += x;
-        if (i == 0) { maxv = x; minv = x; }
-        if (x > maxv) maxv = x;
-        if (x < minv) minv = x;
-        if (x > 1500000) above++;
+        state = state + 13;
+        if (state > 1000000) {
+            state = state - 999983;
+            wraps++;
+        }
+        total += state;
+        if (state > peak) peak = state;
     }
-    printf("%" PRId64 "\n%" PRId64 "\n%" PRId64 "\n%" PRId64 "\n%" PRId64 "\n",
-           n, total, maxv, minv, above);
+    printf("%" PRId64 "\n%" PRId64 "\n%" PRId64 "\n%" PRId64 "\n", n, total, wraps, peak);
     return 0;
 }

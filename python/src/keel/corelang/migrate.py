@@ -33,7 +33,7 @@ _ALLOWED_BUILTINS = {
     "Some",
     "Nothing",
 }
-_IO_NAMES = {"print", "print_int", "print_float", "print_bool", "input_int", "input_float"}
+_IO_NAMES = {"print", "print_int", "print_float", "print_bool", "input_int", "input_float", "input_int_array", "input_float_array", "print_int_array", "print_float_array"}
 _SCALARS = {"int", "float", "bool"}
 
 

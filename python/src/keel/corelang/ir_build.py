@@ -870,6 +870,16 @@ class _FunctionBuilder:
             dst = self._new_reg(typ)
             self._emit(Inst("extern", dst=dst, args=(), type=typ, value=name))
             return dst, typ
+        if name in ("input_int_array", "input_float_array"):
+            arg_reg, _ = self._expr(node.args[0], env)
+            typ = "list[int]" if name == "input_int_array" else "list[float]"
+            dst = self._new_reg(typ)
+            self._emit(Inst("extern", dst=dst, args=(arg_reg,), type=typ, value=name))
+            return dst, typ
+        if name in ("print_int_array", "print_float_array"):
+            arg_reg, _ = self._expr(node.args[0], env)
+            self._emit(Inst("extern", args=(arg_reg,), type="void", value=name))
+            return -1, "void"
         if name == "range":
             raise RuntimeError("IR builder: range used outside for-loop")
         sig = self.mb.signatures[name]

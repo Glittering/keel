@@ -466,6 +466,45 @@ class _Interpreter:
             if name in ("print_int", "print_float", "print_bool"):
                 self.output.append(_to_str(regs[inst.args[0]]))
                 return
+            if name in ("input_int_array", "input_float_array"):
+                n = regs[inst.args[0]]
+                if not isinstance(n, int) or n < 0:
+                    raise CoreRuntimeError("core.runtime.input_error", f"数组长度非法：{n!r}")
+                if self.stdin_pos >= len(self.stdin_lines):
+                    raise CoreRuntimeError("core.runtime.input_error", "读取输入失败：EOF")
+                line = self.stdin_lines[self.stdin_pos]
+                self.stdin_pos += 1
+                tokens = line.split()
+                if len(tokens) != n:
+                    raise CoreRuntimeError("core.runtime.input_error", f"数组元素数量不符：期望 {n}，实际 {len(tokens)}")
+                items: list[Any] = []
+                for tok in tokens:
+                    if name == "input_int_array":
+                        body = tok[1:] if tok[:1] in "+-" else tok
+                        if not body.isdigit():
+                            raise CoreRuntimeError("core.runtime.input_error", f"读取整数失败：{tok!r}")
+                        try:
+                            v = int(tok)
+                        except ValueError:
+                            raise CoreRuntimeError("core.runtime.input_error", f"读取整数失败：{tok!r}") from None
+                        if v < INT64_MIN or v > INT64_MAX:
+                            raise CoreRuntimeError("core.runtime.input_error", f"读取整数超出 int64 范围：{tok!r}")
+                        items.append(v)
+                    else:
+                        if "_" in tok:
+                            raise CoreRuntimeError("core.runtime.input_error", f"读取浮点数失败：{tok!r}")
+                        try:
+                            items.append(_float_result(float(tok)))
+                        except ValueError:
+                            raise CoreRuntimeError("core.runtime.input_error", f"读取浮点数失败：{tok!r}") from None
+                regs[inst.dst] = _ListVal(items, "int" if name == "input_int_array" else "float", readonly=False)
+                return
+            if name in ("print_int_array", "print_float_array"):
+                base = regs[inst.args[0]]
+                if not isinstance(base, _ListVal):
+                    raise RuntimeError("interp: array print on non-list")
+                self.output.append(" ".join(_to_str(x) for x in base.items))
+                return
             if name in ("input_int", "input_float"):
                 if self.stdin_pos >= len(self.stdin_lines):
                     raise CoreRuntimeError("core.runtime.input_error", "读取输入失败：EOF")

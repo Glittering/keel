@@ -31,7 +31,7 @@ PROMPT_TEMPLATE = """\
   `return`、算术/比较/布尔表达式、字段读写 `p.x` / `p.x = v`、数组下标。
 - enum/Result/Option 只能用 `match` 位置模式穷尽分支；`Ok/Err/Some/Nothing`
   必须有明确类型上下文。
-- 只有 `main` 可调用 `print_int/print_float/print_bool`、`input_int/input_float`；
+- 只有 `main` 可调用 `print_int/print_float/print_bool`、`input_int/input_float`、`input_int_array/input_float_array`、`print_int_array/print_float_array`；
   `main` 零参数、返回标量。纯函数内禁止 I/O。
 
 ## 必须通过的校验
@@ -72,7 +72,7 @@ PROMPT_SUMMARY = """\
 ## Core-1 迁移建议（M9）
 
 Core-1 是 Keel 的有限核心语言（record/enum、Result[T, E] 与 Option[T]、受限 match、
-标量/数组循环、`main` 中的 print_int/print_float/print_bool 与 input_int/input_float）；
+标量/数组循环、`main` 中的 print_int/print_float/print_bool、input_int/input_float、input_int_array/input_float_array 与 print_int_array/print_float_array 数值数组边界）；
 通过 `keel core check <文件>` 的 Core-1 文件会直接编译为本机机器码，不再走 Python 热点路径。
 - 校验命令：`keel core check <候选文件>`（语法+语义不通过不得进入编译/合并）。
 - 迁移命令：`keel core migrate <文件> --function <热点函数> --out <目录>` 可把可证明的纯计算

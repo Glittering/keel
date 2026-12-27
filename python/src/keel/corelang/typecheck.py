@@ -80,7 +80,7 @@ SEMANTIC_RULE_CODES: tuple[str, ...] = (
 )
 
 SCALAR_TYPES = ("int", "float", "bool")
-BUILTIN_NAMES = frozenset({"range", "len", "print", "print_int", "print_float", "print_bool", "input_int", "input_float", "int", "float", "bool", "abs", "Ok", "Err", "Some", "Nothing"})
+BUILTIN_NAMES = frozenset({"range", "len", "print", "print_int", "print_float", "print_bool", "input_int", "input_float", "input_int_array", "input_float_array", "print_int_array", "print_float_array", "int", "float", "bool", "abs", "Ok", "Err", "Some", "Nothing"})
 
 
 INT64_MIN = -(1 << 63)
@@ -1097,7 +1097,7 @@ class _TypeChecker:
                 self._expr(arg, env)
             return RECORD(name)
 
-        if name in ("range", "len", "print", "print_int", "print_float", "print_bool", "input_int", "input_float", "int", "float", "bool", "abs"):
+        if name in ("range", "len", "print", "print_int", "print_float", "print_bool", "input_int", "input_float", "input_int_array", "input_float_array", "print_int_array", "print_float_array", "int", "float", "bool", "abs"):
             args = [self._expr(arg, env) for arg in node.args]
             if name in BUILTIN_NAMES:
                 for idx, arg_type in enumerate(args):
@@ -1143,6 +1143,25 @@ class _TypeChecker:
                 if not arity(0):
                     return INT if name == "input_int" else FLOAT
                 return INT if name == "input_int" else FLOAT
+            if name in ("input_int_array", "input_float_array"):
+                result_type = LIST("int") if name == "input_int_array" else LIST("float")
+                if self.current_func is None or self.current_func.name != "main":
+                    self._add(node, "core.effect.pure_function", f"纯函数内禁止调用 {name}（输入边界只允许出现在 main 入口）", f"把 {name} 移到 main，再通过参数传给纯函数")
+                if not arity(1):
+                    return result_type
+                if args[0] is not ERROR and args[0].kind != "int":
+                    self._add(node, "core.type.arg_type", f"{name} 的数组长度必须是 int，实际为 {args[0].display()}", "先读取整数长度，例如 n = input_int(); xs = input_int_array(n)")
+                return result_type
+            if name in ("print_int_array", "print_float_array"):
+                expected = "list[int]" if name == "print_int_array" else "list[float]"
+                if self.current_func is None or self.current_func.name != "main":
+                    self._add(node, "core.effect.pure_function", f"纯函数内禁止调用 {name}（输出边界只允许出现在 main 入口）", f"把 {name} 移到 main，纯函数只返回计算结果")
+                if not arity(1):
+                    return VOID
+                if args[0] is not ERROR:
+                    if args[0].kind != "list" or args[0].display() != expected:
+                        self._add(node, "core.type.builtin_arg", f"{name} 需要 {expected} 参数，实际为 {args[0].display()}", f"传入 {expected} 数组")
+                return VOID
             if name in ("int", "float", "bool"):
                 if not arity(1):
                     return ERROR

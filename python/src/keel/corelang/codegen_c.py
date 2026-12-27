@@ -512,6 +512,92 @@ static double core_input_f(void) {
     return v;
 }
 
+static char *core_read_line_dyn(void) {
+    size_t cap = 256, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (buf == NULL) core_fail("core.runtime.alloc_failed", "内存分配失败");
+    int ch;
+    while ((ch = fgetc(stdin)) != EOF && ch != '\n') {
+        if (len + 2 > cap) {
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (nb == NULL) { free(buf); core_fail("core.runtime.alloc_failed", "内存分配失败"); }
+            buf = nb;
+        }
+        buf[len++] = (char)ch;
+    }
+    if (ch == EOF && len == 0) {
+        free(buf);
+        core_fail("core.runtime.input_error", "读取输入失败：EOF");
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
+static CoreListI core_input_int_array(int64_t n) {
+    if (n < 0) core_fail("core.runtime.input_error", "数组长度不能为负");
+    char *line = core_read_line_dyn();
+    CoreListI out = core_new_list_i(n, NULL);
+    char *p = line;
+    int64_t count = 0;
+    for (;;) {
+        while (*p != '\0' && isspace((unsigned char)*p)) p++;
+        if (*p == '\0') break;
+        if (count >= n) { free(line); core_fail("core.runtime.input_error", "数组元素数量超出长度"); }
+        errno = 0;
+        char *end = NULL;
+        long long v = strtoll(p, &end, 10);
+        if (end == p || errno == ERANGE) { free(line); core_fail("core.runtime.input_error", "读取整数失败或超出 int64 范围"); }
+        if (*end != '\0' && !isspace((unsigned char)*end)) { free(line); core_fail("core.runtime.input_error", "读取整数失败：存在非法字符"); }
+        out.data[count++] = (int64_t)v;
+        p = end;
+    }
+    free(line);
+    if (count != n) core_fail("core.runtime.input_error", "数组元素数量不符");
+    return out;
+}
+
+static CoreListF core_input_float_array(int64_t n) {
+    if (n < 0) core_fail("core.runtime.input_error", "数组长度不能为负");
+    char *line = core_read_line_dyn();
+    CoreListF out = core_new_list_f(n, NULL);
+    char *p = line;
+    int64_t count = 0;
+    for (;;) {
+        while (*p != '\0' && isspace((unsigned char)*p)) p++;
+        if (*p == '\0') break;
+        if (count >= n) { free(line); core_fail("core.runtime.input_error", "数组元素数量超出长度"); }
+        errno = 0;
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p || errno == ERANGE) { free(line); core_fail("core.runtime.input_error", "读取浮点数失败或超出范围"); }
+        if (*end != '\0' && !isspace((unsigned char)*end)) { free(line); core_fail("core.runtime.input_error", "读取浮点数失败：存在非法字符"); }
+        out.data[count++] = v;
+        p = end;
+    }
+    free(line);
+    if (count != n) core_fail("core.runtime.input_error", "数组元素数量不符");
+    return out;
+}
+
+static void core_print_int_array(CoreListI xs) {
+    for (int64_t i = 0; i < xs.len; i++) {
+        if (i > 0) putchar(' ');
+        printf("%" PRId64, xs.data[i]);
+    }
+    putchar('\n');
+}
+
+static void core_print_float_array(CoreListF xs) {
+    for (int64_t i = 0; i < xs.len; i++) {
+        if (i > 0) putchar(' ');
+        char buf[96];
+        core_format_double(xs.data[i], buf, sizeof(buf));
+        fputs(buf, stdout);
+    }
+    putchar('\n');
+}
+
 static void core_write_result_int(int64_t v) {
     const char *path = getenv("KEEL_CORE1_RESULT_FILE");
     if (path == NULL) {
@@ -926,6 +1012,14 @@ def _gen_inst(inst: Inst, fn: CoreFunction, counter: list[int], safety: dict[int
             return [f"r{inst.dst} = core_input_i();"]
         if name == "input_float":
             return [f"r{inst.dst} = core_input_f();"]
+        if name == "input_int_array":
+            return [f"r{inst.dst} = core_input_int_array(r{inst.args[0]});"]
+        if name == "input_float_array":
+            return [f"r{inst.dst} = core_input_float_array(r{inst.args[0]});"]
+        if name == "print_int_array":
+            return [f"core_print_int_array(r{inst.args[0]});"]
+        if name == "print_float_array":
+            return [f"core_print_float_array(r{inst.args[0]});"]
         raise ValueError(f"unsupported extern {name}")
     if op == "call":
         fn_name = inst.value

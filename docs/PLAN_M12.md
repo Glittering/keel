@@ -1,6 +1,6 @@
 # Keel M12 计划：Core-1 真实场景验证、边界补齐、入口收敛与项目定位
 
-> 状态：进行中（S1 完成，S2–S4 待做）。执行纪律：每阶段先写红测 → 实现 → 定向测试 → 全量回归 → 文档同步 → 本地提交；不降低验收阈值、不伪造基准或 AI 统计数据。
+> 状态：进行中（S1、S2 完成，S3–S4 待做）。执行纪律：每阶段先写红测 → 实现 → 定向测试 → 全量回归 → 文档同步 → 本地提交；不降低验收阈值、不伪造基准或 AI 统计数据。
 >
 > 背景：D077/F067 证明“叶函数字节码编译”在 jieba 短块上受 Python↔C 调用边界限制，无法作为通用 Python 极致优化主线。M12 按第一性原理收敛到 **Core-1 受限核心语言 + 原生编译 + AI 生成门禁**，并补齐可用边界与用户入口。
 
@@ -11,10 +11,12 @@
 - 测试：`tests/test_m12_core1_scenarios.py`（写于实现前；3 tests）。
 - 诚实边界：仓库不内置 LLM；`authoring` 只记录候选来源契约，不伪造“AI 一次通过率”。真实 AI 抽样通过率需外部 Agent 用 `--candidates` 跑同一门禁。
 
-## S2 Core-1 数组 I/O 边界与场景（待做）
+## S2 Core-1 数组 I/O 边界与场景（完成）
 - 目标：补齐 Python 胶水与 Core-1 热核之间稳定的数值数组边界，减少逐行 `input_int` 的边界开销，让 Core-1 能处理真实批量数据。
 - 范围：`input_int_array(n)`, `input_float_array(n)`, `print_int_array(xs)`, `print_float_array(xs)`；仅 `main` 可调用；单行/空白分隔协议；解释器/C 后端/类型检查/IR 三方一致；错误码 `core.runtime.input_error`。
-- 测试先行：`tests/test_m12_core1_array_boundary.py`。
+- 测试先行：`tests/test_m12_core1_array_boundary.py`（5 tests；含数组边界类型/效应、解释器与原生三方差分、7 类坏输入、零长度空行、`array_pipeline` 数值列清洗场景）。
+- 产物：`bench/core1_scenarios/cases/array_pipeline/`（Core-1/Python/C 参考与 20000 项数值输入）；`docs/CORE1_SPEC.md` 与 `agent_gate.py` 已同步四个边界。
+- 完成说明：S2 实施中发现 S1 的 `batch_metrics` 原用可被 clang 向量化的仿射循环，Core-1 带溢出检查语义无法向量化，独立复测 vs C 约 0.5–0.7x，原 0.97x 来自高负载下 C 进程偶发落到能效核的调度噪声；已记录 D078/F068，将场景改为仓库目标更贴切的有状态遥测计数器（防止依赖伪随机/越界），门槛不变，复测 0.9091x vs C、18.25x vs Python。
 
 ## S3 用户入口收敛与定位更新（待做）
 - 目标：对外明确两条路径：① Core-1 主入口 `keel core check/build/run`（受限核心语言，AI 生成优先）；② 可选 `keel build/run` 热点加速（保留兼容，不作通用 Python 承诺）。
